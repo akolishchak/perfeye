@@ -119,9 +119,9 @@ struct ClientRoot {
     completed: bool,
     fallback_completed: bool,
     open: bool,
-    active_count: usize,
-    dormant_since_ns: Option<u64>,
-    terminal: Option<Candidate>,
+    target_active_count: usize,
+    target_dormant_since_ns: Option<u64>,
+    target_terminal: Option<Candidate>,
 }
 
 #[derive(Clone, Debug)]
@@ -347,12 +347,14 @@ impl GraphBuilder {
             paths,
         });
         self.active_by_thread.insert(thread_id, id);
-        if matches!(kind, StateKind::Run | StateKind::Ready) {
+        if self.nodes[id].process_id == self.target_pid
+            && matches!(kind, StateKind::Run | StateKind::Ready)
+        {
             for path in &self.nodes[id].paths {
                 let root = &mut self.roots[path.root];
                 if root.open {
-                    root.active_count += 1;
-                    root.dormant_since_ns = None;
+                    root.target_active_count += 1;
+                    root.target_dormant_since_ns = None;
                 }
             }
         }
@@ -390,20 +392,24 @@ impl GraphBuilder {
         let candidates = previous
             .map(|id| self.candidates(id, at_ns))
             .unwrap_or_default();
-        for candidate in &candidates {
-            let terminal = &mut self.roots[candidate.root].terminal;
-            if terminal
-                .as_ref()
-                .is_none_or(|current| candidate.score_ns >= current.score_ns)
-            {
-                *terminal = Some(candidate.clone());
+        if previous.is_some_and(|id| self.nodes[id].process_id == self.target_pid) {
+            for candidate in &candidates {
+                let terminal = &mut self.roots[candidate.root].target_terminal;
+                if terminal
+                    .as_ref()
+                    .is_none_or(|current| candidate.score_ns >= current.score_ns)
+                {
+                    *terminal = Some(candidate.clone());
+                }
             }
         }
         if let Some(id) = previous {
-            if matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready) {
+            if self.nodes[id].process_id == self.target_pid
+                && matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready)
+            {
                 for path in &self.nodes[id].paths {
-                    self.roots[path.root].active_count =
-                        self.roots[path.root].active_count.saturating_sub(1);
+                    self.roots[path.root].target_active_count =
+                        self.roots[path.root].target_active_count.saturating_sub(1);
                 }
             }
             self.finish_node(id, at_ns);
@@ -432,7 +438,7 @@ impl GraphBuilder {
             return None;
         }
         if let Some(&previous) = self.open_root_by_client.get(&client_thread_id) {
-            if let Some(end_ns) = self.roots[previous].dormant_since_ns {
+            if let Some(end_ns) = self.roots[previous].target_dormant_since_ns {
                 self.close_root(previous, end_ns, true);
             } else {
                 self.roots[previous].ambiguous = true;
@@ -450,9 +456,9 @@ impl GraphBuilder {
             completed: false,
             fallback_completed: false,
             open: true,
-            active_count: 0,
-            dormant_since_ns: None,
-            terminal: None,
+            target_active_count: 0,
+            target_dormant_since_ns: None,
+            target_terminal: None,
         });
         self.open_root_by_client.insert(client_thread_id, root);
         self.client_roots += 1;
@@ -529,7 +535,7 @@ impl GraphBuilder {
             self.pending_client_resumes.insert(client_thread_id, trip);
         }
         self.retire_root(candidate.root, at_ns);
-        self.roots[candidate.root].active_count = 0;
+        self.roots[candidate.root].target_active_count = 0;
         true
     }
 
@@ -546,7 +552,7 @@ impl GraphBuilder {
                 client_thread_id: state.client_thread_id,
                 client_process_id: state.client_process_id,
                 ambiguous: state.ambiguous,
-                terminal: state.terminal.as_ref().map(|candidate| PathEnd {
+                terminal: state.target_terminal.as_ref().map(|candidate| PathEnd {
                     score_ns: candidate.score_ns,
                     root: candidate.root,
                     node: candidate.predecessor.node,
@@ -560,13 +566,14 @@ impl GraphBuilder {
             self.open_root_by_client.remove(&client);
         }
         self.retire_root(root, at_ns);
-        self.roots[root].active_count = 0;
+        self.roots[root].target_active_count = 0;
     }
 
     fn update_dormant_roots(&mut self, at_ns: u64) {
         for root in &mut self.roots {
-            if root.open && root.active_count == 0 && root.dormant_since_ns.is_none() {
-                root.dormant_since_ns = Some(at_ns);
+            if root.open && root.target_active_count == 0 && root.target_dormant_since_ns.is_none()
+            {
+                root.target_dormant_since_ns = Some(at_ns);
             }
         }
     }
@@ -744,7 +751,7 @@ impl GraphBuilder {
             && wake_candidates.is_empty()
             && continuation.iter().any(|candidate| {
                 let root = &self.roots[candidate.root];
-                root.client_thread_id == event.thread_id && root.dormant_since_ns.is_some()
+                root.client_thread_id == event.thread_id && root.target_dormant_since_ns.is_some()
             });
         if next_request_from_same_client {
             let previous_roots: Vec<_> = continuation
@@ -752,7 +759,7 @@ impl GraphBuilder {
                 .filter_map(|candidate| {
                     let root = &self.roots[candidate.root];
                     (root.client_thread_id == event.thread_id)
-                        .then_some((candidate.root, root.dormant_since_ns?))
+                        .then_some((candidate.root, root.target_dormant_since_ns?))
                 })
                 .collect();
             for (root, end_ns) in previous_roots {
@@ -1368,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn one_way_notification_completes_when_the_same_client_starts_the_next_burst() {
+    fn one_way_descendant_does_not_extend_target_fallback() {
         let threads = HashMap::from([
             (
                 10,
@@ -1408,17 +1415,69 @@ mod tests {
         assert_eq!(graph.fallback_bursts.len(), 1);
         let burst = &graph.fallback_bursts[0];
         assert_eq!(burst.start_ns, 10);
-        assert_eq!(burst.end_ns, 51);
+        assert_eq!(burst.end_ns, 21);
+        assert!(
+            graph
+                .fallback_critical_path(burst)
+                .iter()
+                .all(|segment| graph.nodes[segment.node].process_id != 3)
+        );
+        assert_eq!(graph.client_roots, 2);
+        assert_eq!(graph.unmatched_root_count(), 1);
+        assert_eq!(graph.censored_root_count(), 1);
+        assert!(!graph.roots[0].open);
+    }
+
+    #[test]
+    fn returning_descendant_extends_fallback_to_later_target_quiescence() {
+        let threads = HashMap::from([
+            (
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".to_owned(),
+                },
+            ),
+            (
+                20,
+                ThreadInfo {
+                    process_id: 2,
+                    process_name: "client".to_owned(),
+                },
+            ),
+            (
+                30,
+                ThreadInfo {
+                    process_id: 3,
+                    process_name: "service".to_owned(),
+                },
+            ),
+        ]);
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+
+        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(switch(12, 20, 10)).unwrap();
+        graph.event(event(15, 10, MACH_MKRUNNABLE, 30)).unwrap();
+        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(21, 10, 30)).unwrap();
+        graph.event(event(30, 30, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(event(31, 30, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(32, 30, 10)).unwrap();
+        graph.event(event(40, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(41, 10, 20)).unwrap();
+        graph.event(event(60, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.finalize();
+
+        assert_eq!(graph.fallback_bursts.len(), 1);
+        let burst = &graph.fallback_bursts[0];
+        assert_eq!(burst.start_ns, 10);
+        assert_eq!(burst.end_ns, 41);
         assert!(
             graph
                 .fallback_critical_path(burst)
                 .iter()
                 .any(|segment| graph.nodes[segment.node].process_id == 3)
         );
-        assert_eq!(graph.client_roots, 2);
-        assert_eq!(graph.unmatched_root_count(), 1);
-        assert_eq!(graph.censored_root_count(), 1);
-        assert!(!graph.roots[0].open);
     }
 
     #[test]

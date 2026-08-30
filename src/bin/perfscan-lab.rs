@@ -5,11 +5,209 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+mod transport {
+    use std::collections::VecDeque;
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::io::{self, Read, Write};
+    use std::sync::Arc;
+
+    const ADDRESS_CAPACITY: usize = 256;
+    const MAX_PAYLOAD: usize = 4096;
+
+    unsafe extern "C" {
+        fn atr_mach_listener_bind(
+            role: *const c_char,
+            address: *mut c_char,
+            address_capacity: usize,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn atr_mach_listener_accept(listener: *mut c_void, result: *mut *mut c_void) -> i32;
+        fn atr_mach_listener_destroy(listener: *mut c_void);
+        fn atr_mach_stream_connect(address: *const c_char, result: *mut *mut c_void) -> i32;
+        fn atr_mach_stream_send(stream: *mut c_void, bytes: *const u8, length: usize) -> i32;
+        fn atr_mach_stream_receive(
+            stream: *mut c_void,
+            bytes: *mut u8,
+            capacity: usize,
+            length: *mut usize,
+        ) -> i32;
+        fn atr_mach_stream_destroy(stream: *mut c_void);
+    }
+
+    fn mach_result(operation: &str, code: i32) -> io::Result<()> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{operation} failed with Mach error {code}"
+            )))
+        }
+    }
+
+    struct Inner(usize);
+
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from the C transport and this is its final owner.
+            unsafe { atr_mach_stream_destroy(self.0 as *mut c_void) };
+        }
+    }
+
+    pub struct Stream {
+        inner: Arc<Inner>,
+        pending: VecDeque<u8>,
+        eof: bool,
+    }
+
+    impl Stream {
+        fn from_handle(handle: *mut c_void) -> Self {
+            Self {
+                inner: Arc::new(Inner(handle as usize)),
+                pending: VecDeque::new(),
+                eof: false,
+            }
+        }
+
+        pub fn try_clone(&self) -> io::Result<Self> {
+            Ok(Self {
+                inner: Arc::clone(&self.inner),
+                pending: VecDeque::new(),
+                eof: self.eof,
+            })
+        }
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            if !self.pending.is_empty() {
+                let length = output.len().min(self.pending.len());
+                for byte in &mut output[..length] {
+                    *byte = self.pending.pop_front().unwrap();
+                }
+                return Ok(length);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+
+            let mut message = [0_u8; MAX_PAYLOAD];
+            let mut length = 0;
+            // SAFETY: the shared handle remains alive and both output pointers are writable.
+            let code = unsafe {
+                atr_mach_stream_receive(
+                    self.inner.0 as *mut c_void,
+                    message.as_mut_ptr(),
+                    message.len(),
+                    &mut length,
+                )
+            };
+            mach_result("Mach receive", code)?;
+            if length == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+
+            let copied = output.len().min(length);
+            output[..copied].copy_from_slice(&message[..copied]);
+            self.pending.extend(&message[copied..length]);
+            Ok(copied)
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            if input.is_empty() {
+                return Ok(0);
+            }
+            let length = input.len().min(MAX_PAYLOAD);
+            // SAFETY: the shared handle remains alive and the input slice is readable.
+            let code = unsafe {
+                atr_mach_stream_send(self.inner.0 as *mut c_void, input.as_ptr(), length)
+            };
+            mach_result("Mach send", code)?;
+            Ok(length)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub struct Listener {
+        handle: usize,
+        address: String,
+    }
+
+    impl Listener {
+        pub fn bind(role: &str) -> io::Result<Self> {
+            let role = CString::new(role)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid role"))?;
+            let mut address = [0 as c_char; ADDRESS_CAPACITY];
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: all pointers refer to live writable/readable values for this call.
+            let code = unsafe {
+                atr_mach_listener_bind(
+                    role.as_ptr(),
+                    address.as_mut_ptr(),
+                    address.len(),
+                    &mut handle,
+                )
+            };
+            mach_result("Mach listener bind", code)?;
+            // SAFETY: a successful bind writes a terminated string into `address`.
+            let address = unsafe { CStr::from_ptr(address.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            Ok(Self {
+                handle: handle as usize,
+                address,
+            })
+        }
+
+        pub fn address(&self) -> String {
+            self.address.clone()
+        }
+
+        pub fn accept(&self) -> io::Result<Stream> {
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: the listener is alive and `handle` is writable.
+            let code = unsafe { atr_mach_listener_accept(self.handle as *mut c_void, &mut handle) };
+            mach_result("Mach accept", code)?;
+            Ok(Stream::from_handle(handle))
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            // SAFETY: this listener owns the handle and drops it exactly once.
+            unsafe { atr_mach_listener_destroy(self.handle as *mut c_void) };
+        }
+    }
+
+    pub fn connect(address: &str) -> io::Result<Stream> {
+        let address = CString::new(address)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid address"))?;
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: `address` is terminated and `handle` is writable.
+        let code = unsafe { atr_mach_stream_connect(address.as_ptr(), &mut handle) };
+        mach_result("Mach connect", code)?;
+        Ok(Stream::from_handle(handle))
+    }
+
+    pub fn prepare(_stream: &Stream) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod transport {
     use std::fs;
     use std::io;
@@ -167,6 +365,31 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+#[cfg(target_os = "macos")]
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
+
+#[cfg(target_os = "macos")]
+fn set_thread_qos(qos_class: u32) {
+    // SAFETY: this changes only the calling thread's documented pthread QoS class.
+    let error = unsafe { pthread_set_qos_class_self_np(qos_class, 0) };
+    assert_eq!(error, 0, "could not set lab thread QoS: errno {error}");
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_thread_qos(_qos_class: u32) {}
+
+#[cfg(not(target_os = "macos"))]
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0;
+#[cfg(not(target_os = "macos"))]
+const QOS_CLASS_BACKGROUND: u32 = 0;
+
+#[cfg(target_os = "macos")]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
 #[cfg(target_os = "linux")]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
@@ -278,10 +501,20 @@ enum Job {
 struct Pool {
     a: SyncSender<Job>,
     b: SyncSender<Job>,
+    ready: SyncSender<Job>,
 }
 
 impl Pool {
     fn new() -> Self {
+        let (ready, ready_rx) = mpsc::sync_channel::<Job>(0);
+        thread::Builder::new()
+            .name("lab-ready-worker".into())
+            .spawn(move || {
+                set_thread_qos(QOS_CLASS_BACKGROUND);
+                worker_loop(ready_rx, None);
+            })
+            .unwrap();
+
         let (b, b_rx) = mpsc::sync_channel::<Job>(0);
         thread::Builder::new()
             .name("lab-pool-b".into())
@@ -294,7 +527,7 @@ impl Pool {
             .name("lab-pool-a".into())
             .spawn(move || worker_loop(a_rx, Some(worker_b)))
             .unwrap();
-        Self { a, b }
+        Self { a, b, ready }
     }
 
     fn cpu(&self) {
@@ -326,6 +559,12 @@ impl Pool {
     fn fast(&self) {
         call_worker(&self.a, |done| {
             Job::Cpu(Duration::from_micros(50), 0x9009, done)
+        });
+    }
+
+    fn ready(&self) {
+        call_worker(&self.ready, |done| {
+            Job::Cpu(Duration::from_micros(50), 0x9010, done)
         });
     }
 
@@ -424,7 +663,7 @@ impl Runtime {
                 .unwrap()
                 .call("work")?,
             "rt-file" | "fb-file" => lab_file_sync(&self.file)?,
-            "rt-ready" => self.pool.fast(),
+            "rt-ready" => self.pool.ready(),
             "rt-fast" | "fb-fast" => lab_fast_control(),
             "rt-pool-fast" => self.pool.fast(),
             "rt-offcritical" => self.pool.offcritical(),
@@ -460,12 +699,17 @@ fn handle_client(stream: transport::Stream, runtime: Arc<Runtime>) -> io::Result
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
+    let mut ready_qos_set = false;
     loop {
         request.clear();
         if reader.read_line(&mut request)? == 0 {
             return Ok(());
         }
         let scenario = request.trim();
+        if scenario == "rt-ready" && !ready_qos_set {
+            set_thread_qos(QOS_CLASS_BACKGROUND);
+            ready_qos_set = true;
+        }
         runtime.execute(scenario)?;
         if !scenario.starts_with("fb-") {
             writer.write_all(b"ok\n")?;
@@ -561,22 +805,28 @@ fn run_pressure(seconds: u64) {
     let workers = thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
+        .saturating_add(2)
         .min(12);
     let stop = Instant::now() + Duration::from_secs(seconds);
+    let start = Arc::new(Barrier::new(workers + 1));
     let mut threads = Vec::with_capacity(workers);
     for index in 0..workers {
+        let start = Arc::clone(&start);
         threads.push(
             thread::Builder::new()
                 .name(format!("lab-pressure-{index}"))
                 .spawn(move || {
+                    set_thread_qos(QOS_CLASS_USER_INTERACTIVE);
+                    start.wait();
                     while Instant::now() < stop {
                         lab_ready_pressure();
-                        thread::sleep(Duration::from_millis(37));
+                        thread::sleep(Duration::from_millis(14));
                     }
                 })
                 .unwrap(),
         );
     }
+    start.wait();
     for thread in threads {
         thread.join().unwrap();
     }

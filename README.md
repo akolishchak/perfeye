@@ -1,296 +1,387 @@
 # perfscan
 
-`perfscan` reads an Apple `.atrc` file directly, reconstructs scheduler state for one selected process and the external threads reached through its wake chain, attaches context-switch stacks to RUN slices, and reports CPU work and scheduler-visible latency contributions.
+`perfscan` explains latency involving one process from recorded scheduler activity. It reconstructs when threads executed, waited for a CPU, or were blocked; follows work handed between threads and processes; and finds the sequence of work that determined how long an activation took.
 
-It does not expand the trace to JSON.
+The process being investigated is called the **target**.
+
+An external thread whose wake starts new target work is called a **client**. The work followed from one such activation to its completion is an **episode**.
 
 ## Build and run
 
 ```sh
 cargo build --release
 
-# Find candidate processes.
-target/release/perfscan processes trace.atrc
+# List processes found in a trace.
+cargo run --release --bin perfscan -- processes TRACE
 
 # Analyze one process.
-target/release/perfscan analyze trace.atrc --pid 1234
-target/release/perfscan analyze trace.atrc --process WindowServer --top 10
+cargo run --release --bin perfscan -- analyze TRACE --pid 1234
+cargo run --release --bin perfscan -- analyze TRACE --process application
 
-# Also export the detailed scheduler graph.
-target/release/perfscan analyze trace.atrc \
-  --pid 1234 \
-  --dot trace.dot
+# Export the detailed graph.
+cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --dot graph.dot
 ```
 
-If no process is selected, the highest-CPU non-kernel process is selected and identified in the output. `--top N` controls process, dependency, and stack result limits.
+The trace reader is selected by the build. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the non-system process with the most reconstructed CPU time.
 
-## Validation workload
+## Scheduler information used by perfscan
 
-`perfscan-fixture` is a synthetic target for validating capture and analysis semantics before trusting results from a real application:
+A scheduler decides which runnable thread owns each CPU. A thread can therefore spend time in three fundamentally different ways:
 
-```sh
-cargo build --release --bin perfscan-fixture
+- executing on a CPU;
+- able to execute but waiting for a CPU;
+- blocked until some event makes it runnable.
 
-# Run every scenario (about two seconds, including brief CPU oversubscription).
-target/release/perfscan-fixture all
+A **scheduler switch**, also called a context switch, ends one thread's ownership of a CPU and begins another thread's ownership. A context-switch stack is a stack captured at that boundary for the thread that stopped running.
 
-# Or isolate one scenario in a short trace.
-target/release/perfscan-fixture blocking
-target/release/perfscan-fixture cpu
-target/release/perfscan-fixture terminal-stack
-target/release/perfscan-fixture parallel
-target/release/perfscan-fixture preemption
-```
+To reconstruct those periods, a platform reader converts its native trace records into these normalized events:
 
-The program prints its ground truth. Its deliberately named, non-inlined functions test blocking and wake-site stacks, a 70/30 CPU attribution split, the difference between CPU work and a terminal blocking stack, and parallel 100/90 ms branches whose ideal removal benefit is only 10 ms. The `preemption` scenario briefly oversubscribes the available CPUs; use the individual scenarios when minimizing capture overhead.
-
-Context-switch stacks can show where execution stopped and explain block sites. A capture with few preemptions provides limited evidence about how CPU time was split between functions.
-
-## Latency laboratory
-
-`perfscan-lab` generates concurrent request paths for testing the complete latency analysis. Its default `mix` preset uses one target process and shared worker pool, several external caller processes, and separate external helpers:
-
-```sh
-scripts/run-lab.sh                    # build, record mix.atrc, and analyze it
-scripts/run-lab.sh chain              # isolate the external process chain
-scripts/run-lab.sh pool 8             # pool preset for eight seconds
-
-target/release/perfscan-lab          # mixed workload, four seconds
-target/release/perfscan-lab rt       # round trips only
-target/release/perfscan-lab fb       # fallback bursts only
-target/release/perfscan-lab controls # paths with no intended bottleneck
-target/release/perfscan-lab chain    # two external dependency hops
-target/release/perfscan-lab pool     # local worker handoffs
-target/release/perfscan-lab mix 8    # optional duration
-target/release/perfscan-lab list     # every individual scenario name
-```
-
-The launcher builds optimized release binaries with full DWARF information, records only scheduling and context-switch stacks, extracts the printed target PID, and writes the trace, recorder log, and perfscan report below `lab-output/`. It omits Apple's eager `Symbolication` provider to avoid its expensive post-processing pass; perfscan resolves only reported frames on demand. The binary prints the target PID followed by the role of every caller and helper PID. Public arguments stay deliberately small; child-process modes are internal implementation details.
-
-The workload names describe the scheduler path directly:
-
-| Workload | Path or delay introduced |
+| Event | Information required |
 | --- | --- |
-| `rt-cpu` | Caller → target CPU → caller. |
-| `rt-pool` | Caller → target → pool worker → target → caller. |
-| `rt-pool-chain` | Target passes work through pool workers A and B in series. |
-| `rt-parallel` | Two pool workers run 8 ms and 7 ms branches concurrently. |
-| `rt-wait` | A pool worker blocks on a 7 ms timer before returning. |
-| `rt-chain` | Target → external middle process → external leaf process, then back through the same chain. |
-| `rt-net` | Target blocks on a delayed loopback-socket helper. |
-| `rt-file` | Target writes and synchronizes a small temporary file. |
-| `rt-ready` | A quick pool return overlaps low-duty-cycle, unrelated CPU pressure to expose READY delay. |
-| `fb-*` | The corresponding work reaches quiescence without waking the initiating caller. |
-| `rt-fast`, `fb-fast`, `rt-pool-fast` | Fast controls that should not be presented as meaningful bottlenecks. |
-| `rt-offcritical` | Target replies after dispatching slower detached pool work; that work is not on the response path. |
+| Thread metadata | Thread ID, process ID, and process name. |
+| Scheduler switch | Timestamp, CPU, outgoing thread, incoming thread, and why the outgoing thread stopped running. |
+| Block | The thread that is about to become unable to run. |
+| Runnable | The thread made runnable and, for an ordinary wake, the thread that made it runnable. |
+| Context-switch stack | Stack frames captured when a thread stopped running. |
+| Integrity marker | Loss, ordering, or stack-capture failure reported by the trace source. |
 
-All workload functions that should appear in stacks are deliberately named `lab_*` and are not inlined. Each caller keeps only one request in flight, so a mixed run overlaps independent episodes without building an artificial unbounded queue. The READY workload's pressure process is not awakened by a request and therefore must not become a causal dependency of the target.
+The thread that causes a runnable event is the **waker**. The thread made runnable is the **wakee**. Timer expiry and similar events may have a wakee without a meaningful waker.
 
-Fresh isolated validation after the graph-lifecycle changes produced these results:
+All graph and latency algorithms operate on these normalized meanings. Native records are decoded incrementally and passed directly to each analysis pass. Event identifiers and file layouts remain inside the reader.
 
-- `scripts/run-lab.sh rt-chain 1`: 33 confident exact returns, one additional 83.7 us activation closed by the fallback rule, zero ambiguous returns or root merges, one final live root censored at trace end, and a roughly 7 ms critical path whose largest CPU contributor is the external leaf's 5 ms `lab_external_leaf_cpu` work;
-- `scripts/run-lab.sh fb-chain 1`: 43 confident fallback boundaries, zero exact returns or root merges, and one final dormant root censored rather than assigned a fabricated latency;
-- `scripts/run-lab.sh chain 2`: the simultaneous round-trip and fallback streams share the same helper threads, so all 60 observed returns are retained but marked ambiguous. This is the intended result when scheduler events cannot identify which request owns shared service work.
+## Two analysis passes
 
-Both isolated captures had matching switch/kernel-stack counts and zero loss, stack-error, timestamp-regression, or CPU-continuity markers. Reported local frames resolved through the release dSYM to the named lab functions and source lines.
+The reader streams the trace twice.
+
+### First pass: inventory
+
+The first pass examines the complete scheduler stream. It builds the thread-to-process map, measures CPU work by thread and process, records the trace time range, and checks global event continuity.
+
+CPU work is reconstructed independently on each CPU. A switch closes the running interval of the outgoing thread and starts one for the incoming thread. If the recorded outgoing thread differs from the thread expected to be running on that CPU, the pass records a continuity mismatch. A switch at the beginning of the trace has no known start time, so that initial interval is treated as incomplete.
+
+A self-switch names the same outgoing and incoming thread. It leaves the existing running interval open because the thread never lost the CPU.
+
+When a trace source provides a separate confirmation of the thread dispatched to a CPU, the first pass checks that it agrees with the incoming thread named by the switch.
+
+The inventory supplies process selection, the complete target thread set, resource totals, and integrity information to the second pass.
+
+### Second pass: graph construction
+
+The second pass replays the same events and creates the scheduler graph described below. It begins with the target's threads. External threads are added when work carrying a client activation reaches them through a wake.
+
+The graph stores every reconstructable target state and the external states reached while following target activity. The initiating client is also recorded even when its own scheduler states are outside the graph.
 
 ## Graph model: from scheduler events to causal latency
 
-The graph answers three questions around one selected process:
+The graph connects work that had to occur in a particular order. One state depends on an earlier state when it is the same thread continuing, or when the earlier thread woke the later thread. This ordering is called **causality** here. It describes prerequisites visible to the scheduler; application request identity is a separate kind of information.
 
-1. During every reconstructable interval, was each thread running, runnable, or blocked?
-2. When work crossed from one thread to another, which thread made the other thread runnable?
-3. Did work return to the exact blocked client, or otherwise reach causal quiescence as a fallback burst?
+The graph contains three kinds of information:
 
-It is a **target-centered, cross-process causal graph**, not a collection of independent thread timelines. Each thread has its own sequence of state nodes, while timestamped wake edges connect work across threads and process boundaries. Every node records its PID and process name. Durations come from scheduler transitions, not samples.
+1. **State nodes** describe what one thread was doing during a time interval.
+2. **Edges** connect consecutive work on one thread or a wake between threads.
+3. **Client roots** label work originating from an external activation of the target.
 
-The graph is deliberately not built for every thread on the machine. Construction has two bounded passes:
-
-1. The inventory pass reconstructs scheduler integrity, CPU work, and the thread-to-process map. It does not infer dependencies from trace-wide process reachability.
-2. The graph pass starts a causal root when an external thread makes a target thread runnable and that target activation has no live rooted continuation. That root follows chronological wakes from the target into external services and back. A wake that resumes a rooted target `WAIT` continues the existing episode instead of becoming a new client root. Kernel PID 0 is never admitted as a client.
-
-Consequently, the report distinguishes:
-
-- **client root**: an observed external-client-to-target wake;
-- **reached external work**: a chronological wake descendant of that root;
-- **exact-thread return**: the target later makes the same initiating client thread runnable after that client was observed blocking;
-- **dormant root**: every currently known descendant is blocked, but the episode remains open because a dependency may still wake it;
-- **fallback burst**: a dormant root is later delimited by a new activation from the same initiating client without an intervening exact return;
-- **critical-path contributor**: external work lies on the longest causal chain from the client root to its exact-thread return or fallback quiescence.
-
-If independently rooted work merges on one scheduler path, the node retains every live root rather than choosing one. All involved roots are marked ambiguous and excluded from confident latency distributions. An exact return can still complete its matching root later. The graph never turns a trace-wide process cycle into a request dependency.
+A client root stores the initiating process, initiating thread, and activation timestamp. Nodes reached from that activation carry the root forward. Several roots can be active at once, and one node can carry more than one root.
 
 ### State nodes
 
-A node is one uninterrupted scheduler state for one thread:
+Each node represents one uninterrupted state of one thread. It records the thread ID, process ID, process name, start and end timestamps, and the CPU number for running states.
 
-| State | Exact meaning | Starts when | Ends when | What its duration measures |
+| State | Meaning | Starts when | Ends when | Duration measures |
 | --- | --- | --- | --- | --- |
-| `RUN` | The thread owns a CPU. | The scheduler switches the thread in. | The scheduler switches it out. | CPU work. |
-| `READY` | The thread can run but does not currently own a CPU. | It is made runnable, or it is switched out without blocking. | It is scheduled onto a CPU. | Scheduler/CPU-availability delay. |
-| `WAIT` | The thread cannot run because it is blocked. | A blocking thread is switched out. | A runnable/wake event makes it READY; a later scheduler switch makes it RUNNING. | Blocking/dependency delay. |
+| `RUN` | The thread owns a CPU. | The scheduler switches it in. | The scheduler switches it out. | CPU execution. |
+| `READY` | The thread can execute and is waiting for a CPU. | A wake makes it runnable, or it is switched out while remaining runnable. | The scheduler switches it in. | Scheduling and CPU-availability delay. |
+| `WAIT` | The thread is blocked and cannot execute. | A block is followed by switch-out. | It is made runnable or switched in directly. | Blocked time. |
 
-For example, a thread that is awakened, waits 12 microseconds for a CPU, runs for 80 microseconds, and then blocks produces:
+For example:
 
 ```text
 READY [0 us, 12 us)  ->  RUN [12 us, 92 us)  ->  WAIT [92 us, ...)
        12 us                    80 us
 ```
 
-Intervals are half-open: the state ending at timestamp `t` and the next state starting at `t` do not overlap. RUN nodes also record the CPU number. A scheduler event whose outgoing and incoming thread are identical is a self-switch and does not split the RUN interval.
+Intervals are half-open: a state ending at timestamp `t` and the next state starting at `t` do not overlap. A node with only one known boundary lies partly outside the trace and is marked incomplete instead of receiving an invented duration.
 
-The state transition rules are:
+### State transitions
 
-| Trace observation | Graph operation |
+Events are processed in timestamp order:
+
+| Normalized observation | State change and graph operation |
 | --- | --- |
-| A normal scheduler switch | Close the outgoing `RUN`. Open `WAIT` if it had a preceding block marker; otherwise open `READY`. Close the incoming thread's old state and open `RUN`. |
-| `MACH_BLOCK` followed by switch-out | Mark the outgoing thread as blocked, producing `RUN -> WAIT`. |
-| Normal `MACH_MKRUNNABLE` (`THREAD_AWAKENED`) | Change the wakee from `WAIT -> READY` and add a wake edge from the current waker. An external-to-target wake starts a root only if there is no live continuation; otherwise it resumes the existing root. A live rooted path can admit a previously untracked external service thread. |
-| Timeout/interruption `MACH_MKRUNNABLE` | Change the wakee from `WAIT -> READY` without assigning the currently interrupted thread as its waker. Timer expiry can execute while an unrelated user thread is current. |
-| `MACH_STKHANDOFF` | A context switch implemented by transferring a kernel stack to the incoming thread. It has the same state-transition role as `MACH_SCHED`; it does **not** mean the outgoing thread woke the incoming thread. |
-| Context-switch stack records | Attach the kernel and, when present, user stack to the `RUN` node that just ended. |
+| Block followed by switch-out | Close the outgoing `RUN` and open `WAIT` for the same thread. |
+| Switch-out with no preceding block | Close the outgoing `RUN` and open `READY`; the thread remained runnable. |
+| Switch-in | Close the incoming thread's previous state and open `RUN` on the event's CPU. |
+| Ordinary wake | Change the wakee from `WAIT` to `READY` and add a wake edge from the current state of the waker. |
+| Timer or interruption makes a thread runnable | Change the wakee from `WAIT` to `READY` with no wake edge. The currently executing thread is not used as the cause. |
+| Switch-in with no preceding runnable event | Change the incoming thread directly from its previous state to `RUN`. Timing is preserved, while the wake source remains unknown. |
+| Direct scheduler handoff | Apply the ordinary outgoing and incoming switch transitions. A handoff is a scheduling mechanism, so it supplies no wake edge between those threads. |
+| Context-switch stack | Attach the available user and kernel frames to the `RUN` node that just ended. |
+
+A completed `RUN` is also labeled by how it ended: blocking, involuntary preemption, voluntary yield, or another runnable switch-out. An **involuntary preemption** means the scheduler removed the thread from its CPU while the thread remained runnable. These labels determine how the switch-out stack can be interpreted later.
+
+A wake for a thread already in `READY`, or for a thread still in `RUN`, is counted as an anomalous or duplicate event and does not create another state transition.
 
 ### Edges
 
-There are only two edge types:
+The graph has two edge types:
 
-- A **continuation edge** connects consecutive states of the same thread, such as `READY -> RUN` or `RUN -> WAIT`. It means “this is the same thread continuing through a scheduler transition.”
-- A **wake edge** connects the waker's current node to the wakee's new `READY` or `RUN` node. It means “the scheduler observed this thread making that thread runnable.” The two nodes may have different PIDs.
+- A **continuation edge** joins consecutive states of the same thread, such as `READY → RUN` or `RUN → WAIT`.
+- A **wake edge** joins the waker's current state to the wakee's new `READY` state. The two threads can belong to different processes.
 
-Wake edges are timestamped independently of node boundaries. A thread can wake another thread in the middle of its RUN node and continue running afterward.
+A wake edge stores the wake timestamp separately from the node boundaries. A thread can wake another thread in the middle of its `RUN` interval and continue executing afterward.
+
+### Which external work enters the graph
+
+An ordinary wake from an external thread to the target can start a client root. Once a state carries an open root, an ordinary wake from that state transfers the root to the wakee. A previously unseen external thread enters the graph at that point. Its later wakes can extend the same root to more threads or return it to the target.
+
+Reachability controls which external states are tracked. Critical-path calculation, described below, separately determines which of those states contributed to completion latency.
+
+The client thread that starts a root does not need a graph node. Its process ID, thread ID, and wake time come from the activation event. Block events are observed for all threads, allowing the root to remember whether that client later blocked.
 
 ### Concrete client round trip
 
-In this example client thread C activates target thread T1 and blocks. T1 calls service thread S1, receives the nested return, and finally makes that same C thread runnable. The response wake, rather than target quiescence, ends the measured round trip.
+In this example, client thread C activates target thread T1. T1 wakes service thread S1 while T1 is running. S1 later wakes T1, and T1 completes the episode by waking the same client thread.
 
 ```mermaid
 flowchart LR
-    C0["client/C RUN"] -. "wake target @ 0 ms" .-> A["target/T1 READY<br/>0-1 ms"]
-    C0 --> CW["client/C WAIT<br/>0-9 ms"]
+    R["client root: C wakes target @ 0 ms"] -. "starts" .-> A["target/T1 READY<br/>0-1 ms"]
     A --> B["target/T1 RUN<br/>1-4 ms"]
     B --> C["target/T1 WAIT<br/>4-7 ms"]
     C --> F["target/T1 READY<br/>7-8 ms"]
     F --> G["target/T1 RUN<br/>8-9 ms"]
 
-    W["service/S1 WAIT<br/>before 3 ms"] --> D["service/S1 READY<br/>3-4 ms"]
-    D --> E["service/S1 RUN<br/>4-8 ms"]
+    D["service/S1 READY<br/>3-4 ms"] --> E["service/S1 RUN<br/>4-8 ms"]
     E --> I["service/S1 WAIT<br/>from 8 ms"]
 
-    B -. "cross-process wake S1 @ 3 ms" .-> D
+    B -. "wake S1 @ 3 ms" .-> D
     E -. "wake T1 @ 7 ms" .-> F
-    G -. "response: wake same C @ 9 ms" .-> CR["client/C READY"]
-    CR --> CJ["client/C RUN @ 10 ms"]
+    G -. "wake client C @ 9 ms" .-> Z["round-trip completion"]
 ```
 
-Solid arrows are same-thread continuation. Dashed arrows are wakes. Notice that `wake S1 @ 3 ms` leaves the middle of T1's `RUN [1,4)` node. The graph stores the exact wake timestamp rather than pretending that the whole RUN node preceded S1.
+Solid arrows are continuations of one thread. Dashed arrows are wakes or episode boundaries. The client is root and completion metadata in this graph; target and reached service activity are state nodes.
 
 ### Client roots and completion
 
-An external thread that makes a target thread runnable creates a candidate root only when the target activation has no existing rooted continuation. The root is identified by client PID, client TID, and timestamp. The target need not be process-wide idle: several client roots may coexist on different target threads.
+A new root is created when an external thread wakes the target and the target activation has no open root to continue. The client identity must resolve to an ordinary process outside the target; activations with missing or system-process identity are counted as unattributed. The root is identified by:
 
-A root becomes a **confident scheduler round trip** only when the initiating client thread is observed blocking and a causally rooted target thread later changes that exact client TID from `WAIT` to `READY` through a normal scheduler wake event.
+```text
+initiating process ID + initiating thread ID + activation timestamp
+```
 
-For exact-thread returns, the report measures both:
+The target does not need to be idle as a process. Independent roots can begin on different target threads.
 
-- **response-wake latency**: client-to-target wake until the target wakes the same client;
-- **client-resume latency**: client-to-target wake until that client is actually scheduled to RUN.
+#### Exact return to the client
 
-If all causal descendants become `WAIT` before an exact return, the root becomes **dormant**, not complete. Its provenance remains attached to those `WAIT` nodes. A dependency wake can therefore resume the same episode and its blocked duration becomes part of the critical path.
+A root completes as a confident round trip when:
 
-For one-way activity, a later independent activation from the same initiating client confirms that the previous dormant interval was a fallback boundary. The fallback ends retroactively at the first rooted quiescence timestamp, not at the later activation. The new activation then starts a new root. A dormant root at trace end remains live and censored: the trace boundary cannot prove whether it had finished or was still awaiting a response.
+1. the initiating client thread is observed blocking after the activation;
+2. a target thread carrying that root later makes the exact same client thread runnable through an ordinary wake.
 
-This fallback rule covers repeated notifications and similar streams without imposing an arbitrary timeout. A single one-way episode at the very end of a trace cannot receive a confident latency from scheduler events alone.
+The activation-to-response-wake interval is retained as response latency. If the client is subsequently scheduled, the activation-to-client-`RUN` interval is retained as resume latency.
 
-When two live roots reach the same scheduler state, scheduler events cannot identify which request owns the subsequent work. The state carries both roots forward, both are marked ambiguous, and later exact returns complete the matching roots. Completed ambiguous returns are reported but excluded from confident distributions. An unrooted external wake of a target `WAIT` continues its existing root conservatively rather than inventing a new client root; scheduler events alone cannot prove whether that wake was a dependency response or unrelated input.
+A target wake of the client without an observed client block is counted as an unconfirmed return. The root stays open because the required request/response sequence was not established.
 
-For every confident round trip or fallback burst, the report calculates:
+#### Dormant roots and fallback completion
 
-- response-wake and, when observed, client-resume latency;
-- the longest causal chain through target and external RUN, READY, and WAIT states;
-- recurring critical-path signatures and an automated diagnosis of their latency contribution.
+One-way notifications may finish without waking the initiating client. To handle them, every root counts its target states currently in `RUN` or `READY`.
 
-Whole-trace target and reached-external CPU work remain separate resource metrics. They are not attributed to individual concurrent roots. WAIT totals can exceed the trace window because they are summed over threads.
+When that count becomes zero, the root becomes **dormant**. Dormancy means the target has reached a possible stopping point. The root records the timestamp and the longest path that has returned to the target by then, and remains open.
+
+External states keep carrying the dormant root. If one later wakes the target, the same episode resumes: the previous stopping point is cleared, target work continues, and a later dormant point can replace it. Continued execution in an external branch leaves the target stopping point unchanged until that branch wakes the target.
+
+When the same client thread later starts a new independent activation, the new activation confirms the preceding dormant point as a **fallback completion**. The earlier episode ends at its latest target-dormancy timestamp, and the new activation starts a new root.
+
+This rule uses repeated activity to establish boundaries instead of an inactivity timeout. A dormant root still open at the end of the trace is **censored**: the available events do not establish whether more work would have returned later, so no fallback latency is assigned.
+
+#### Conflicts and merged roots
+
+Each state retains a separate path for every root that reaches it. When different roots meet on one state, the graph keeps all of them and marks the roots **ambiguous**, meaning the scheduler cannot identify which request owns the shared work. Later exact returns can still close their matching roots. Ambiguous completions are excluded from confident latency distributions.
+
+If an untracked external thread wakes a target `WAIT` already carrying a root, the existing root continues through the target. The waker has no state node to attach as a predecessor, so its contribution and relationship to the application request remain unknown.
+
+If the same client starts a new root while its earlier root is still active and has no dormant boundary, the earlier root is closed as abandoned and ambiguous. The overlapping activity provides no supported completion point for it.
 
 ### Timestamp-aware critical path
 
-At each continuation or wake, the builder retains the longest causal predecessor separately for every live client root. At a wake, the new node can depend on both the wakee's prior WAIT history and the waker's execution history; the longer predecessor for that root becomes its critical predecessor. Roots are never discarded merely because another root has a longer path through the same node.
+The **critical path** is the longest ordered chain of scheduler states from a client activation to its exact return or fallback completion. It represents the sequence whose timing determined completion.
 
-The calculation uses an edge's exact timestamp. In the example, T1 wakes S1 at 3 ms but keeps running until 4 ms. A critical path following the wake includes only T1's RUN prefix through 3 ms. Counting the entire `RUN [1,4)` node before S1's work would incorrectly serialize time that can overlap.
+For every root carried by a node, the node stores:
 
-The resulting critical path explains the longest scheduler-visible chain ending either at the target's response wake to the initiating client or at rooted quiescence for a fallback burst. Its RUN, READY, and WAIT components distinguish:
+- accumulated duration before entering the node;
+- the preceding node on the longest path for that root;
+- the exact timestamp through which that preceding node contributes.
 
-- execution time that could potentially be reduced by doing less CPU work;
-- runnable delay caused by scheduling or CPU contention;
-- blocked time on the scheduler-visible causal chain.
+At a continuation, the prior state contributes through the transition timestamp. At a wake, the new `READY` state has two possible histories for each root:
 
-Recurring critical paths are grouped by initiating process, state/process sequence, and blocking-site stack signature rather than thread ID, so equivalent behavior from different worker threads of the same source is aggregated. Paths from different initiating processes are never combined into one diagnosis. Terminal RUN stacks are deliberately excluded from path identity because a stack captured after a RUN prefix is not necessarily code that executed throughout that prefix. The “observation critical union” merges overlapping critical-path time ranges before summing them; it does not double-count concurrent round trips.
+1. the wakee's previous `WAIT` history;
+2. the waker's history through the exact wake timestamp.
+
+The longer history becomes the predecessor for that root. One best predecessor is retained independently for every root, so a longer path from another root never displaces it.
+
+Exact wake time is essential. In the example, T1 wakes S1 at 3 ms and keeps running until 4 ms. A path following the wake contains T1's `RUN` only through 3 ms. Adding the complete `RUN [1,4)` would place overlapping work in sequence and overstate latency.
+
+The same rule handles parallel branches. If two branches run concurrently for 8 ms and 7 ms before joining, their join selects the longer prerequisite history rather than adding 15 ms of serial work.
+
+Completion stores the final path record. Following its predecessor links backward reconstructs the critical path, including partial nodes cut at wake timestamps. Its segments are then divided by scheduler state:
+
+- `RUN` is CPU execution;
+- `READY` is scheduling or CPU-availability delay;
+- `WAIT` is blocked time.
+
+Resource accounting remains separate from episode attribution. Target CPU work and reached-external CPU work sum every complete `RUN` node once. Critical paths use only the portions assigned to individual episodes. When several roots share a node, whole-trace CPU work is not arbitrarily divided between them. State totals summed across threads can exceed the trace window because threads can overlap; this is especially common for `WAIT`.
+
+For a set of confident completed episodes, overlapping critical-path time ranges are merged into a **critical union**. This is the distinct wall-clock time covered by at least one critical path. The ordinary sum of episode durations counts each episode separately and can therefore be larger.
+
+### Grouping repeated critical paths
+
+Each confident completed episode produces one full critical path. Grouping compares these paths across episodes; it does not group subpaths within one episode.
+
+A **stack signature** is a stable digest of captured stack frames. Paths are considered equivalent when they have the same:
+
+- initiating client process;
+- ordered sequence of scheduler states and process IDs;
+- stack signature for the code that began each `WAIT`.
+
+Adjacent identical state/process entries collapse into one entry in the path signature. Thread IDs are omitted so equivalent work performed by different workers in the same process forms one group. Different initiating processes always form different groups.
+
+An involuntary preemption can split a logical CPU phase into `RUN → READY → RUN` on the same thread. The middle `READY` is omitted from the grouping signature when the first `RUN` is explicitly marked as preempted. Its duration remains fully included as scheduling delay.
+
+Stacks captured when `RUN` ends are excluded from path identity. Such a stack describes code at the end of the interval and cannot characterize all CPU work in that interval.
 
 ### Automated latency diagnosis
 
-The default report does not stop at naming a path or printing its state chain. It ranks recurring critical-path patterns by summed critical latency, separately for exact client round trips and fallback bursts, and diagnoses at most three in each category to keep the output focused (`--top` can lower that count). That sum ranks repeated observations; the separately reported critical union is the non-overlapping wall-clock total. For each selected pattern it reports:
+For every path group, the analysis accumulates:
 
-- total occurrence count, total critical latency, p95, and maximum;
-- the single initiating process represented by that group;
-- the complete latency split into CPU execution, READY scheduling delay, and WAIT blocking time;
-- the dominant category and its largest concrete contributor.
+- occurrence count;
+- summed critical duration;
+- p95 duration, meaning 95% of occurrences are no slower than this value;
+- maximum duration;
+- total `RUN`, `READY`, and `WAIT` contribution;
+- concrete contributors within each state category.
 
-The actionable detail depends on the dominant category:
+Confident round trips and confident fallback completions are ranked separately. Selection reserves places for three different questions:
 
-| Dominant contribution | Detail shown |
-| --- | --- |
-| CPU (`RUN`) | Process, representative thread, accumulated/largest RUN time, plus the most frequently observed symbolicated preemption site from that same process whenever one exists. Exact observation and RUN coverage are shown; RUN time is not assigned to that site. |
-| Scheduling (`READY`) | Delayed process and representative thread, accumulated/largest runnable delay, and the scheduler-observed waking thread when available. |
-| Blocking (`WAIT`) | Blocked process and representative thread, accumulated/largest wait, the symbolicated stack captured when that thread blocked, and the scheduler-observed thread that later woke it. |
+1. Which group accounts for the most total critical time?
+2. Which group has the worst p95?
+3. Which group contains the worst single occurrence?
 
-If no single process or blocking site accounts for at least half of the dominant category, the report says that the time is distributed instead of presenting a weak contributor as the bottleneck. CPU preemption sites use the separate evidence rules described below. A WAIT wake source is scheduler evidence only: without IPC, lock, or syscall events it is not proof of the semantic object being awaited.
+Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected in each completion category; a lower `--top` value reduces that limit.
 
-“Dominant contribution” means only the largest component of the observed path. It is not, by itself, a claim that the latency violates a requirement. `perfscan` has no application latency budget or baseline, so a fast control may still be ranked when it is the largest available observation, but it is not labeled a performance issue.
+The state with the largest accumulated duration is the dominant contribution. Contributors within that state are aggregated as follows:
 
-This is scheduler causality, not application semantics. It can prove that one observed thread made another runnable and that a rooted target path later woke the initiating client thread, but it cannot prove which IPC message, request, queue item, or lock connected those events. In particular, IPC delivered to an already-runnable shared service thread has no new scheduler wake and is invisible here; a busy service thread may also mix unrelated requests. No Mach IPC events are parsed. An implicit `WAIT -> RUN` preserves timing but cannot identify its source.
+| State | Contributor identity | Evidence retained |
+| --- | --- | --- |
+| `RUN` | Process and exact thread | Total CPU time, interval count, largest interval, and strongest observed preemption stack for that thread. |
+| `READY` | Process and exact delayed thread | Total delay, interval count, largest interval, and the observed waker for the representative interval. |
+| `WAIT` | Process and blocking-stack signature | Total wait, wait count, largest wait, representative blocked thread, blocking stack, and later waker. |
 
-### DOT export
+The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of the dominant state. When the largest contributor accounts for less than half, the contribution is classified as distributed.
 
-With `--dot FILE`, each graph node includes its PID, process name, state, thread ID, duration, CPU for RUN nodes, and terminal stack signature. In the DOT file:
+This ranking compares observations inside the trace. It uses no latency requirement or historical baseline. “Dominant” therefore means the largest measured component, rather than a judgment that the episode is unacceptably slow.
 
-- green nodes are RUN;
-- yellow nodes are READY;
-- blue nodes are WAIT;
-- solid gray edges are continuation;
+## Stack attachment and interpretation
+
+The stack input consists of context-switch stacks rather than periodic samples. A stack is paired with the outgoing `RUN` that just ended, using its thread and CPU context. It is never attached to the incoming thread merely because that thread becomes `RUN` at the same switch.
+
+Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames are preferred when available; kernel frames are used when user frames are unavailable. Stack scope follows the contributing state: evidence can belong to the target or to any external process reached by the episode.
+
+### Blocking stacks
+
+For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Waits from different worker threads can aggregate when they belong to the same process and have the same stack signature. The wake into the following state identifies the observed waker when a wake edge exists.
+
+The scheduler records the blocking code and the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
+
+### CPU preemption stacks
+
+For a `RUN` ending in involuntary preemption, the switch-out stack is a point observation of code executing when the scheduler removed the thread from the CPU.
+
+Path-specific CPU evidence uses the stack only when the critical path includes that `RUN` through its actual switch-out timestamp. When a path follows a wake from the middle of the `RUN`, the later switch-out stack is outside the selected segment and is not used for that segment.
+
+The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, the strongest site is the stack signature observed most often at its preempted endings. The analysis retains two coverage measurements:
+
+- occurrences of that site divided by all preempted endings for the contributor;
+- preempted endings divided by all `RUN` segments for the contributor.
+
+A single observed site is retained with its sparse coverage. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
+
+Whole-target CPU evidence is also aggregated independently of episode paths. Preemption stacks are grouped by signature and ranked by observation count. The sum of preceding `RUN` durations is kept only as context and is not assigned to the stack.
+
+### READY states
+
+A thread in `READY` is not executing, so it has no current stack. When its transition into `READY` came from an observed wake, the graph retains the waker's identity. A later stack from either thread belongs to a different moment and is not used as the cause of the scheduling delay.
+
+### Symbol resolution
+
+**Symbol resolution** converts captured instruction addresses into function names and source locations. It runs after latency analysis and only for stacks selected as evidence.
+
+The reader supplies a mapping from each process address to the executable or library loaded there. The resolver first uses symbols stored with the trace, then matching local binaries and debug artifacts when available. Stable image identifiers prevent an address from being resolved against the wrong binary. Unresolved frames retain their raw addresses.
+
+Local binaries used for source-level resolution must keep debug information and must be available to the resolver from the analysis workspace.
+
+## Capture integrity
+
+Integrity is evaluated independently from latency. Some trace sources encode one captured stack as a header followed by several frame records; the reader treats that sequence as one stack block and verifies that it is paired with the correct `RUN`. The analysis records:
+
+- trace loss and out-of-order markers;
+- stack-capture error records;
+- timestamp regressions;
+- outgoing-thread continuity on each CPU;
+- disagreement between a switch's incoming thread and a separate dispatch confirmation, when present;
+- total switches, self-switches, and stack headers;
+- kernel- and user-stack coverage for complete target `RUN` nodes;
+- stack headers that could not be paired with a `RUN`;
+- stack blocks that were replaced or ended before all frames arrived;
+- unexpected state transitions;
+- duplicate runnable events and runnable events for threads already running;
+- switch-outs where the tracked outgoing state was not `RUN`;
+- direct handoffs, timer expirations, and implicit `WAIT → RUN` transitions;
+- cross-process wake edges and target activations without usable client identity;
+- unconfirmed returns, merged roots, abandoned roots, and roots still open at trace end.
+
+The first and last state of a thread can extend beyond the capture window. These prefix and suffix states are marked incomplete and excluded wherever a complete duration or switch-out stack is required.
+
+Global switch and stack-header counts are reported separately because a capture may request stacks for only part of the scheduler stream. User-stack coverage is separate from kernel-stack coverage because a user context may be unavailable at a switch.
+
+Passing the loss, ordering, continuity, transition, and target stack-coverage checks establishes that the enabled scheduler stream can be reconstructed consistently. It cannot establish that event classes omitted by the capture configuration were recorded.
+
+## Limits of scheduler causality
+
+An ordinary wake proves that one observed thread made another thread runnable at a recorded time. It does not identify an application request, IPC message, queue entry, lock, file, or socket.
+
+This creates several limits:
+
+- Work delivered to an already-runnable service thread creates no new wake and therefore no new graph edge.
+- A shared service thread can mix unrelated requests before waking the target, causing roots to merge.
+- Timer-driven and implicit `WAIT → RUN` transitions preserve state timing without identifying a waker.
+- A scheduler-only input cannot distinguish a genuine dependency response from unrelated work that happens to wake a rooted target thread.
+- Exact request identity cannot be recovered after roots merge without an additional correlation source.
+
+The current graph input has no IPC message, lock, or application activity identifiers. Missing relationships remain unattributed, overlapping relationships remain ambiguous, and unfinished relationships remain censored.
+
+## DOT graph export
+
+`--dot FILE` writes every reconstructed state node and edge. Nodes include process, thread, state, duration, CPU for `RUN`, and switch-out stack signature.
+
+- green nodes are `RUN`;
+- yellow nodes are `READY`;
+- blue nodes are `WAIT`;
+- solid gray edges are continuations;
 - dashed blue edges are wakes.
 
-Large captures can produce very large DOT files because every scheduler interval is represented. Exporting does not render the graph; rendering the entire file with Graphviz can be substantially more expensive than the analysis itself.
+The export is a graph description. Rendering it is a separate Graphviz operation, and a graph from a large trace can be expensive to render in full.
 
-## What “complete” means
+## Platform adapter contract
 
-The report checks independent invariants:
+Scheduler reconstruction, graph construction, episode handling, integrity checks, and latency analysis are platform-independent. `src/reader.rs` is the boundary between native trace data and the normalized events used by those algorithms.
 
-- no `TRACE_LOST_EVENTS`, `TRACE_RETROGRADE_EVENTS`, or `TRACE_PAST_EVENTS` markers;
-- no `PERF_STK_Error` records;
-- the global scheduler-switch count and captured kernel-stack-header count are reported separately; a process-targeted stack action is not expected to sample every system-wide switch;
-- scheduler continuity on every CPU;
-- the selected process has a terminal kernel stack on every complete RUN slice;
-- user-stack coverage is reported separately because macOS conditionally omits user stacks when no user context is available;
-- stack-handoff context switches and rare `WAIT -> RUN` transitions without a separate runnable marker are counted separately; neither supplies the identity of a waker;
-- prefix and suffix states are treated as censored rather than invented.
+A platform reader must provide:
 
-Passing these checks establishes that the recorded scheduler stream can be reconstructed without observed transport gaps. It cannot prove that events disabled by the capture plan existed in the file.
+- stable process and thread identities;
+- timestamped scheduler switches with CPU, outgoing thread, incoming thread, and switch reason;
+- block events;
+- runnable events with waker and wakee identities when the source provides both;
+- loss and ordering markers;
+- context-switch stack records with well-defined attachment timing;
+- loaded-image metadata and a symbol resolver when symbolic stacks are required.
 
-## Stack interpretation
-
-This capture uses context-switch stacks only—there are no periodic samples. A stack decorates the RUN slice that ended at that switch, but its interpretation depends on why the RUN ended:
-
-- after `RUN -> WAIT`, it identifies the code that blocked and is used as blocking-site evidence;
-- after an involuntary preemption, it is a point observation of code executing at preemption and is used as CPU-code evidence;
-- it never receives the duration of the preceding RUN slice, because that slice may have executed other code.
-
-The whole-target section ranks involuntary-preemption sites by observation count and shows preceding RUN duration only as context. For a latency-path diagnosis, the most frequently observed site is displayed whenever at least one valid stack exists, including sparse evidence. It must come from the process identified as the largest CPU contributor. The report prints both `site observations / preempted RUN endings` and `preempted RUNs / all contributor RUNs`; neither ratio is CPU-time attribution.
-
-Stack scope follows the state being diagnosed and is not limited to the selected target process. A RUN preemption site belongs to the reported CPU-contributing process, which may be the target or a causally reached external process. A WAIT stack belongs to the blocked thread's process and is taken from its immediately preceding `RUN -> WAIT` switch. READY has no stack belonging to the delayed thread because that thread is not running. The current capture can report the scheduler-observed waker's identity, but it has no stack captured at the wake timestamp; using the waker's later switch-out stack would associate the wrong moment.
-
-The report displays the representative stack for each selected diagnosis with both raw addresses and symbols. It performs symbolication as a small on-demand pass over only those reported frames; it does not expand or symbolicate every stack in the trace. The macOS resolver first uses the trace's UUID/process maps and system symbols. If that API returns only `UUID\`offset`, perfscan treats it as unresolved, finds a matching local Mach-O or dSYM by UUID below the current working directory, and resolves the offset with the local debug information. Cargo dSYM symlinks are followed. Run the analyzer from a narrow build workspace that contains the captured binaries. Addresses that still cannot be resolved remain explicitly marked `<unresolved>`.
-
-## Portability
-
-The event model, graph construction, validation, and analysis are Rust and platform-independent. `src/reader.rs` is the adapter boundary. The first backend is macOS and uses a small C shim over Apple's private `ktrace` framework so `.atrc` is read efficiently in binary form. That private API may change between macOS releases.
-
-Future backends can feed the same normalized events from Linux scheduler tracepoints/perf/eBPF or Windows ETW. They must provide switch, block, runnable/wake with waker and wakee identities, thread-to-process metadata, loss markers, and context-switch stack records with equivalent semantics.
+A reader can leave a field unavailable when its source cannot provide it. The graph preserves the corresponding uncertainty through unknown wake sources, incomplete stack evidence, censored intervals, or ambiguous roots instead of fabricating the missing relationship.
