@@ -1,0 +1,11 @@
+[package]
+name = "perfscan"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[profile.release]
+debug = "full"
+split-debuginfo = "packed"
+strip = "none"

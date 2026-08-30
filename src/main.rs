@@ -1,0 +1,195 @@
+mod event;
+mod graph;
+mod inventory;
+mod reader;
+mod report;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use graph::GraphBuilder;
+use inventory::{Inventory, ProcessSummary};
+
+#[derive(Default)]
+struct Options {
+    trace: Option<PathBuf>,
+    list_only: bool,
+    pid: Option<i32>,
+    process: Option<String>,
+    top: usize,
+    dot: Option<PathBuf>,
+}
+
+fn usage() -> &'static str {
+    "Usage:\n  perfscan processes TRACE [--top N]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--dot FILE]\n  perfscan TRACE [analysis options]\n\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let mut options = Options {
+        top: 10,
+        ..Options::default()
+    };
+    if let Some(command) = args.peek().and_then(|value| value.to_str()) {
+        match command {
+            "processes" => {
+                options.list_only = true;
+                args.next();
+            }
+            "analyze" => {
+                args.next();
+            }
+            "help" | "--help" | "-h" => return Err(usage().to_owned()),
+            _ => {}
+        }
+    }
+    options.trace = args.next().map(PathBuf::from);
+    while let Some(argument) = args.next() {
+        let argument_text = argument
+            .to_str()
+            .ok_or_else(|| "options must be valid UTF-8".to_owned())?;
+        match argument_text {
+            "--pid" => {
+                options.pid = Some(
+                    parse_value(&mut args, "--pid")?
+                        .parse()
+                        .map_err(|error| format!("invalid --pid value: {error}"))?,
+                );
+            }
+            "--process" => options.process = Some(parse_value(&mut args, "--process")?),
+            "--top" => {
+                options.top = parse_value(&mut args, "--top")?
+                    .parse()
+                    .map_err(|error| format!("invalid --top value: {error}"))?;
+            }
+            "--dot" => options.dot = Some(PathBuf::from(parse_value_os(&mut args, "--dot")?)),
+            "--help" | "-h" => return Err(usage().to_owned()),
+            unknown => return Err(format!("unknown option {unknown}\n\n{}", usage())),
+        }
+    }
+    if options.trace.is_none() {
+        return Err(usage().to_owned());
+    }
+    if options.pid.is_some() && options.process.is_some() {
+        return Err("--pid and --process are mutually exclusive".to_owned());
+    }
+    Ok(options)
+}
+
+fn parse_value(
+    args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    option: &str,
+) -> Result<String, String> {
+    parse_value_os(args, option)?
+        .into_string()
+        .map_err(|_| format!("{option} value must be valid UTF-8"))
+}
+
+fn parse_value_os(
+    args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    option: &str,
+) -> Result<OsString, String> {
+    args.next()
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
+fn select_process<'a>(
+    options: &Options,
+    processes: &'a [ProcessSummary],
+) -> Result<(&'a ProcessSummary, bool), String> {
+    if let Some(pid) = options.pid {
+        return processes
+            .iter()
+            .find(|process| process.process_id == pid)
+            .map(|process| (process, false))
+            .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"));
+    }
+    if let Some(name) = &options.process {
+        if let Some(process) = processes
+            .iter()
+            .find(|process| process.process_name == *name)
+        {
+            return Ok((process, false));
+        }
+        let lowercase = name.to_lowercase();
+        let matches: Vec<_> = processes
+            .iter()
+            .filter(|process| process.process_name.to_lowercase().contains(&lowercase))
+            .collect();
+        return match matches.as_slice() {
+            [process] => Ok((process, false)),
+            [] => Err(format!(
+                "process {name:?} has no complete RUN slices in this trace"
+            )),
+            _ => Err(format!(
+                "process name {name:?} is ambiguous; select one of these pids: {}",
+                matches
+                    .iter()
+                    .map(|process| format!("{} ({})", process.process_id, process.process_name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
+    }
+    processes
+        .iter()
+        .find(|process| process.process_id > 0 && process.process_name != "kernel_task")
+        .map(|process| (process, true))
+        .ok_or_else(|| "no non-kernel process has complete RUN slices in this trace".to_owned())
+}
+
+fn run() -> Result<(), String> {
+    let options = parse_args()?;
+    let trace = options.trace.as_ref().unwrap();
+    if !trace.is_file() {
+        return Err(format!("trace file does not exist: {}", trace.display()));
+    }
+
+    let mut inventory = Inventory::default();
+    reader::read_trace(trace, &mut inventory)?;
+    let processes = inventory.process_summaries();
+    report::print_processes(&inventory, &processes, options.top);
+    if options.list_only {
+        return Ok(());
+    }
+
+    let (target, automatic) = select_process(&options, &processes)?;
+    if automatic {
+        println!(
+            "\nAuto-selected pid {} ({}) for analysis; use --pid or --process to choose another.",
+            target.process_id, target.process_name
+        );
+    }
+    let mut graph = GraphBuilder::new(
+        target.process_id,
+        target.process_name.clone(),
+        &inventory.threads,
+    );
+    reader::read_trace(trace, &mut graph)?;
+    graph.finalize();
+    let symbol_requests = report::reported_stack_requests(&graph, options.top);
+    let symbols = match reader::symbolicate_trace(trace, &symbol_requests) {
+        Ok(symbols) => symbols,
+        Err(error) => {
+            eprintln!("perfscan: warning: {error}; displaying raw stack addresses");
+            vec![None; symbol_requests.len()]
+        }
+    };
+    report::print_analysis(&inventory, &graph, options.top, &symbol_requests, &symbols);
+
+    if let Some(dot) = &options.dot {
+        graph.write_dot(dot)?;
+        println!("Graphviz graph written to {}", dot.display());
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("perfscan: {error}");
+        if error.starts_with("Usage:") {
+            std::process::exit(0);
+        }
+        std::process::exit(1);
+    }
+}
