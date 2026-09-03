@@ -27,7 +27,7 @@ fn usage() -> &'static str {
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut options = Options {
-        top: 10,
+        top: 3,
         ..Options::default()
     };
     if let Some(command) = args.peek().and_then(|value| value.to_str()) {
@@ -148,8 +148,8 @@ fn run() -> Result<(), String> {
     let mut inventory = Inventory::default();
     reader::read_trace(trace, &mut inventory)?;
     let processes = inventory.process_summaries();
-    report::print_processes(&inventory, &processes, options.top);
     if options.list_only {
+        report::print_processes(&inventory, &processes, options.top);
         return Ok(());
     }
 
@@ -167,7 +167,7 @@ fn run() -> Result<(), String> {
     );
     reader::read_trace(trace, &mut graph)?;
     graph.finalize();
-    let symbol_requests = report::reported_stack_requests(&graph, options.top);
+    let symbol_requests = report::reported_stack_requests(&inventory, &graph, options.top);
     let symbols = match reader::symbolicate_trace(trace, &symbol_requests) {
         Ok(symbols) => symbols,
         Err(error) => {

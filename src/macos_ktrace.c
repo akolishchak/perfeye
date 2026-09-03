@@ -37,6 +37,7 @@ typedef struct {
     uint32_t cpu_id;
     int32_t process_id;
     const char *process_name;
+    const char *thread_name;
 } atr_event_t;
 
 typedef int (*atr_event_callback_t)(void *context, const atr_event_t *event);
@@ -77,6 +78,9 @@ extern int ktrace_start(ktrace_session_t session, dispatch_queue_t queue);
 extern int ktrace_convert_timestamp_to_nanoseconds(ktrace_session_t session,
                                                    uint64_t timestamp,
                                                    uint64_t *nanoseconds);
+extern const char *ktrace_get_name_for_thread(ktrace_session_t session,
+                                              uint64_t thread_id)
+    __attribute__((weak_import));
 extern void *ktrace_create_dsym_search_configuration(void *configuration);
 extern void ktrace_set_uuid_map_enabled(ktrace_session_t session, bool enabled);
 extern void ktrace_dsym_search_configuration_add_dstroot_path(
@@ -127,6 +131,11 @@ int atr_macos_read_trace(const char *path, atr_event_callback_t callback,
         uint64_t timestamp_ns = source->timestamp;
         (void)ktrace_convert_timestamp_to_nanoseconds(
             session, source->timestamp, &timestamp_ns);
+        const char *thread_name = NULL;
+        if (ktrace_get_name_for_thread != NULL) {
+            thread_name =
+                ktrace_get_name_for_thread(session, source->thread_id);
+        }
         atr_event_t event = {
             .timestamp_ns = timestamp_ns,
             .args = {source->args[0], source->args[1], source->args[2],
@@ -136,6 +145,7 @@ int atr_macos_read_trace(const char *path, atr_event_callback_t callback,
             .cpu_id = source->cpu_id,
             .process_id = source->process_id,
             .process_name = source->process_name,
+            .thread_name = thread_name,
         };
         callback_error = callback(context, &event);
     });

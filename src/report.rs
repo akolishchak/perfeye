@@ -1,19 +1,29 @@
 use std::collections::{HashMap, HashSet};
 
+use rustc_demangle::try_demangle;
+
 use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind, format_duration};
-use crate::inventory::{Inventory, ProcessSummary};
+use crate::inventory::{Inventory, ProcessSummary, RunSlice};
 use crate::reader::SymbolRequest;
 
 const REPORTED_FRAME_COUNT: usize = 8;
-const DIAGNOSED_PATTERN_COUNT: usize = 3;
+const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
+const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
+const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
+const COMPACT_FRAME_COUNT: usize = 4;
 
 #[derive(Default)]
-struct StackWork {
-    work_ns: u64,
-    slices: usize,
-    user: bool,
+struct CpuThreadWork {
+    cpu_ns: u64,
+    preemptions: usize,
     thread_id: u64,
     process_id: i32,
+    sites: HashMap<u64, CpuSite>,
+}
+
+#[derive(Default)]
+struct CpuSite {
+    observations: usize,
     frames: Vec<u64>,
 }
 
@@ -47,19 +57,13 @@ impl StateTimes {
             StateKind::Wait => self.wait_ns,
         }
     }
-
-    fn dominant(self) -> StateKind {
-        [StateKind::Run, StateKind::Ready, StateKind::Wait]
-            .into_iter()
-            .max_by_key(|kind| self.get(*kind))
-            .unwrap_or(StateKind::Run)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ContributorKey {
     kind: StateKind,
     process_id: i32,
+    thread_id: Option<u64>,
     stack_signature: Option<u64>,
 }
 
@@ -71,6 +75,45 @@ struct Contributor {
     representative_node: usize,
     stack_node: Option<usize>,
     waker_node: Option<usize>,
+    ready_intervals: Vec<ReadyInterval>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadyInterval {
+    start_ns: u64,
+    end_ns: u64,
+    preempted_on_cpu: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadyInput {
+    thread_id: u64,
+    interval: ReadyInterval,
+}
+
+#[derive(Default)]
+struct SchedulingAnalysis {
+    idle_events_seen: bool,
+    saturated_ready_ns: u64,
+    threads: HashMap<u64, SchedulingThread>,
+    saturated_sites: HashMap<(i32, u64), CompetitorStack>,
+}
+
+#[derive(Default)]
+struct SchedulingThread {
+    process_id: i32,
+    direct_ns: u64,
+    direct_preemptions: usize,
+    saturated_cpu_ns: u64,
+    direct_stacks: HashMap<u64, CompetitorStack>,
+}
+
+#[derive(Default)]
+struct CompetitorStack {
+    snapshots: usize,
+    thread_id: u64,
+    thread_ids: HashSet<u64>,
+    frames: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -84,17 +127,17 @@ struct LatencyPattern {
     count: usize,
     total_span_ns: u64,
     spans: Vec<u64>,
+    dependency_paths: HashMap<Vec<(i32, u64)>, usize>,
     times: StateTimes,
     sources: HashMap<i32, usize>,
     contributors: HashMap<ContributorKey, Contributor>,
-    preemption_stacks: HashMap<(i32, u64), PreemptionEvidence>,
-    preemptions_by_process: HashMap<i32, usize>,
+    preemption_stacks: HashMap<(i32, u64, u64), PreemptionEvidence>,
+    preemptions_by_thread: HashMap<(i32, u64), usize>,
 }
 
 struct PreemptionAssessment<'a> {
     site: Option<&'a PreemptionEvidence>,
     preemptions: usize,
-    run_segments: usize,
 }
 
 #[derive(Default)]
@@ -102,13 +145,6 @@ struct GraphLinks {
     previous: HashMap<usize, usize>,
     next: HashMap<usize, usize>,
     waker: HashMap<usize, usize>,
-}
-
-#[derive(Default)]
-struct DependencySummary {
-    times: StateTimes,
-    wake_in: u64,
-    wake_out: u64,
 }
 
 pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limit: usize) {
@@ -141,703 +177,367 @@ pub fn print_analysis(
     symbol_requests: &[SymbolRequest],
     symbols: &[Option<String>],
 ) {
-    println!();
-    println!("PROCESS {} (pid {})", graph.target_name, graph.target_pid);
-    println!("TRACE WINDOW {}", format_duration(inventory.duration_ns()));
-    println!();
-
-    println!("CAPTURE COMPLETENESS");
-    println!("  transport loss markers       {}", inventory.loss_markers);
-    println!(
-        "  retrograde/past markers      {}/{}",
-        inventory.retrograde_markers, inventory.past_event_markers
-    );
-    println!("  stack error records          {}", inventory.stack_errors);
-    println!(
-        "  global switches / K headers   {}/{}",
-        inventory.switch_events, inventory.kernel_stack_headers
-    );
-    println!(
-        "  actual / self switch events   {}/{}",
-        inventory
-            .switch_events
-            .saturating_sub(inventory.self_switch_events),
-        inventory.self_switch_events
-    );
-    println!(
-        "  stream timestamp regressions {}",
-        inventory.timestamp_regressions
-    );
-    println!(
-        "  CPU continuity mismatches    {}",
-        inventory.switch_continuity_mismatches
-    );
-    println!(
-        "  dispatch target mismatches   {}",
-        inventory.dispatch_target_mismatches
-    );
-
     let runs: Vec<_> = graph
         .complete_nodes(StateKind::Run)
         .filter(|node| graph.is_target_node(node))
         .collect();
-    let kernel_stacks = runs
-        .iter()
-        .filter(|run| !run.kernel_stack.is_empty())
-        .count();
     let expected_user = runs.iter().filter(|run| run.user_stack_expected).count();
     let user_stacks = runs
         .iter()
         .filter(|run| run.user_stack_expected && !run.user_stack.is_empty())
         .count();
-    println!("  target complete RUN slices   {}", runs.len());
-    println!(
-        "  RUN slices with kernel stack {}/{}",
-        kernel_stacks,
-        runs.len()
-    );
-    println!(
-        "  rescheduled RUNs with ustack {}/{}",
-        user_stacks, expected_user
-    );
-    println!(
-        "  target orphan K/U headers    {}/{}",
-        graph.integrity.orphan_kernel_headers, graph.integrity.orphan_user_headers
-    );
-    println!(
-        "  target actual/self switches  {}/{}",
-        graph.integrity.target_switches, graph.integrity.target_self_switches
-    );
-    println!(
-        "  stack blocks replaced/partial {}/{}",
-        graph.integrity.replaced_stack_blocks, graph.integrity.incomplete_stack_blocks
-    );
-    println!(
-        "  closure state anomalies      {}",
-        graph.integrity.unexpected_state_transitions
-    );
-    println!(
-        "  target stack-handoff switches {}",
-        graph.integrity.target_stack_handoff_switches
-    );
-    println!(
-        "  target timer expirations     {}",
-        graph.integrity.target_timer_expirations
-    );
-    println!(
-        "  cross-process wake edges     {}",
-        graph.integrity.cross_process_wakes
-    );
-    println!(
-        "  unattributed target activates {}",
-        graph.integrity.unattributed_target_activations
-    );
-    println!(
-        "  closure switch-out anomalies {}",
-        graph.integrity.switch_out_not_running
-    );
-    println!(
-        "  implicit WAIT->RUN switches  {}",
-        graph.integrity.implicit_ready_switches
-    );
-    println!(
-        "  duplicate/running wake events {}/{}",
-        graph.integrity.duplicate_runnable_events, graph.integrity.runnable_while_running
-    );
     println!();
-
-    println!("TARGET WORK AND STATES");
     println!(
-        "  target CPU work              {}",
-        format_duration(graph.target_cpu_work_ns())
+        "PERFSCAN {} (pid {}) — {} trace",
+        graph.target_name,
+        graph.target_pid,
+        format_duration(inventory.duration_ns())
     );
-    println!(
-        "  reached external CPU work    {}",
-        format_duration(graph.dependency_cpu_work_ns())
-    );
-    println!(
-        "  causal-closure CPU work      {}",
-        format_duration(graph.total_cpu_work_ns())
-    );
-    println!(
-        "  observed target threads      {}",
-        graph.target_thread_count()
-    );
-    print_state_summary(graph, true);
-    print_run_end_summary(&runs);
-    println!();
-
-    print_dependencies(graph, stack_limit);
-
-    print_preemption_stacks(&runs, stack_limit, symbol_requests, symbols);
-    print_round_trips(graph, stack_limit, symbol_requests, symbols);
-    print_fallback_bursts(graph, stack_limit, symbol_requests, symbols);
-
-    println!("INTERPRETATION LIMITS");
-    println!(
-        "  * Stacks are attached to exact RUN slices at context switches; they are not periodic samples."
-    );
-    println!(
-        "  * A preemption stack is point evidence of code executing when an involuntary switch occurred; preceding RUN time is not assigned to that stack."
-    );
-    println!(
-        "  * A path-level preemption site is shown with its exact observation count even when sparse; it must belong to the reported CPU-contributing process."
-    );
-    println!(
-        "  * A WAIT diagnosis shows the stack captured when the blocked thread switched out; READY delay has no responsible code stack in this capture."
-    );
-    println!(
-        "  * Cross-process edges require an observed normal scheduler wake; queued IPC to an already-runnable worker is invisible without IPC events."
-    );
-    println!(
-        "  * Shared service threads can merge unrelated work, so scheduler causality cannot recover semantic request identity."
-    );
-    println!(
-        "  * Exact-thread returns require the initiating client block to be visible; unmatched roots are not assigned a latency."
-    );
-    println!(
-        "  * A fallback requires a later activation from the same client; dormant roots at trace end stay censored."
-    );
-}
-
-fn print_state_summary(graph: &GraphBuilder, target: bool) {
-    for kind in [StateKind::Run, StateKind::Ready, StateKind::Wait] {
-        let durations: Vec<_> = graph
-            .complete_nodes(kind)
-            .filter(|node| graph.is_target_node(node) == target)
-            .filter_map(|node| node.duration_ns())
-            .collect();
-        let total = durations.iter().copied().sum();
+    if graph.ambiguous_root_count() > 0 {
         println!(
-            "  {:<5} total / intervals       {:>12} / {}",
-            kind.label(),
-            format_duration(total),
-            durations.len()
-        );
-        if !durations.is_empty() {
-            println!(
-                "        p50 / p95 / p99 / max  {} / {} / {} / {}",
-                format_duration(percentile(&durations, 0.50)),
-                format_duration(percentile(&durations, 0.95)),
-                format_duration(percentile(&durations, 0.99)),
-                format_duration(*durations.iter().max().unwrap_or(&0))
-            );
-        }
-    }
-}
-
-fn print_run_end_summary(runs: &[&crate::graph::Node]) {
-    println!("  RUN endings:");
-    for (kind, label) in [
-        (RunEnd::Blocked, "blocked"),
-        (RunEnd::Preempted, "involuntary preemption"),
-        (RunEnd::Yielded, "yield"),
-        (RunEnd::RunnableOther, "other runnable"),
-    ] {
-        let matching: Vec<_> = runs
-            .iter()
-            .filter(|run| run.run_end == Some(kind))
-            .collect();
-        let preceding_run_ns = matching.iter().filter_map(|run| run.duration_ns()).sum();
-        println!(
-            "        {:<22} {:>6} slices, {:>11} preceding RUN",
-            label,
-            matching.len(),
-            format_duration(preceding_run_ns),
+            "WARNING: {} ambiguous root(s) excluded",
+            graph.ambiguous_root_count(),
         );
     }
-}
-
-fn dependency_summaries(graph: &GraphBuilder) -> HashMap<i32, DependencySummary> {
-    let mut summaries: HashMap<i32, DependencySummary> = HashMap::new();
-    for node in graph
-        .nodes
-        .iter()
-        .filter(|node| !graph.is_target_node(node))
+    if user_stacks < expected_user {
+        println!(
+            "WARNING: user stacks captured for {}/{} expected target runs",
+            user_stacks, expected_user,
+        );
+    }
+    if inventory.loss_markers > 0
+        || inventory.timestamp_regressions > 0
+        || inventory.switch_continuity_mismatches > 0
+        || inventory.dispatch_target_mismatches > 0
+        || inventory.stack_errors > 0
     {
-        if let Some(duration) = node.duration_ns() {
-            summaries
-                .entry(node.process_id)
-                .or_default()
-                .times
-                .add(node.kind, duration);
-        }
+        println!(
+            "WARNING: capture anomalies: loss {}, timestamp regressions {}, CPU continuity {}, dispatch {}, stack errors {}",
+            inventory.loss_markers,
+            inventory.timestamp_regressions,
+            inventory.switch_continuity_mismatches,
+            inventory.dispatch_target_mismatches,
+            inventory.stack_errors,
+        );
     }
-    for edge in &graph.edges {
-        if !matches!(edge.kind, crate::graph::EdgeKind::Wake) {
+    println!();
+
+    let patterns = latency_candidates(graph);
+    print_latency_diagnoses(
+        inventory,
+        graph,
+        &patterns,
+        stack_limit,
+        "TOP LATENCY CANDIDATES",
+        symbol_requests,
+        symbols,
+    );
+    print_target_cpu_usage(
+        inventory,
+        graph,
+        &runs,
+        stack_limit,
+        symbol_requests,
+        symbols,
+    );
+}
+
+fn ranked_cpu_threads(runs: &[&crate::graph::Node]) -> Vec<CpuThreadWork> {
+    let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
+    for run in runs {
+        let thread = threads.entry(run.thread_id).or_default();
+        thread.cpu_ns = thread.cpu_ns.saturating_add(run.duration_ns().unwrap_or(0));
+        thread.thread_id = run.thread_id;
+        thread.process_id = run.process_id;
+        if run.run_end != Some(RunEnd::Preempted) {
             continue;
         }
-        let from = graph.nodes[edge.from].process_id;
-        let to = graph.nodes[edge.to].process_id;
-        if from == to {
-            continue;
-        }
-        if from != graph.target_pid {
-            summaries.entry(from).or_default().wake_out += 1;
-        }
-        if to != graph.target_pid {
-            summaries.entry(to).or_default().wake_in += 1;
+        thread.preemptions += 1;
+        let frames = preferred_stack(run).1;
+        if let Some(signature) = short_stack_signature(frames, 2) {
+            let site = thread.sites.entry(signature).or_default();
+            site.observations += 1;
+            if site.frames.is_empty() {
+                site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+            }
         }
     }
-    summaries
+    let mut threads: Vec<_> = threads.into_values().collect();
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.cpu_ns));
+    threads
 }
 
-fn print_dependencies(graph: &GraphBuilder, limit: usize) {
-    let mut dependencies: Vec<_> = dependency_summaries(graph).into_iter().collect();
-    dependencies.sort_by_key(|(_, summary)| {
-        std::cmp::Reverse(
-            summary
-                .times
-                .run_ns
-                .saturating_add(summary.times.ready_ns)
-                .saturating_add(summary.times.wait_ns),
-        )
-    });
-
-    println!("REACHED EXTERNAL WORK");
-    println!("  Chronological descendants of client-rooted target activity.");
-    println!(
-        "  {:>7}  {:>7} {:>7}  {:>11} {:>11} {:>11}  process",
-        "pid", "wake-in", "wake-out", "RUN", "READY", "WAIT"
-    );
-    for (process_id, summary) in dependencies.iter().take(limit) {
-        println!(
-            "  {:>7}  {:>7} {:>7}  {:>11} {:>11} {:>11}  {}",
-            process_id,
-            summary.wake_in,
-            summary.wake_out,
-            format_duration(summary.times.run_ns),
-            format_duration(summary.times.ready_ns),
-            format_duration(summary.times.wait_ns),
-            graph.process_name(*process_id)
-        );
-    }
-    if dependencies.len() > limit {
-        println!(
-            "  ... {} more reached processes",
-            dependencies.len() - limit
-        );
-    }
-    if graph.dependency_cpu_work_ns() == 0 {
-        println!("  No rooted cross-process RUN slices were reached.");
-    }
-    println!();
+fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSite> {
+    thread
+        .sites
+        .values()
+        .filter(|site| site.observations >= 2)
+        .max_by_key(|site| site.observations)
 }
 
-fn ranked_preemption_stacks(runs: &[&crate::graph::Node]) -> Vec<(Option<u64>, StackWork)> {
-    let mut work: HashMap<Option<u64>, StackWork> = HashMap::new();
-    for run in runs
-        .iter()
-        .filter(|run| run.run_end == Some(RunEnd::Preempted))
-    {
-        let signature = run.stack_signature();
-        let aggregate = work.entry(signature).or_default();
-        aggregate.work_ns = aggregate
-            .work_ns
-            .saturating_add(run.duration_ns().unwrap_or(0));
-        aggregate.slices += 1;
-        if aggregate.frames.is_empty() {
-            aggregate.thread_id = run.thread_id;
-            aggregate.process_id = run.process_id;
-            let source = if !run.user_stack.is_empty() {
-                aggregate.user = true;
-                &run.user_stack
-            } else {
-                &run.kernel_stack
-            };
-            aggregate
-                .frames
-                .extend(source.iter().take(REPORTED_FRAME_COUNT));
+fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
+    trace_ns > 0
+        && cpu_ns.saturating_mul(100) >= trace_ns.saturating_mul(MIN_TARGET_CPU_CORE_PERCENT)
+}
+
+fn cpu_usage_candidates(
+    runs: &[&crate::graph::Node],
+    trace_ns: u64,
+    limit: usize,
+) -> (u64, Vec<CpuThreadWork>) {
+    let threads = ranked_cpu_threads(runs);
+    let total_cpu_ns = threads.iter().map(|thread| thread.cpu_ns).sum::<u64>();
+    if !sustained_target_cpu_usage(total_cpu_ns, trace_ns) {
+        return (total_cpu_ns, Vec::new());
+    }
+    let candidates = threads
+        .into_iter()
+        .enumerate()
+        .filter(|(index, thread)| {
+            *index == 0
+                || thread.cpu_ns.saturating_mul(100)
+                    >= total_cpu_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
+        })
+        .take(limit)
+        .map(|(_, thread)| thread)
+        .collect();
+    (total_cpu_ns, candidates)
+}
+
+fn short_stack_signature(frames: &[u64], depth: usize) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut count = 0;
+    for address in frames.iter().take(depth) {
+        count += 1;
+        for byte in address.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
         }
     }
-    let mut work: Vec<_> = work.into_iter().collect();
-    work.sort_by_key(|(_, aggregate)| std::cmp::Reverse((aggregate.slices, aggregate.work_ns)));
-    work
+    (count > 0).then_some(hash)
 }
 
-pub fn reported_stack_requests(graph: &GraphBuilder, limit: usize) -> Vec<SymbolRequest> {
+pub fn reported_stack_requests(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    limit: usize,
+) -> Vec<SymbolRequest> {
     let runs: Vec<_> = graph
         .complete_nodes(StateKind::Run)
         .filter(|node| graph.is_target_node(node))
         .collect();
-    let mut requests: Vec<_> = ranked_preemption_stacks(&runs)
+    let patterns = latency_candidates(graph);
+    let (_, cpu_candidates) = cpu_usage_candidates(&runs, inventory.duration_ns(), limit);
+    let mut requests: Vec<_> = cpu_candidates
         .into_iter()
-        .take(limit)
-        .flat_map(|(_, aggregate)| {
-            aggregate
-                .frames
+        .flat_map(|thread| {
+            strongest_repeated_site(&thread)
+                .map(|site| site.frames.clone())
+                .unwrap_or_default()
                 .into_iter()
                 .map(move |address| SymbolRequest {
-                    thread_id: aggregate.thread_id,
+                    thread_id: thread.thread_id,
                     address,
-                    process_id: aggregate.process_id,
+                    process_id: thread.process_id,
                 })
         })
         .collect();
 
-    let pattern_limit = limit.min(DIAGNOSED_PATTERN_COUNT);
-    let round_trip_patterns = latency_patterns(
-        graph,
-        graph
-            .confident_round_trips()
-            .map(|trip| (graph.critical_path(trip), trip.client_process_id)),
-    );
-    let fallback_patterns = latency_patterns(
-        graph,
-        graph
-            .confident_fallback_bursts()
-            .map(|burst| (graph.fallback_critical_path(burst), burst.client_process_id)),
-    );
-    append_diagnosis_stack_requests(graph, &round_trip_patterns, pattern_limit, &mut requests);
-    append_diagnosis_stack_requests(graph, &fallback_patterns, pattern_limit, &mut requests);
+    append_diagnosis_stack_requests(inventory, graph, &patterns, limit, &mut requests);
 
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(*request));
     requests
 }
 
+fn latency_candidates(graph: &GraphBuilder) -> Vec<LatencyPattern> {
+    let round_trips = graph
+        .confident_round_trips()
+        .map(|trip| (graph.critical_path(trip), trip.client_process_id, true));
+    let fallbacks = graph.confident_fallback_bursts().map(|burst| {
+        (
+            graph.fallback_critical_path(burst),
+            burst.client_process_id,
+            false,
+        )
+    });
+    latency_patterns(graph, round_trips.chain(fallbacks))
+}
+
 fn append_diagnosis_stack_requests(
+    inventory: &Inventory,
     graph: &GraphBuilder,
     patterns: &[LatencyPattern],
     limit: usize,
     requests: &mut Vec<SymbolRequest>,
 ) {
-    for pattern in patterns.iter().take(limit) {
-        let Some(stack_node) = diagnosis_stack_node(pattern) else {
-            continue;
-        };
-        let node = &graph.nodes[stack_node];
-        for &address in preferred_stack(node).1.iter().take(REPORTED_FRAME_COUNT) {
-            requests.push(SymbolRequest {
-                thread_id: node.thread_id,
-                address,
-                process_id: node.process_id,
-            });
+    for index in diagnosis_pattern_indices(patterns, limit) {
+        let pattern = &patterns[index];
+        for stack_node in diagnosis_stack_nodes(pattern) {
+            let node = &graph.nodes[stack_node];
+            for &address in preferred_stack(node).1.iter().take(REPORTED_FRAME_COUNT) {
+                requests.push(SymbolRequest {
+                    thread_id: node.thread_id,
+                    address,
+                    process_id: node.process_id,
+                });
+            }
+        }
+        if pattern.times.ready_ns > 0 {
+            let analysis = scheduling_analysis(inventory, &ready_inputs(pattern));
+            let direct = ranked_direct_threads(&analysis);
+            let direct_ns: u64 = direct.iter().map(|(_, evidence)| evidence.direct_ns).sum();
+            if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
+                for (&competing_thread, evidence) in
+                    direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT)
+                {
+                    if let Some(site) = top_stack(&evidence.direct_stacks) {
+                        append_site_requests(evidence.process_id, competing_thread, site, requests);
+                    }
+                }
+            }
+            for (process_id, _, _) in material_saturated_processes(&analysis) {
+                if let Some((_, site)) = top_saturated_site_for_process(&analysis, process_id) {
+                    append_site_requests(process_id, site.thread_id, site, requests);
+                }
+            }
         }
     }
 }
 
-fn print_preemption_stacks(
+fn append_site_requests(
+    process_id: i32,
+    thread_id: u64,
+    site: &CompetitorStack,
+    requests: &mut Vec<SymbolRequest>,
+) {
+    for &address in site.frames.iter().take(REPORTED_FRAME_COUNT) {
+        requests.push(SymbolRequest {
+            thread_id,
+            address,
+            process_id,
+        });
+    }
+}
+
+fn diagnosis_pattern_indices(patterns: &[LatencyPattern], limit: usize) -> Vec<usize> {
+    let mut selected = Vec::new();
+    let mut add_best = |metric: &dyn Fn(&LatencyPattern) -> u64| {
+        if let Some(index) = best_pattern_index(patterns, metric)
+            && !selected.contains(&index)
+            && selected.len() < limit
+        {
+            selected.push(index);
+        }
+    };
+    add_best(&|pattern| pattern.total_span_ns);
+    add_best(&|pattern| percentile(&pattern.spans, 0.95));
+    add_best(&|pattern| pattern.spans.iter().copied().max().unwrap_or(0));
+    for index in 0..patterns.len() {
+        if selected.len() == limit {
+            break;
+        }
+        if !selected.contains(&index) {
+            selected.push(index);
+        }
+    }
+    selected
+}
+
+fn best_pattern_index(
+    patterns: &[LatencyPattern],
+    metric: &dyn Fn(&LatencyPattern) -> u64,
+) -> Option<usize> {
+    (0..patterns.len())
+        .max_by_key(|&index| (metric(&patterns[index]), patterns[index].total_span_ns))
+}
+
+fn print_target_cpu_usage(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
     runs: &[&crate::graph::Node],
     limit: usize,
     symbol_requests: &[SymbolRequest],
     symbols: &[Option<String>],
 ) {
-    let work = ranked_preemption_stacks(runs);
+    let trace_ns = inventory.duration_ns();
+    let (total_cpu_ns, candidates) = cpu_usage_candidates(runs, trace_ns, limit);
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
-    let samples: usize = work.iter().map(|(_, aggregate)| aggregate.slices).sum();
-
-    println!("CPU CODE EVIDENCE FROM INVOLUNTARY PREEMPTION SITES");
-    println!("  preemption snapshots        {samples}");
-    for (rank, (signature, aggregate)) in work.iter().take(limit).enumerate() {
-        let percent = if samples == 0 {
-            0.0
-        } else {
-            aggregate.slices as f64 * 100.0 / samples as f64
-        };
-        let signature = signature
-            .map(|value| format!("{value:016x}"))
-            .unwrap_or_else(|| "<no-stack>".to_owned());
+    let average_cores = if trace_ns == 0 {
+        0.0
+    } else {
+        total_cpu_ns as f64 / trace_ns as f64
+    };
+    let average_cpu = if average_cores < 1.0 {
+        format!("{:.1}% of one CPU core", average_cores * 100.0)
+    } else {
+        format!("{average_cores:.2} CPU cores")
+    };
+    println!("TOP CPU USAGE");
+    println!(
+        "  {} CPU during the {} trace ({average_cpu} on average)",
+        format_duration(total_cpu_ns),
+        format_duration(trace_ns),
+    );
+    if !sustained_target_cpu_usage(total_cpu_ns, trace_ns) {
         println!(
-            "  #{:<2} {}  {:>6} site observations {:>5.1}%  {:>11} preceding RUN context  {} stack (leaf first)",
+            "  No sustained target CPU hotspot is reported: average use was below {}% of one core.",
+            MIN_TARGET_CPU_CORE_PERCENT,
+        );
+        println!();
+        return;
+    }
+    println!(
+        "  Threads are ranked by measured CPU time; stacks are point observations at preemption, not CPU-duration attribution."
+    );
+    for (rank, thread) in candidates.iter().enumerate() {
+        println!(
+            "  #{:<2} {} (pid {}), tid {} — {} CPU",
             rank + 1,
-            signature,
-            aggregate.slices,
-            percent,
-            format_duration(aggregate.work_ns),
-            if aggregate.user { "user" } else { "kernel" },
+            graph.process_name(thread.process_id),
+            thread.process_id,
+            thread.thread_id,
+            format_duration(thread.cpu_ns),
         );
-        if aggregate.frames.is_empty() {
-            println!("       <no stack captured>");
+        if let Some(site) = strongest_repeated_site(thread) {
+            println!(
+                "      repeated preemption site: {} of {} sample(s)",
+                site.observations, thread.preemptions,
+            );
+            print_compact_stack(
+                thread.thread_id,
+                thread.process_id,
+                &site.frames,
+                &resolved,
+                "      ",
+            );
+        } else {
+            println!("      code not localized: no stack repeated at preemption");
         }
-        for (frame_index, address) in aggregate.frames.iter().enumerate() {
-            let request = SymbolRequest {
-                thread_id: aggregate.thread_id,
-                address: *address,
-                process_id: aggregate.process_id,
-            };
-            match resolved.get(&request).and_then(|symbol| symbol.as_ref()) {
-                Some(symbol) => println!("       {:>2}  {address:#018x}  {symbol}", frame_index),
-                None => println!("       {:>2}  {address:#018x}  <unresolved>", frame_index),
-            }
-        }
-    }
-    if work.is_empty() {
-        println!("  No involuntary-preemption stack was captured.");
-    }
-    println!();
-}
-
-fn print_round_trips(
-    graph: &GraphBuilder,
-    limit: usize,
-    symbol_requests: &[SymbolRequest],
-    symbols: &[Option<String>],
-) {
-    let confident: Vec<_> = graph.confident_round_trips().collect();
-    let resumed = confident
-        .iter()
-        .filter(|trip| trip.client_run_ns.is_some())
-        .count();
-    println!("CLIENT ROUND TRIPS (client wake -> target wake of same blocked client thread)");
-    println!("  client-root activations      {}", graph.client_roots);
-    println!(
-        "  exact-thread returns         {} ({:.1}% of roots)",
-        graph.round_trips.len(),
-        graph.round_trips.len() as f64 * 100.0 / graph.client_roots.max(1) as f64
-    );
-    println!(
-        "  confident / ambiguous        {} / {}",
-        confident.len(),
-        graph.round_trips.len() - confident.len()
-    );
-    println!(
-        "  distinct initiating threads {}",
-        confident
-            .iter()
-            .map(|trip| trip.client_thread_id)
-            .collect::<HashSet<_>>()
-            .len()
-    );
-    println!(
-        "  roots without completion     {}",
-        graph.unmatched_root_count()
-    );
-    println!(
-        "    abandoned / trace-end live {} / {}",
-        graph.abandoned_root_count(),
-        graph.censored_root_count()
-    );
-    println!(
-        "  roots involved in merges     {}",
-        graph.ambiguous_root_count()
-    );
-    println!(
-        "  returns without seen block   {}",
-        graph.integrity.unconfirmed_client_returns
-    );
-    println!(
-        "  client RUN observed          {resumed}/{}",
-        confident.len()
-    );
-    println!(
-        "  same-process / cross-process wakes {} / {}",
-        graph.internal_wakes, graph.integrity.cross_process_wakes
-    );
-    if confident.is_empty() {
-        println!("  No unambiguous exact-thread round trip exists in this window.");
-        println!();
-        return;
-    }
-
-    let response: Vec<_> = confident
-        .iter()
-        .map(|trip| trip.response_wake_ns())
-        .collect();
-    let resume: Vec<_> = confident
-        .iter()
-        .filter_map(|trip| trip.client_resume_ns())
-        .collect();
-    let critical: Vec<_> = confident
-        .iter()
-        .filter_map(|trip| graph.critical_path_ns(trip))
-        .collect();
-    println!(
-        "  response-wake  p50/p95/p99  {} / {} / {}",
-        format_duration(percentile(&response, 0.50)),
-        format_duration(percentile(&response, 0.95)),
-        format_duration(percentile(&response, 0.99))
-    );
-    if !resume.is_empty() {
-        println!(
-            "  client-resume p50/p95/p99  {} / {} / {}",
-            format_duration(percentile(&resume, 0.50)),
-            format_duration(percentile(&resume, 0.95)),
-            format_duration(percentile(&resume, 0.99))
-        );
-    }
-    println!(
-        "  causal span   p50/p95/p99   {} / {} / {}",
-        format_duration(percentile(&critical, 0.50)),
-        format_duration(percentile(&critical, 0.95)),
-        format_duration(percentile(&critical, 0.99))
-    );
-
-    let mut intervals = Vec::new();
-    for trip in &confident {
-        let path = graph.critical_path(trip);
-        intervals.extend(
-            path.iter()
-                .map(|segment| (segment.start_ns, segment.end_ns)),
-        );
-    }
-    println!(
-        "  observation critical union  {}",
-        format_duration(interval_union_ns(&mut intervals))
-    );
-    println!();
-
-    print_clients(
-        graph,
-        confident
-            .iter()
-            .map(|trip| (trip.client_process_id, trip.response_wake_ns())),
-        limit,
-        "CONFIDENT ROUND-TRIP CLIENTS",
-    );
-    let patterns = latency_patterns(
-        graph,
-        confident
-            .iter()
-            .map(|trip| (graph.critical_path(trip), trip.client_process_id)),
-    );
-    print_latency_diagnoses(
-        graph,
-        &patterns,
-        limit.min(DIAGNOSED_PATTERN_COUNT),
-        "TOP ROUND-TRIP LATENCY PATHS — CONTRIBUTION ANALYSIS",
-        symbol_requests,
-        symbols,
-    );
-}
-
-fn print_fallback_bursts(
-    graph: &GraphBuilder,
-    limit: usize,
-    symbol_requests: &[SymbolRequest],
-    symbols: &[Option<String>],
-) {
-    let confident: Vec<_> = graph.confident_fallback_bursts().collect();
-    println!("CAUSAL BURST FALLBACKS (client wake -> later-confirmed rooted quiescence)");
-    println!(
-        "  confirmed fallback boundaries {} ({:.1}% of roots)",
-        graph.fallback_bursts.len(),
-        graph.fallback_bursts.len() as f64 * 100.0 / graph.client_roots.max(1) as f64
-    );
-    println!(
-        "  confident / ambiguous        {} / {}",
-        confident.len(),
-        graph.fallback_bursts.len() - confident.len()
-    );
-    println!(
-        "  distinct initiating threads {}",
-        confident
-            .iter()
-            .map(|burst| burst.client_thread_id)
-            .collect::<HashSet<_>>()
-            .len()
-    );
-    if confident.is_empty() {
-        println!("  No unambiguous fallback burst exists in this window.");
-        println!();
-        return;
-    }
-
-    let elapsed: Vec<_> = confident.iter().map(|burst| burst.elapsed_ns()).collect();
-    let critical: Vec<_> = confident
-        .iter()
-        .filter_map(|burst| graph.fallback_critical_path_ns(burst))
-        .collect();
-    println!(
-        "  burst elapsed p50/p95/p99   {} / {} / {}",
-        format_duration(percentile(&elapsed, 0.50)),
-        format_duration(percentile(&elapsed, 0.95)),
-        format_duration(percentile(&elapsed, 0.99))
-    );
-    println!(
-        "  causal span  p50/p95/p99    {} / {} / {}",
-        format_duration(percentile(&critical, 0.50)),
-        format_duration(percentile(&critical, 0.95)),
-        format_duration(percentile(&critical, 0.99))
-    );
-
-    let mut intervals = Vec::new();
-    for burst in &confident {
-        let path = graph.fallback_critical_path(burst);
-        intervals.extend(
-            path.iter()
-                .map(|segment| (segment.start_ns, segment.end_ns)),
-        );
-    }
-    println!(
-        "  observation critical union  {}",
-        format_duration(interval_union_ns(&mut intervals))
-    );
-    println!();
-
-    print_clients(
-        graph,
-        confident
-            .iter()
-            .map(|burst| (burst.client_process_id, burst.elapsed_ns())),
-        limit,
-        "FALLBACK BURST SOURCES",
-    );
-    let patterns = latency_patterns(
-        graph,
-        confident
-            .iter()
-            .map(|burst| (graph.fallback_critical_path(burst), burst.client_process_id)),
-    );
-    print_latency_diagnoses(
-        graph,
-        &patterns,
-        limit.min(DIAGNOSED_PATTERN_COUNT),
-        "TOP FALLBACK LATENCY PATHS — CONTRIBUTION ANALYSIS",
-        symbol_requests,
-        symbols,
-    );
-}
-
-fn print_clients(
-    graph: &GraphBuilder,
-    samples: impl IntoIterator<Item = (i32, u64)>,
-    limit: usize,
-    title: &str,
-) {
-    let mut clients: HashMap<i32, Vec<u64>> = HashMap::new();
-    for (process_id, duration_ns) in samples {
-        clients.entry(process_id).or_default().push(duration_ns);
-    }
-    let mut clients: Vec<_> = clients.into_iter().collect();
-    clients.sort_by_key(|(_, times)| std::cmp::Reverse(times.iter().sum::<u64>()));
-
-    println!("{title}");
-    println!(
-        "  {:>7}  {:>7}  {:>11} {:>11} {:>11}  process",
-        "pid", "trips", "total", "p95", "max"
-    );
-    for (process_id, times) in clients.iter().take(limit) {
-        println!(
-            "  {:>7}  {:>7}  {:>11} {:>11} {:>11}  {}",
-            process_id,
-            times.len(),
-            format_duration(times.iter().sum()),
-            format_duration(percentile(times, 0.95)),
-            format_duration(times.iter().copied().max().unwrap_or(0)),
-            graph.process_name(*process_id)
-        );
-    }
-    if clients.len() > limit {
-        println!("  ... {} more clients", clients.len() - limit);
     }
     println!();
 }
 
 fn path_signature(graph: &GraphBuilder, links: &GraphLinks, path: &[PathSegment]) -> u64 {
-    let mut tokens = Vec::new();
+    let mut times = StateTimes::default();
     for segment in path {
+        times.add(graph.nodes[segment.node].kind, segment.duration_ns());
+    }
+    let material_states: HashSet<_> = material_state_kinds(times).into_iter().collect();
+    let mut tokens = Vec::new();
+    for (index, segment) in path.iter().enumerate() {
         let node = &graph.nodes[segment.node];
+        if !material_states.contains(&node.kind) {
+            continue;
+        }
+        if node.kind == StateKind::Ready && is_preemption_bridge(graph, links, path, index) {
+            continue;
+        }
         let process_token = (node.process_id as u32 as u64).rotate_left(17);
         let token = match node.kind {
             StateKind::Run => 0x5255_4e00_0000_0000 ^ process_token,
             StateKind::Ready => 0x5245_4144_5900_0000 ^ process_token,
-            StateKind::Wait => {
-                let block_signature = blocking_run(graph, links, node.id)
-                    .and_then(|run| graph.nodes[run].stack_signature())
-                    .unwrap_or(0);
-                0x5741_4954_0000_0000 ^ process_token ^ block_signature
-            }
+            StateKind::Wait => 0x5741_4954_0000_0000 ^ process_token,
         };
         if tokens.last() != Some(&token) {
             tokens.push(token);
@@ -853,9 +553,33 @@ fn path_signature(graph: &GraphBuilder, links: &GraphLinks, path: &[PathSegment]
     hash
 }
 
+fn is_preemption_bridge(
+    graph: &GraphBuilder,
+    links: &GraphLinks,
+    path: &[PathSegment],
+    index: usize,
+) -> bool {
+    let (Some(before), Some(after)) = (
+        index.checked_sub(1).and_then(|index| path.get(index)),
+        path.get(index + 1),
+    ) else {
+        return false;
+    };
+    let before = &graph.nodes[before.node];
+    let ready = &graph.nodes[path[index].node];
+    let after = &graph.nodes[after.node];
+    before.kind == StateKind::Run
+        && before.run_end == Some(RunEnd::Preempted)
+        && after.kind == StateKind::Run
+        && before.thread_id == ready.thread_id
+        && ready.thread_id == after.thread_id
+        && links.previous.get(&ready.id) == Some(&before.id)
+        && links.previous.get(&after.id) == Some(&ready.id)
+}
+
 fn latency_patterns(
     graph: &GraphBuilder,
-    paths: impl IntoIterator<Item = (Vec<PathSegment>, i32)>,
+    paths: impl IntoIterator<Item = (Vec<PathSegment>, i32, bool)>,
 ) -> Vec<LatencyPattern> {
     let mut links = GraphLinks::default();
     for edge in &graph.edges {
@@ -869,12 +593,21 @@ fn latency_patterns(
             }
         }
     }
-    let mut patterns: HashMap<(i32, u64), LatencyPattern> = HashMap::new();
-    for (path, source_process_id) in paths {
+    let mut patterns: HashMap<(i32, u64, bool), LatencyPattern> = HashMap::new();
+    for (path, source_process_id, returns_to_source) in paths {
         let span_ns = path.iter().map(PathSegment::duration_ns).sum();
+        let dependency_path = collapsed_thread_path(path.iter().map(|segment| {
+            let node = &graph.nodes[segment.node];
+            (node.process_id, node.thread_id)
+        }));
         let pattern = patterns
-            .entry((source_process_id, path_signature(graph, &links, &path)))
+            .entry((
+                source_process_id,
+                path_signature(graph, &links, &path),
+                returns_to_source,
+            ))
             .or_default();
+        *pattern.dependency_paths.entry(dependency_path).or_default() += 1;
         pattern.count += 1;
         pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
         pattern.spans.push(span_ns);
@@ -886,6 +619,16 @@ fn latency_patterns(
     let mut patterns: Vec<_> = patterns.into_values().collect();
     patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.total_span_ns));
     patterns
+}
+
+fn collapsed_thread_path(threads: impl IntoIterator<Item = (i32, u64)>) -> Vec<(i32, u64)> {
+    let mut path = Vec::new();
+    for thread in threads {
+        if path.last() != Some(&thread) {
+            path.push(thread);
+        }
+    }
+    path
 }
 
 fn add_contributor(
@@ -905,15 +648,35 @@ fn add_contributor(
         StateKind::Wait => blocking_run(graph, links, node.id),
         StateKind::Ready => None,
     };
-    let stack_signature = stack_node.and_then(|id| graph.nodes[id].stack_signature());
+    let stack_signature = stack_node.and_then(|id| wait_stack_signature(&graph.nodes[id]));
     let key = ContributorKey {
         kind: node.kind,
         process_id: node.process_id,
+        thread_id: (node.kind != StateKind::Wait).then_some(node.thread_id),
         stack_signature,
     };
     let contributor = pattern.contributors.entry(key).or_default();
     contributor.total_ns = contributor.total_ns.saturating_add(duration_ns);
     contributor.intervals += 1;
+    if node.kind == StateKind::Ready {
+        let preempted_on_cpu = links
+            .previous
+            .get(&node.id)
+            .map(|&previous| &graph.nodes[previous])
+            .filter(|previous| {
+                previous.kind == StateKind::Run
+                    && previous.thread_id == node.thread_id
+                    && previous.run_end == Some(RunEnd::Preempted)
+                    && previous.end_ns == Some(node.start_ns)
+                    && segment.start_ns == node.start_ns
+            })
+            .and_then(|previous| previous.cpu_id);
+        contributor.ready_intervals.push(ReadyInterval {
+            start_ns: segment.start_ns,
+            end_ns: segment.end_ns,
+            preempted_on_cpu,
+        });
+    }
     if duration_ns >= contributor.max_ns {
         contributor.max_ns = duration_ns;
         contributor.representative_node = node.id;
@@ -929,13 +692,13 @@ fn add_contributor(
         && node.end_ns == Some(segment.end_ns)
     {
         *pattern
-            .preemptions_by_process
-            .entry(node.process_id)
+            .preemptions_by_thread
+            .entry((node.process_id, node.thread_id))
             .or_default() += 1;
         if let Some(signature) = node.stack_signature() {
             let evidence = pattern
                 .preemption_stacks
-                .entry((node.process_id, signature))
+                .entry((node.process_id, node.thread_id, signature))
                 .or_default();
             evidence.snapshots += 1;
             evidence.representative_node = node.id;
@@ -950,50 +713,125 @@ fn blocking_run(graph: &GraphBuilder, links: &GraphLinks, wait_node: usize) -> O
     })
 }
 
+fn wait_stack_signature(node: &crate::graph::Node) -> Option<u64> {
+    (!node.user_stack.is_empty())
+        .then(|| short_stack_signature(&node.user_stack, COMPACT_FRAME_COUNT))
+        .flatten()
+}
+
 fn wait_waker(links: &GraphLinks, wait_node: usize) -> Option<usize> {
     let resumed = links.next.get(&wait_node)?;
     links.waker.get(resumed).copied()
 }
 
-fn dominant_contributor(pattern: &LatencyPattern) -> Option<(&ContributorKey, &Contributor)> {
-    let dominant = pattern.times.dominant();
+fn material_states(pattern: &LatencyPattern) -> Vec<StateKind> {
+    material_state_kinds(pattern.times)
+}
+
+fn material_state_kinds(times: StateTimes) -> Vec<StateKind> {
+    let mut states = [StateKind::Run, StateKind::Ready, StateKind::Wait];
+    states.sort_by_key(|kind| std::cmp::Reverse(times.get(*kind)));
+    states
+        .into_iter()
+        .enumerate()
+        .filter(|(index, kind)| {
+            *index == 0
+                || times.get(*kind).saturating_mul(100)
+                    >= times
+                        .total_ns()
+                        .saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
+        })
+        .filter(|(_, kind)| times.get(*kind) > 0)
+        .map(|(_, kind)| kind)
+        .collect()
+}
+
+fn material_contributors(
+    pattern: &LatencyPattern,
+    kind: StateKind,
+) -> Vec<(&ContributorKey, &Contributor)> {
+    let state_ns = pattern.times.get(kind);
+    let mut contributors: Vec<_> = pattern
+        .contributors
+        .iter()
+        .filter(|(key, _)| key.kind == kind)
+        .collect();
+    contributors.sort_by_key(|(key, contributor)| {
+        std::cmp::Reverse((
+            contributor.total_ns,
+            key.process_id,
+            key.thread_id.unwrap_or(0),
+            key.stack_signature.unwrap_or(0),
+        ))
+    });
+    contributors
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (_, contributor))| {
+            *index == 0
+                || contributor.total_ns.saturating_mul(100)
+                    >= state_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
+        })
+        .take(REPORTED_CONTRIBUTOR_COUNT)
+        .map(|(_, contributor)| contributor)
+        .collect()
+}
+
+fn ready_inputs(pattern: &LatencyPattern) -> Vec<ReadyInput> {
     pattern
         .contributors
         .iter()
-        .filter(|(key, _)| key.kind == dominant)
-        .max_by_key(|(_, contributor)| contributor.total_ns)
+        .filter(|(key, _)| key.kind == StateKind::Ready)
+        .flat_map(|(key, contributor)| {
+            let thread_id = key.thread_id.expect("READY contributors have a thread");
+            contributor
+                .ready_intervals
+                .iter()
+                .copied()
+                .map(move |interval| ReadyInput {
+                    thread_id,
+                    interval,
+                })
+        })
+        .collect()
 }
 
 fn preemption_assessment(
     pattern: &LatencyPattern,
     process_id: i32,
-    run_segments: usize,
+    thread_id: u64,
 ) -> PreemptionAssessment<'_> {
     let site = pattern
         .preemption_stacks
         .iter()
-        .filter(|((pid, _), _)| *pid == process_id)
+        .filter(|((pid, tid, _), _)| *pid == process_id && *tid == thread_id)
         .map(|(_, evidence)| evidence)
         .max_by_key(|evidence| evidence.snapshots);
     PreemptionAssessment {
         site,
         preemptions: pattern
-            .preemptions_by_process
-            .get(&process_id)
+            .preemptions_by_thread
+            .get(&(process_id, thread_id))
             .copied()
             .unwrap_or(0),
-        run_segments,
     }
 }
 
-fn diagnosis_stack_node(pattern: &LatencyPattern) -> Option<usize> {
-    let (key, contributor) = dominant_contributor(pattern)?;
-    if key.kind == StateKind::Run {
-        let assessment = preemption_assessment(pattern, key.process_id, contributor.intervals);
-        assessment.site.map(|site| site.representative_node)
-    } else {
-        contributor.stack_node
+fn diagnosis_stack_nodes(pattern: &LatencyPattern) -> Vec<usize> {
+    let mut nodes = Vec::new();
+    for kind in material_states(pattern) {
+        nodes.extend(material_contributors(pattern, kind).into_iter().filter_map(
+            |(key, contributor)| {
+                if key.kind == StateKind::Run {
+                    let assessment = preemption_assessment(pattern, key.process_id, key.thread_id?);
+                    assessment.site.map(|site| site.representative_node)
+                } else {
+                    contributor.stack_node
+                }
+            },
+        ));
     }
+    nodes
 }
 
 fn preferred_stack(node: &crate::graph::Node) -> (bool, &[u64]) {
@@ -1004,7 +842,122 @@ fn preferred_stack(node: &crate::graph::Node) -> (bool, &[u64]) {
     }
 }
 
+fn preferred_slice_stack(slice: &RunSlice) -> &[u64] {
+    if !slice.user_stack.is_empty() {
+        &slice.user_stack
+    } else {
+        &slice.kernel_stack
+    }
+}
+
+fn source_location(symbol: &str) -> Option<&str> {
+    let (_, location) = symbol.rsplit_once(") (")?;
+    let location = location.strip_suffix(')')?;
+    location
+        .rsplit_once(':')
+        .filter(|(_, line)| line.parse::<u32>().is_ok())
+        .map(|_| location)
+}
+
+fn runtime_location(location: &str) -> bool {
+    matches!(
+        location
+            .rsplit('/')
+            .next()
+            .unwrap_or(location)
+            .split(':')
+            .next(),
+        Some("backtrace.rs" | "function.rs" | "unix.rs" | "rt.rs")
+    )
+}
+
+fn compact_symbol(symbol: &str) -> String {
+    let function = symbol
+        .split_once(" (in ")
+        .map_or(symbol, |(function, _)| function);
+    let function = try_demangle(function)
+        .map(|name| format!("{name:#}"))
+        .unwrap_or_else(|_| function.replace('`', "::"));
+    match source_location(symbol) {
+        Some(location) => format!("{function} [{location}]"),
+        None => function,
+    }
+}
+
+fn compact_frame_indices(symbols: &[Option<&str>]) -> Vec<usize> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    let mut selected = vec![0];
+    let source_frames: Vec<_> = symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(index, symbol)| {
+            let location = source_location(symbol.as_ref()?)?;
+            (!runtime_location(location)).then_some(index)
+        })
+        .collect();
+    for index in source_frames
+        .iter()
+        .take(2)
+        .chain(source_frames.last())
+        .copied()
+    {
+        if selected.len() == COMPACT_FRAME_COUNT {
+            break;
+        }
+        if !selected.contains(&index) {
+            selected.push(index);
+        }
+    }
+    if source_frames.is_empty() {
+        for index in 0..symbols.len() {
+            if selected.len() == COMPACT_FRAME_COUNT {
+                break;
+            }
+            if !selected.contains(&index) {
+                selected.push(index);
+            }
+        }
+    }
+    selected.sort_unstable();
+    selected
+}
+
+fn print_compact_stack(
+    thread_id: u64,
+    process_id: i32,
+    frames: &[u64],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+    indent: &str,
+) {
+    if frames.is_empty() {
+        println!("{indent}code: <no stack captured>");
+        return;
+    }
+    let descriptions: Vec<_> = frames
+        .iter()
+        .take(REPORTED_FRAME_COUNT)
+        .map(|&address| {
+            let request = SymbolRequest {
+                thread_id,
+                address,
+                process_id,
+            };
+            resolved.get(&request).and_then(|symbol| symbol.as_deref())
+        })
+        .collect();
+    println!("{indent}code (leaf first):");
+    for index in compact_frame_indices(&descriptions) {
+        match descriptions[index] {
+            Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
+            None => println!("{indent}  → {:#018x} <unresolved>", frames[index]),
+        }
+    }
+}
+
 fn print_latency_diagnoses(
+    inventory: &Inventory,
     graph: &GraphBuilder,
     patterns: &[LatencyPattern],
     limit: usize,
@@ -1014,116 +967,88 @@ fn print_latency_diagnoses(
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
     println!("{title}");
-    println!(
-        "  Ranked observations; no application latency budget or regression baseline is implied."
-    );
-    for (rank, pattern) in patterns.iter().take(limit).enumerate() {
+    for (rank, index) in diagnosis_pattern_indices(patterns, limit)
+        .into_iter()
+        .enumerate()
+    {
+        if rank > 0 {
+            println!();
+        }
+        let pattern = &patterns[index];
         let p95 = percentile(&pattern.spans, 0.95);
         let max = pattern.spans.iter().copied().max().unwrap_or(0);
+        let average = pattern
+            .total_span_ns
+            .checked_div(pattern.count as u64)
+            .unwrap_or(0);
         println!(
-            "  #{:<2} summed critical {} across {} occurrence(s); p95 {}, max {}",
+            "  #{:<2} {} occurrence(s) — average {}; p95 {}; worst {}; total impact {}",
             rank + 1,
-            format_duration(pattern.total_span_ns),
             pattern.count,
+            format_duration(average),
             format_duration(p95),
             format_duration(max),
+            format_duration(pattern.total_span_ns),
         );
         if let Some((&source, &count)) = pattern.sources.iter().max_by_key(|(_, count)| *count) {
-            println!(
-                "      root source: {} (pid {}), {}/{} occurrence(s)",
-                graph.process_name(source),
-                source,
-                count,
-                pattern.count,
-            );
-        }
-        println!(
-            "      contribution: CPU {} ({:.1}%) | scheduling {} ({:.1}%) | wait {} ({:.1}%)",
-            format_duration(pattern.times.run_ns),
-            percent(pattern.times.run_ns, pattern.times.total_ns()),
-            format_duration(pattern.times.ready_ns),
-            percent(pattern.times.ready_ns, pattern.times.total_ns()),
-            format_duration(pattern.times.wait_ns),
-            percent(pattern.times.wait_ns, pattern.times.total_ns()),
-        );
-        let Some((contributor_key, contributor)) = dominant_contributor(pattern) else {
-            println!("      no positive-duration critical-path state");
-            continue;
-        };
-        let node = &graph.nodes[contributor.representative_node];
-        let dominant = pattern.times.dominant();
-        let contributor_share = percent(contributor.total_ns, pattern.times.get(dominant));
-        if contributor_share < 50.0 {
-            println!(
-                "      dominant contribution: {}, distributed; the largest single contributor is only {:.1}%",
-                contribution_label(dominant),
-                contributor_share,
-            );
-        } else {
-            println!(
-                "      dominant contribution: {} ({:.1}% of critical latency)",
-                contribution_label(dominant),
-                percent(pattern.times.get(dominant), pattern.times.total_ns()),
-            );
-        }
-        match dominant {
-            StateKind::Run => println!(
-                "        largest CPU contributor: {} (pid {}, representative tid {}): {} in {} RUN segment(s), largest {}",
-                graph.process_name(node.process_id),
-                node.process_id,
-                node.thread_id,
-                format_duration(contributor.total_ns),
-                contributor.intervals,
-                format_duration(contributor.max_ns),
-            ),
-            StateKind::Ready => println!(
-                "        largest scheduling contributor: {} (pid {}, representative tid {}): {} in {} interval(s), largest {}",
-                graph.process_name(node.process_id),
-                node.process_id,
-                node.thread_id,
-                format_duration(contributor.total_ns),
-                contributor.intervals,
-                format_duration(contributor.max_ns),
-            ),
-            StateKind::Wait => println!(
-                "        largest blocking site: {} (pid {}, representative tid {}): {} in {} wait(s), largest {}",
-                graph.process_name(node.process_id),
-                node.process_id,
-                node.thread_id,
-                format_duration(contributor.total_ns),
-                contributor.intervals,
-                format_duration(contributor.max_ns),
-            ),
-        }
-        if let Some(waker_node) = contributor.waker_node {
-            let waker = &graph.nodes[waker_node];
-            println!(
-                "        scheduler wake from {} (pid {}, tid {})",
-                graph.process_name(waker.process_id),
-                waker.process_id,
-                waker.thread_id,
-            );
-        } else if matches!(dominant, StateKind::Ready | StateKind::Wait) {
-            println!("        scheduler wake source was not observable");
-        }
-        if dominant == StateKind::Run {
-            let assessment =
-                preemption_assessment(pattern, contributor_key.process_id, contributor.intervals);
-            if let Some(site) = assessment.site {
-                print_preemption_action_stack(graph, site, &assessment, &resolved);
+            if count == pattern.count {
+                println!(
+                    "      source: {} (pid {})",
+                    graph.process_name(source),
+                    source
+                );
             } else {
-                print_insufficient_preemption_evidence(&assessment);
+                println!(
+                    "      most common source: {} (pid {}), {}/{} occurrence(s)",
+                    graph.process_name(source),
+                    source,
+                    count,
+                    pattern.count,
+                );
             }
-        } else if let Some(stack_node) = contributor.stack_node {
-            print_action_stack(
-                graph,
-                stack_node,
-                &resolved,
-                contributor.total_ns,
-                pattern.times.get(dominant),
-            );
-        } else if dominant == StateKind::Wait {
-            println!("        blocking stack was not captured");
+        }
+        if let Some((dependency_path, path_count)) = pattern
+            .dependency_paths
+            .iter()
+            .filter(|(path, _)| path.len() > 1)
+            .max_by_key(|(_, count)| *count)
+        {
+            let path = dependency_path
+                .iter()
+                .map(|&(process_id, thread_id)| {
+                    let process_name = graph.process_name(process_id);
+                    match inventory
+                        .thread_names
+                        .get(&thread_id)
+                        .filter(|name| !name.is_empty() && name.as_str() != process_name)
+                    {
+                        Some(thread_name) => format!(
+                            "{} (pid {}, tid {}, {:?})",
+                            process_name, process_id, thread_id, thread_name,
+                        ),
+                        None => {
+                            format!("{} (pid {}, tid {})", process_name, process_id, thread_id,)
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" → ");
+            if *path_count == pattern.count {
+                println!("      dependency path: {path}");
+            } else {
+                println!(
+                    "      most common dependency path ({}/{} occurrence(s)): {path}",
+                    path_count, pattern.count,
+                );
+            }
+        }
+        let states = material_states(pattern);
+        if states.is_empty() {
+            println!("      No positive-duration critical-path state was reconstructed.");
+            continue;
+        }
+        for (cause_index, kind) in states.into_iter().enumerate() {
+            print_latency_state(inventory, graph, pattern, kind, cause_index, &resolved);
         }
     }
     if patterns.is_empty() {
@@ -1132,40 +1057,506 @@ fn print_latency_diagnoses(
     println!();
 }
 
+fn print_latency_state(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    pattern: &LatencyPattern,
+    kind: StateKind,
+    cause_index: usize,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) {
+    let importance = match cause_index {
+        0 => "PRIMARY",
+        1 => "SECONDARY",
+        _ => "ADDITIONAL",
+    };
+    println!(
+        "      {importance}: {} — {} total ({:.1}% of latency)",
+        contribution_label(kind).to_uppercase(),
+        format_duration(pattern.times.get(kind)),
+        percent(pattern.times.get(kind), pattern.times.total_ns()),
+    );
+    let contributors = material_contributors(pattern, kind);
+    if kind == StateKind::Ready {
+        println!("        delayed target threads:");
+        for (_, contributor) in &contributors {
+            let node = &graph.nodes[contributor.representative_node];
+            println!(
+                "          {} (pid {}), tid {} — {} total READY",
+                graph.process_name(node.process_id),
+                node.process_id,
+                node.thread_id,
+                format_duration(contributor.total_ns),
+            );
+        }
+        print_scheduling_competition(inventory, graph, pattern, resolved);
+        return;
+    }
+
+    let mut missing_wait_stack_reported = false;
+    for (key, contributor) in contributors {
+        if kind == StateKind::Wait && key.stack_signature.is_none() {
+            missing_wait_stack_reported = true;
+        }
+        let node = &graph.nodes[contributor.representative_node];
+        match kind {
+            StateKind::Run => println!(
+                "        CPU thread: {} (pid {}), tid {} — {} total",
+                graph.process_name(node.process_id),
+                node.process_id,
+                node.thread_id,
+                format_duration(contributor.total_ns),
+            ),
+            StateKind::Wait => println!(
+                "        waiting thread: {} (pid {}), tid {} — {} total",
+                graph.process_name(node.process_id),
+                node.process_id,
+                node.thread_id,
+                format_duration(contributor.total_ns),
+            ),
+            StateKind::Ready => unreachable!(),
+        }
+        if let Some(waker_node) = contributor.waker_node {
+            let waker = &graph.nodes[waker_node];
+            println!(
+                "        resumed by {} (pid {}, tid {})",
+                graph.process_name(waker.process_id),
+                waker.process_id,
+                waker.thread_id,
+            );
+        } else if kind == StateKind::Wait {
+            println!("        wake source not observed");
+        }
+        if kind == StateKind::Run {
+            let assessment = preemption_assessment(
+                pattern,
+                key.process_id,
+                key.thread_id.expect("CPU contributors have a thread"),
+            );
+            if let Some(site) = assessment.site {
+                print_preemption_action_stack(graph, site, &assessment, resolved);
+            } else {
+                print_insufficient_preemption_evidence(&assessment);
+            }
+        } else if let Some(stack_node) = contributor.stack_node {
+            print_action_stack(graph, stack_node, resolved);
+        } else if kind == StateKind::Wait {
+            println!("        code: <blocking stack not captured>");
+        }
+    }
+    if kind == StateKind::Wait {
+        let missing_user_stack_ns: u64 = pattern
+            .contributors
+            .iter()
+            .filter(|(key, _)| key.kind == StateKind::Wait && key.stack_signature.is_none())
+            .map(|(_, contributor)| contributor.total_ns)
+            .sum();
+        if missing_user_stack_ns > 0 && !missing_wait_stack_reported {
+            println!(
+                "        user blocking stack unavailable for {} ({:.1}% of WAIT)",
+                format_duration(missing_user_stack_ns),
+                percent(missing_user_stack_ns, pattern.times.wait_ns),
+            );
+        }
+    }
+}
+
+fn print_scheduling_competition(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    pattern: &LatencyPattern,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) {
+    let analysis = scheduling_analysis(inventory, &ready_inputs(pattern));
+    let direct = ranked_direct_threads(&analysis);
+    if !direct.is_empty() {
+        let direct_ns: u64 = direct.iter().map(|(_, evidence)| evidence.direct_ns).sum();
+        let direct_preemptions: usize = direct
+            .iter()
+            .map(|(_, evidence)| evidence.direct_preemptions)
+            .sum();
+        if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
+            println!(
+                "        direct displacement: {} across {} preemption(s)",
+                format_duration(direct_ns),
+                direct_preemptions,
+            );
+            for (&thread_id, evidence) in direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT) {
+                println!(
+                    "          thread: {} (pid {}), tid {} — ran immediately for {} after {} target preemption(s)",
+                    graph.process_name(evidence.process_id),
+                    evidence.process_id,
+                    thread_id,
+                    format_duration(evidence.direct_ns),
+                    evidence.direct_preemptions,
+                );
+                if let Some(site) = top_stack(&evidence.direct_stacks) {
+                    print_compact_stack(
+                        thread_id,
+                        evidence.process_id,
+                        &site.frames,
+                        resolved,
+                        "            ",
+                    );
+                } else {
+                    println!("            code not localized: no preemption stack was captured");
+                }
+            }
+        }
+    }
+
+    if !analysis.idle_events_seen {
+        println!("        CPU saturation: unavailable; CPU-idle events were not captured");
+        return;
+    }
+    println!(
+        "        CPU saturation explains {} of {} scheduling time (no observed CPU was idle)",
+        format_duration(analysis.saturated_ready_ns),
+        format_duration(pattern.times.ready_ns),
+    );
+    if analysis.saturated_ready_ns > 0 {
+        for (process_id, _, thread_count) in material_saturated_processes(&analysis) {
+            println!(
+                "          competing process: {} (pid {}) — {} thread(s) ran concurrently",
+                graph.process_name(process_id),
+                process_id,
+                thread_count,
+            );
+            let threads: Vec<_> = ranked_saturated_threads(&analysis)
+                .into_iter()
+                .filter(|(_, evidence)| evidence.process_id == process_id)
+                .take(REPORTED_CONTRIBUTOR_COUNT)
+                .collect();
+            for (thread_id, evidence) in threads {
+                println!(
+                    "            tid {} — {} CPU during saturation",
+                    thread_id,
+                    format_duration(evidence.saturated_cpu_ns),
+                );
+            }
+            if let Some((_, site)) = top_saturated_site_for_process(&analysis, process_id) {
+                let label = if site.snapshots > 1 {
+                    "repeated preemption site"
+                } else {
+                    "possible preemption site"
+                };
+                println!(
+                    "            {label}: {} stack observation(s) across {} thread(s)",
+                    site.snapshots,
+                    site.thread_ids.len(),
+                );
+                print_compact_stack(
+                    site.thread_id,
+                    process_id,
+                    &site.frames,
+                    resolved,
+                    "              ",
+                );
+            } else {
+                println!("            code not localized: no preemption stack was captured");
+            }
+        }
+    }
+    let unexplained_ns = pattern
+        .times
+        .ready_ns
+        .saturating_sub(analysis.saturated_ready_ns);
+    if unexplained_ns > 0 {
+        println!(
+            "        not explained by CPU saturation: {} had at least one idle observed CPU",
+            format_duration(unexplained_ns),
+        );
+    }
+}
+
+fn ranked_direct_threads(analysis: &SchedulingAnalysis) -> Vec<(&u64, &SchedulingThread)> {
+    let mut threads: Vec<_> = analysis
+        .threads
+        .iter()
+        .filter(|(_, evidence)| evidence.direct_ns > 0)
+        .collect();
+    threads.sort_by_key(|(_, evidence)| {
+        std::cmp::Reverse((evidence.direct_ns, evidence.direct_preemptions))
+    });
+    threads
+}
+
+fn ranked_saturated_threads(analysis: &SchedulingAnalysis) -> Vec<(&u64, &SchedulingThread)> {
+    let mut threads: Vec<_> = analysis
+        .threads
+        .iter()
+        .filter(|(_, evidence)| evidence.saturated_cpu_ns > 0)
+        .collect();
+    threads.sort_by_key(|(_, evidence)| std::cmp::Reverse(evidence.saturated_cpu_ns));
+    threads
+}
+
+fn material_saturated_processes(analysis: &SchedulingAnalysis) -> Vec<(i32, u64, usize)> {
+    let mut processes: HashMap<i32, (u64, usize)> = HashMap::new();
+    for evidence in analysis
+        .threads
+        .values()
+        .filter(|evidence| evidence.saturated_cpu_ns > 0)
+    {
+        let process = processes.entry(evidence.process_id).or_default();
+        process.0 = process.0.saturating_add(evidence.saturated_cpu_ns);
+        process.1 += 1;
+    }
+    let total_ns: u64 = processes.values().map(|(cpu_ns, _)| *cpu_ns).sum();
+    let mut processes: Vec<_> = processes
+        .into_iter()
+        .map(|(process_id, (cpu_ns, threads))| (process_id, cpu_ns, threads))
+        .collect();
+    processes.sort_by_key(|(_, cpu_ns, _)| std::cmp::Reverse(*cpu_ns));
+    processes
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (_, cpu_ns, _))| {
+            *index == 0
+                || cpu_ns.saturating_mul(100)
+                    >= total_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
+        })
+        .take(REPORTED_CONTRIBUTOR_COUNT)
+        .map(|(_, process)| process)
+        .collect()
+}
+
+fn top_stack(stacks: &HashMap<u64, CompetitorStack>) -> Option<&CompetitorStack> {
+    stacks.values().max_by_key(|site| site.snapshots)
+}
+
+fn top_saturated_site_for_process(
+    analysis: &SchedulingAnalysis,
+    process_id: i32,
+) -> Option<(&(i32, u64), &CompetitorStack)> {
+    analysis
+        .saturated_sites
+        .iter()
+        .filter(|((pid, _), _)| *pid == process_id)
+        .max_by_key(|(_, site)| site.snapshots)
+}
+
+fn scheduling_analysis(inventory: &Inventory, ready_inputs: &[ReadyInput]) -> SchedulingAnalysis {
+    let mut inputs = ready_inputs.to_vec();
+    inputs.sort_by_key(|input| input.interval.start_ns);
+    let idle_intervals = inventory.complete_idle_intervals();
+    let idle_ranges = merge_intervals(
+        idle_intervals
+            .iter()
+            .map(|interval| (interval.start_ns, interval.end_ns))
+            .collect(),
+    );
+    let saturated_windows = if inventory.idle_events == 0 {
+        Vec::new()
+    } else {
+        inputs
+            .iter()
+            .flat_map(|input| {
+                subtract_intervals(input.interval.start_ns, input.interval.end_ns, &idle_ranges)
+            })
+            .collect::<Vec<_>>()
+    };
+    let occupancy_windows = merge_intervals(saturated_windows.clone());
+    let mut analysis = SchedulingAnalysis {
+        idle_events_seen: inventory.idle_events > 0,
+        saturated_ready_ns: interval_duration(&saturated_windows),
+        ..SchedulingAnalysis::default()
+    };
+
+    let slices_by_start: HashMap<_, _> = inventory
+        .run_slices
+        .iter()
+        .enumerate()
+        .map(|(index, slice)| ((slice.cpu_id, slice.start_ns), index))
+        .collect();
+    let mut direct_stack_slices = HashSet::new();
+    for input in &inputs {
+        let interval = input.interval;
+        let Some(cpu_id) = interval.preempted_on_cpu else {
+            continue;
+        };
+        let Some(slice_index) = slices_by_start.get(&(cpu_id, interval.start_ns)).copied() else {
+            continue;
+        };
+        let slice = &inventory.run_slices[slice_index];
+        if slice.thread_id == input.thread_id {
+            continue;
+        }
+        let process_id = inventory
+            .threads
+            .get(&slice.thread_id)
+            .map(|info| info.process_id)
+            .unwrap_or(0);
+        let evidence = analysis.threads.entry(slice.thread_id).or_default();
+        evidence.process_id = process_id;
+        evidence.direct_ns = evidence.direct_ns.saturating_add(
+            slice
+                .end_ns
+                .min(interval.end_ns)
+                .saturating_sub(interval.start_ns),
+        );
+        evidence.direct_preemptions += 1;
+        if slice.preempted
+            && slice.end_ns <= interval.end_ns
+            && direct_stack_slices.insert(slice_index)
+        {
+            add_stack_site(&mut evidence.direct_stacks, slice);
+        }
+    }
+
+    for slice in &inventory.run_slices {
+        if slice.end_ns <= slice.start_ns {
+            continue;
+        }
+        let saturated_ns: u64 = interval_overlaps(&occupancy_windows, slice.start_ns, slice.end_ns)
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start))
+            .sum();
+        if saturated_ns == 0 {
+            continue;
+        }
+        let process_id = inventory
+            .threads
+            .get(&slice.thread_id)
+            .map(|info| info.process_id)
+            .unwrap_or(0);
+        let evidence = analysis.threads.entry(slice.thread_id).or_default();
+        evidence.process_id = process_id;
+        evidence.saturated_cpu_ns = evidence.saturated_cpu_ns.saturating_add(saturated_ns);
+        if slice.preempted && endpoint_in_intervals(&occupancy_windows, slice.end_ns) {
+            add_saturated_stack_site(&mut analysis.saturated_sites, slice, process_id);
+        }
+    }
+    analysis
+}
+
+fn endpoint_in_intervals(intervals: &[(u64, u64)], timestamp_ns: u64) -> bool {
+    intervals
+        .iter()
+        .any(|&(start_ns, end_ns)| timestamp_ns > start_ns && timestamp_ns <= end_ns)
+}
+
+fn add_stack_site(stacks: &mut HashMap<u64, CompetitorStack>, slice: &RunSlice) {
+    let frames = preferred_slice_stack(slice);
+    let Some(signature) = short_stack_signature(frames, 2) else {
+        return;
+    };
+    let site = stacks.entry(signature).or_default();
+    site.snapshots += 1;
+    site.thread_id = slice.thread_id;
+    site.thread_ids.insert(slice.thread_id);
+    if site.frames.is_empty() {
+        site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+    }
+}
+
+fn add_saturated_stack_site(
+    stacks: &mut HashMap<(i32, u64), CompetitorStack>,
+    slice: &RunSlice,
+    process_id: i32,
+) {
+    let frames = preferred_slice_stack(slice);
+    let Some(signature) = short_stack_signature(frames, 2) else {
+        return;
+    };
+    let site = stacks.entry((process_id, signature)).or_default();
+    site.snapshots += 1;
+    site.thread_id = slice.thread_id;
+    site.thread_ids.insert(slice.thread_id);
+    if site.frames.is_empty() {
+        site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+    }
+}
+
+fn interval_overlaps(intervals: &[(u64, u64)], start_ns: u64, end_ns: u64) -> Vec<(u64, u64)> {
+    intervals
+        .iter()
+        .filter_map(|&(interval_start, interval_end)| {
+            let start = start_ns.max(interval_start);
+            let end = end_ns.min(interval_end);
+            (end > start).then_some((start, end))
+        })
+        .collect()
+}
+
+fn merge_intervals(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        if let Some((_, previous_end)) = merged.last_mut()
+            && start <= *previous_end
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn subtract_intervals(start_ns: u64, end_ns: u64, excluded: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut remaining = Vec::new();
+    let mut cursor = start_ns;
+    for &(excluded_start, excluded_end) in excluded {
+        if excluded_end <= cursor {
+            continue;
+        }
+        if excluded_start >= end_ns {
+            break;
+        }
+        if excluded_start > cursor {
+            remaining.push((cursor, excluded_start.min(end_ns)));
+        }
+        cursor = cursor.max(excluded_end);
+        if cursor >= end_ns {
+            break;
+        }
+    }
+    if cursor < end_ns {
+        remaining.push((cursor, end_ns));
+    }
+    remaining
+}
+
+fn interval_duration(intervals: &[(u64, u64)]) -> u64 {
+    intervals
+        .iter()
+        .map(|(start, end)| end.saturating_sub(*start))
+        .sum()
+}
+
 fn print_action_stack(
     graph: &GraphBuilder,
     stack_node: usize,
     resolved: &HashMap<SymbolRequest, &Option<String>>,
-    contributor_ns: u64,
-    state_ns: u64,
 ) {
     let node = &graph.nodes[stack_node];
     let (user, frames) = preferred_stack(node);
-    let label = "blocking stack";
-    println!(
-        "        {label}: {} ({:.1}% of wait contribution; {} stack, leaf first)",
-        format_duration(contributor_ns),
-        percent(contributor_ns, state_ns),
-        if user { "user" } else { "kernel" },
-    );
-    if frames.is_empty() {
-        println!("          <no stack captured>");
+    if !user
+        && !frames.iter().take(REPORTED_FRAME_COUNT).any(|&address| {
+            resolved
+                .get(&SymbolRequest {
+                    thread_id: node.thread_id,
+                    address,
+                    process_id: node.process_id,
+                })
+                .and_then(|symbol| symbol.as_deref())
+                .is_some()
+        })
+    {
+        println!("          code not localized: user blocking stack was not captured");
         return;
     }
-    for (frame_index, &address) in frames.iter().take(REPORTED_FRAME_COUNT).enumerate() {
-        let request = SymbolRequest {
-            thread_id: node.thread_id,
-            address,
-            process_id: node.process_id,
-        };
-        match resolved.get(&request).and_then(|symbol| symbol.as_ref()) {
-            Some(symbol) => println!("          {:>2}  {address:#018x}  {symbol}", frame_index),
-            None => println!(
-                "          {:>2}  {address:#018x}  <unresolved>",
-                frame_index
-            ),
-        }
-    }
+    print_compact_stack(
+        node.thread_id,
+        node.process_id,
+        frames,
+        resolved,
+        "          ",
+    );
 }
 
 fn print_preemption_action_stack(
@@ -1175,51 +1566,31 @@ fn print_preemption_action_stack(
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
     let node = &graph.nodes[evidence.representative_node];
-    let (user, frames) = preferred_stack(node);
-    println!(
-        "        observed preemption site: stack seen at {}/{} preempted RUN endings ({:.1}%); preemptions occurred in {}/{} RUN segments ({:.1}%); point evidence only, no RUN time assigned; {} stack, leaf first",
-        evidence.snapshots,
-        assessment.preemptions,
-        percent(evidence.snapshots as u64, assessment.preemptions as u64),
-        assessment.preemptions,
-        assessment.run_segments,
-        percent(
-            assessment.preemptions as u64,
-            assessment.run_segments as u64
-        ),
-        if user { "user" } else { "kernel" },
+    if evidence.snapshots > 1 {
+        println!(
+            "        repeated preemption site ({}/{} samples; point evidence only):",
+            evidence.snapshots, assessment.preemptions,
+        );
+    } else {
+        println!("        preemption site (1 sample; low confidence, point evidence only):");
+    }
+    print_compact_stack(
+        node.thread_id,
+        node.process_id,
+        preferred_stack(node).1,
+        resolved,
+        "          ",
     );
-    if frames.is_empty() {
-        println!("          <no stack captured>");
-        return;
-    }
-    for (frame_index, &address) in frames.iter().take(REPORTED_FRAME_COUNT).enumerate() {
-        let request = SymbolRequest {
-            thread_id: node.thread_id,
-            address,
-            process_id: node.process_id,
-        };
-        match resolved.get(&request).and_then(|symbol| symbol.as_ref()) {
-            Some(symbol) => println!("          {:>2}  {address:#018x}  {symbol}", frame_index),
-            None => println!(
-                "          {:>2}  {address:#018x}  <unresolved>",
-                frame_index
-            ),
-        }
-    }
 }
 
 fn print_insufficient_preemption_evidence(assessment: &PreemptionAssessment<'_>) {
     if assessment.preemptions == 0 {
-        println!(
-            "        CPU code is not localized: none of {} RUN segments ended with an observed involuntary preemption",
-            assessment.run_segments,
-        );
+        println!("        code not localized: no preemption stack was observed");
         return;
     }
     println!(
-        "        CPU code is not localized: {}/{} RUN segments ended with an observed involuntary preemption, but no stack was captured at those endings",
-        assessment.preemptions, assessment.run_segments,
+        "        code not localized: no stack was captured at {} observed preemption(s)",
+        assessment.preemptions,
     );
 }
 
@@ -1249,66 +1620,419 @@ fn percentile(values: &[u64], quantile: f64) -> u64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
-fn interval_union_ns(intervals: &mut [(u64, u64)]) -> u64 {
-    intervals.sort_unstable_by_key(|interval| interval.0);
-    let mut total: u64 = 0;
-    let mut current: Option<(u64, u64)> = None;
-    for &(start, end) in intervals.iter() {
-        match current {
-            None => current = Some((start, end)),
-            Some((current_start, current_end)) if start <= current_end => {
-                current = Some((current_start, current_end.max(end)));
-            }
-            Some((current_start, current_end)) => {
-                total = total.saturating_add(current_end.saturating_sub(current_start));
-                current = Some((start, end));
-            }
-        }
-    }
-    if let Some((start, end)) = current {
-        total = total.saturating_add(end.saturating_sub(start));
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{AST_PREEMPTION, Event, MACH_BLOCK, MACH_MKRUNNABLE, MACH_SCHED};
     use crate::graph::GraphBuilder;
+    use crate::inventory::{CpuInterval, RunSlice, ThreadInfo};
+    use crate::reader::EventConsumer;
+
+    fn event(timestamp_ns: u64, thread_id: u64, debug_id: u32, arg1: u64) -> Event {
+        Event {
+            timestamp_ns,
+            args: [arg1, 0, 0, 0],
+            thread_id,
+            debug_id,
+            cpu_id: 0,
+            process_id: 0,
+            process_name: String::new(),
+            thread_name: String::new(),
+        }
+    }
+
+    fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: u64) -> Event {
+        let mut event = event(timestamp_ns, outgoing, MACH_SCHED, reason);
+        event.args[1] = incoming;
+        event
+    }
 
     #[test]
     fn sparse_preemption_site_is_kept_process_consistent() {
         let mut pattern = LatencyPattern::default();
         pattern.preemption_stacks.insert(
-            (10, 1),
+            (10, 100, 1),
             PreemptionEvidence {
                 snapshots: 2,
                 representative_node: 10,
             },
         );
         pattern.preemption_stacks.insert(
-            (20, 2),
+            (20, 200, 2),
             PreemptionEvidence {
                 snapshots: 50,
                 representative_node: 20,
             },
         );
-        pattern.preemptions_by_process.insert(10, 2);
-        pattern.preemptions_by_process.insert(20, 50);
+        pattern.preemptions_by_thread.insert((10, 100), 2);
+        pattern.preemptions_by_thread.insert((20, 200), 50);
 
         let sparse = preemption_assessment(&pattern, 10, 100);
         assert_eq!(sparse.site.unwrap().representative_node, 10);
         assert_eq!(sparse.preemptions, 2);
-        assert_eq!(sparse.run_segments, 100);
     }
 
     #[test]
     fn identical_scheduler_shapes_from_different_sources_are_not_grouped() {
         let graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
-        let patterns =
-            latency_patterns(&graph, [(Vec::<PathSegment>::new(), 20), (Vec::new(), 21)]);
+        let patterns = latency_patterns(
+            &graph,
+            [
+                (Vec::<PathSegment>::new(), 20, true),
+                (Vec::new(), 21, true),
+            ],
+        );
 
         assert_eq!(patterns.len(), 2);
         assert!(patterns.iter().all(|pattern| pattern.count == 1));
+    }
+
+    #[test]
+    fn identical_round_trip_and_fallback_shapes_are_not_grouped() {
+        let graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
+        let patterns = latency_patterns(
+            &graph,
+            [
+                (Vec::<PathSegment>::new(), 20, true),
+                (Vec::new(), 20, false),
+            ],
+        );
+
+        assert_eq!(patterns.len(), 2);
+        assert!(patterns.iter().all(|pattern| pattern.count == 1));
+    }
+
+    #[test]
+    fn thread_path_keeps_dependency_order_and_collapses_adjacent_states() {
+        assert_eq!(
+            collapsed_thread_path([(1, 10), (1, 10), (1, 11), (2, 20), (1, 10)]),
+            [(1, 10), (1, 11), (2, 20), (1, 10)],
+        );
+    }
+
+    #[test]
+    fn involuntary_preemption_does_not_fragment_path_grouping() {
+        let threads = HashMap::from([
+            (
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".to_owned(),
+                },
+            ),
+            (
+                20,
+                ThreadInfo {
+                    process_id: 2,
+                    process_name: "client".to_owned(),
+                },
+            ),
+            (
+                30,
+                ThreadInfo {
+                    process_id: 3,
+                    process_name: "other".to_owned(),
+                },
+            ),
+        ]);
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+
+        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(event(11, 20, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(12, 20, 10, 0)).unwrap();
+        graph.event(event(20, 10, MACH_MKRUNNABLE, 20)).unwrap();
+        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(21, 10, 20, 0)).unwrap();
+
+        graph.event(event(30, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(event(31, 20, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(32, 20, 10, 0)).unwrap();
+        graph.event(switch(35, 10, 30, AST_PREEMPTION)).unwrap();
+        graph.event(switch(37, 30, 10, 0)).unwrap();
+        graph.event(event(40, 10, MACH_MKRUNNABLE, 20)).unwrap();
+
+        let patterns = latency_patterns(
+            &graph,
+            graph
+                .confident_round_trips()
+                .map(|trip| (graph.critical_path(trip), trip.client_process_id, true)),
+        );
+        assert_eq!(graph.round_trips.len(), 2);
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].count, 2);
+        assert!(patterns[0].times.ready_ns > 0);
+    }
+
+    #[test]
+    fn blocking_stack_and_incidental_state_do_not_fragment_path_grouping() {
+        let threads = HashMap::from([
+            (
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".to_owned(),
+                },
+            ),
+            (
+                11,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".to_owned(),
+                },
+            ),
+        ]);
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+
+        graph.event(switch(10, 20, 10, 0)).unwrap();
+        graph.event(event(15, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(16, 10, 20, 0)).unwrap();
+        graph.event(switch(20, 20, 11, 0)).unwrap();
+        graph.event(event(25, 11, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(26, 11, 20, 0)).unwrap();
+
+        let run_10 = graph
+            .nodes
+            .iter()
+            .position(|node| node.thread_id == 10 && node.kind == StateKind::Run)
+            .unwrap();
+        let run_11 = graph
+            .nodes
+            .iter()
+            .position(|node| node.thread_id == 11 && node.kind == StateKind::Run)
+            .unwrap();
+        graph.nodes[run_10].user_stack = vec![1, 2, 3, 4];
+        graph.nodes[run_11].user_stack = vec![5, 6, 7, 8];
+
+        let wait_10 = graph
+            .nodes
+            .iter()
+            .position(|node| node.thread_id == 10 && node.kind == StateKind::Wait)
+            .unwrap();
+        let wait_11 = graph
+            .nodes
+            .iter()
+            .position(|node| node.thread_id == 11 && node.kind == StateKind::Wait)
+            .unwrap();
+        let patterns = latency_patterns(
+            &graph,
+            [
+                (
+                    vec![
+                        PathSegment {
+                            node: run_10,
+                            start_ns: 10,
+                            end_ns: 11,
+                        },
+                        PathSegment {
+                            node: wait_10,
+                            start_ns: 16,
+                            end_ns: 116,
+                        },
+                    ],
+                    30,
+                    true,
+                ),
+                (
+                    vec![PathSegment {
+                        node: wait_11,
+                        start_ns: 26,
+                        end_ns: 126,
+                    }],
+                    30,
+                    true,
+                ),
+            ],
+        );
+
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].count, 2);
+    }
+
+    #[test]
+    fn diagnosis_selection_keeps_cumulative_p95_and_max_outliers() {
+        let patterns = vec![
+            LatencyPattern {
+                total_span_ns: 1_000,
+                spans: vec![10; 100],
+                ..LatencyPattern::default()
+            },
+            LatencyPattern {
+                total_span_ns: 400,
+                spans: vec![20; 20],
+                ..LatencyPattern::default()
+            },
+            LatencyPattern {
+                total_span_ns: 199,
+                spans: [vec![1; 99], vec![100]].concat(),
+                ..LatencyPattern::default()
+            },
+        ];
+
+        assert_eq!(diagnosis_pattern_indices(&patterns, 3), [0, 1, 2]);
+    }
+
+    #[test]
+    fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
+        let patterns = vec![
+            LatencyPattern {
+                total_span_ns: 100,
+                spans: vec![100],
+                ..LatencyPattern::default()
+            },
+            LatencyPattern {
+                total_span_ns: 90,
+                spans: vec![90],
+                ..LatencyPattern::default()
+            },
+        ];
+
+        assert_eq!(diagnosis_pattern_indices(&patterns, 2), [0, 1]);
+    }
+
+    #[test]
+    fn compact_stack_keeps_operation_library_and_application_frames() {
+        let frames = [
+            Some("libsystem_kernel.dylib`semaphore_wait_trap"),
+            Some("std::thread::park (in app) (thread.rs:121)"),
+            Some("std::sync::mpmc::recv (in app) (zero.rs:252)"),
+            Some("std::backtrace (in app) (backtrace.rs:172)"),
+            Some("app::handle_request (in app) (app.rs:42)"),
+        ];
+
+        assert_eq!(compact_frame_indices(&frames), [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn cpu_sites_ignore_deeper_caller_frames() {
+        assert_eq!(
+            short_stack_signature(&[10, 20, 30], 2),
+            short_stack_signature(&[10, 20, 99], 2)
+        );
+        assert_ne!(
+            short_stack_signature(&[10, 20, 30], 2),
+            short_stack_signature(&[10, 21, 30], 2)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_details_require_one_percent_of_one_core() {
+        assert!(!sustained_target_cpu_usage(9_999, 1_000_000));
+        assert!(sustained_target_cpu_usage(10_000, 1_000_000));
+    }
+
+    #[test]
+    fn cpu_code_site_requires_repeated_observation() {
+        let mut thread = CpuThreadWork::default();
+        thread.sites.insert(
+            1,
+            CpuSite {
+                observations: 1,
+                frames: vec![1, 2],
+            },
+        );
+        assert!(strongest_repeated_site(&thread).is_none());
+
+        thread.sites.get_mut(&1).unwrap().observations = 2;
+        assert_eq!(strongest_repeated_site(&thread).unwrap().observations, 2);
+    }
+
+    #[test]
+    fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
+        let mut inventory = Inventory::default();
+        inventory.threads.insert(
+            20,
+            ThreadInfo {
+                process_id: 2,
+                process_name: "pressure".to_owned(),
+            },
+        );
+        inventory.run_slices.push(RunSlice {
+            thread_id: 20,
+            cpu_id: 3,
+            start_ns: 100,
+            end_ns: 150,
+            preempted: true,
+            kernel_stack: Vec::new(),
+            user_stack: vec![0xaaaa, 0xbbbb],
+        });
+        inventory.run_slices.push(RunSlice {
+            thread_id: 20,
+            cpu_id: 3,
+            start_ns: 160,
+            end_ns: 170,
+            preempted: true,
+            kernel_stack: Vec::new(),
+            user_stack: vec![0xcccc, 0xdddd],
+        });
+        let inputs = [ReadyInput {
+            thread_id: 10,
+            interval: ReadyInterval {
+                start_ns: 100,
+                end_ns: 180,
+                preempted_on_cpu: Some(3),
+            },
+        }];
+
+        inventory.idle_events = 2;
+        inventory.idle_intervals.push(CpuInterval {
+            cpu_id: 3,
+            start_ns: 130,
+            end_ns: 160,
+        });
+        let analysis = scheduling_analysis(&inventory, &inputs);
+        let pressure = &analysis.threads[&20];
+        assert_eq!(pressure.process_id, 2);
+        assert_eq!(pressure.direct_ns, 50);
+        assert_eq!(pressure.direct_preemptions, 1);
+        assert_eq!(pressure.saturated_cpu_ns, 40);
+        assert_eq!(analysis.saturated_ready_ns, 50);
+        let site = top_saturated_site_for_process(&analysis, 2).unwrap().1;
+        assert_eq!(site.snapshots, 1);
+        assert_eq!(site.frames, [0xcccc, 0xdddd]);
+        assert_eq!(site.thread_ids, HashSet::from([20]));
+    }
+
+    #[test]
+    fn reports_secondary_material_state() {
+        let pattern = LatencyPattern {
+            times: StateTimes {
+                run_ns: 550,
+                ready_ns: 50,
+                wait_ns: 400,
+            },
+            ..LatencyPattern::default()
+        };
+
+        assert_eq!(material_states(&pattern), [StateKind::Run, StateKind::Wait]);
+    }
+
+    #[test]
+    fn material_cpu_contributors_keep_distinct_threads() {
+        let mut pattern = LatencyPattern {
+            times: StateTimes {
+                run_ns: 10_000,
+                ..StateTimes::default()
+            },
+            ..LatencyPattern::default()
+        };
+        for (thread_id, total_ns) in [(100, 7_000), (200, 2_500), (300, 500)] {
+            pattern.contributors.insert(
+                ContributorKey {
+                    kind: StateKind::Run,
+                    process_id: 10,
+                    thread_id: Some(thread_id),
+                    stack_signature: None,
+                },
+                Contributor {
+                    total_ns,
+                    ..Contributor::default()
+                },
+            );
+        }
+
+        let contributors = material_contributors(&pattern, StateKind::Run);
+        assert_eq!(contributors.len(), 2);
+        assert_eq!(contributors[0].0.thread_id, Some(100));
+        assert_eq!(contributors[1].0.thread_id, Some(200));
     }
 }

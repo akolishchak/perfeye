@@ -33,6 +33,7 @@ mod platform {
         cpu_id: u32,
         process_id: i32,
         process_name: *const c_char,
+        thread_name: *const c_char,
     }
 
     #[repr(C)]
@@ -76,6 +77,13 @@ mod platform {
                 .to_string_lossy()
                 .into_owned()
         };
+        let thread_name = if raw.thread_name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(raw.thread_name) }
+                .to_string_lossy()
+                .into_owned()
+        };
         let first = *context.first_timestamp_ns.get_or_insert(raw.timestamp_ns);
         let event = Event {
             timestamp_ns: raw.timestamp_ns.saturating_sub(first),
@@ -85,6 +93,7 @@ mod platform {
             cpu_id: raw.cpu_id,
             process_id: raw.process_id,
             process_name,
+            thread_name,
         };
         match context.consumer.event(event) {
             Ok(()) => 0,

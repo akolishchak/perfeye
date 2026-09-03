@@ -102,6 +102,7 @@ struct Candidate {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 struct PathEnd {
     score_ns: u64,
     root: usize,
@@ -125,6 +126,7 @@ struct ClientRoot {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct RoundTrip {
     pub start_ns: u64,
     pub response_wake_ns: u64,
@@ -135,6 +137,7 @@ pub struct RoundTrip {
     terminal: Option<PathEnd>,
 }
 
+#[allow(dead_code)]
 impl RoundTrip {
     pub fn response_wake_ns(&self) -> u64 {
         self.response_wake_ns.saturating_sub(self.start_ns)
@@ -147,6 +150,7 @@ impl RoundTrip {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct FallbackBurst {
     pub start_ns: u64,
     pub end_ns: u64,
@@ -156,6 +160,7 @@ pub struct FallbackBurst {
     terminal: Option<PathEnd>,
 }
 
+#[allow(dead_code)]
 impl FallbackBurst {
     pub fn elapsed_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
@@ -233,6 +238,7 @@ pub struct GraphBuilder {
     pub last_timestamp_ns: u64,
 }
 
+#[allow(dead_code)]
 impl GraphBuilder {
     pub fn new(target_pid: i32, target_name: String, threads: &HashMap<u64, ThreadInfo>) -> Self {
         let target_threads = threads
@@ -1119,6 +1125,7 @@ mod tests {
             cpu_id: 0,
             process_id: if matches!(thread_id, 10 | 11) { 1 } else { 2 },
             process_name: String::new(),
+            thread_name: String::new(),
         }
     }
 

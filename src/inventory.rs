@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::event::{
-    Event, MACH_BLOCK, MACH_DISPATCH, MACH_MKRUNNABLE, PERF_STK_ERROR, PERF_STK_KHDR,
-    PERF_STK_UHDR, TRACE_LOST_EVENTS, TRACE_PAST_EVENTS, TRACE_RETROGRADE_EVENTS, is_switch,
+    AST_PREEMPTION, DBG_FUNC_END, DBG_FUNC_START, Event, MACH_BLOCK, MACH_DISPATCH, MACH_IDLE,
+    MACH_MKRUNNABLE, PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
+    TRACE_LOST_EVENTS, TRACE_PAST_EVENTS, TRACE_RETROGRADE_EVENTS, is_switch,
 };
 use crate::reader::EventConsumer;
 
@@ -16,6 +17,36 @@ pub struct ThreadInfo {
 struct Running {
     thread_id: u64,
     start_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSlice {
+    pub thread_id: u64,
+    pub cpu_id: u32,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub preempted: bool,
+    pub kernel_stack: Vec<u64>,
+    pub user_stack: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuInterval {
+    pub cpu_id: u32,
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum StackKind {
+    Kernel,
+    User,
+}
+
+struct PendingStack {
+    slice: usize,
+    remaining: usize,
+    frames: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,14 +74,23 @@ pub struct Inventory {
     pub user_stack_headers: u64,
     pub block_events: u64,
     pub runnable_events: u64,
+    pub idle_events: u64,
+    pub run_slices: Vec<RunSlice>,
+    pub idle_intervals: Vec<CpuInterval>,
     pub switch_continuity_mismatches: u64,
     pub dispatch_target_mismatches: u64,
     pub prefix_switches: u64,
     pub threads: HashMap<u64, ThreadInfo>,
+    pub thread_names: HashMap<u64, String>,
     cpu_work_by_thread: HashMap<u64, u64>,
     slices_by_thread: HashMap<u64, u64>,
     running_by_cpu: HashMap<u32, Running>,
     pending_dispatch_by_cpu: HashMap<u32, u64>,
+    pending_blocks: HashSet<u64>,
+    last_closed_slice_by_thread: HashMap<u64, usize>,
+    last_switch_slice_by_cpu: HashMap<u32, usize>,
+    pending_stacks: HashMap<(u32, StackKind), PendingStack>,
+    idle_by_cpu: HashMap<u32, u64>,
 }
 
 impl Inventory {
@@ -100,6 +140,22 @@ impl Inventory {
             .map(|first| self.last_timestamp_ns.saturating_sub(first))
             .unwrap_or(0)
     }
+
+    pub fn complete_idle_intervals(&self) -> Vec<CpuInterval> {
+        let mut intervals = self.idle_intervals.clone();
+        intervals.extend(
+            self.idle_by_cpu
+                .iter()
+                .map(|(&cpu_id, &start_ns)| CpuInterval {
+                    cpu_id,
+                    start_ns,
+                    end_ns: self.last_timestamp_ns,
+                }),
+        );
+        intervals
+            .sort_unstable_by_key(|interval| (interval.start_ns, interval.end_ns, interval.cpu_id));
+        intervals
+    }
 }
 
 impl EventConsumer for Inventory {
@@ -118,6 +174,10 @@ impl EventConsumer for Inventory {
                 info.process_name = event.process_name.clone();
             }
         }
+        if !event.thread_name.is_empty() {
+            self.thread_names
+                .insert(event.thread_id, event.thread_name.clone());
+        }
 
         let event_id = event.event_id();
         match event_id {
@@ -125,11 +185,40 @@ impl EventConsumer for Inventory {
             TRACE_RETROGRADE_EVENTS => self.retrograde_markers += 1,
             TRACE_PAST_EVENTS => self.past_event_markers += 1,
             PERF_STK_ERROR => self.stack_errors += 1,
-            PERF_STK_KHDR => self.kernel_stack_headers += 1,
-            PERF_STK_UHDR => self.user_stack_headers += 1,
-            MACH_BLOCK => self.block_events += 1,
+            PERF_STK_KHDR => {
+                self.kernel_stack_headers += 1;
+                self.start_stack(&event, StackKind::Kernel);
+            }
+            PERF_STK_UHDR => {
+                self.user_stack_headers += 1;
+                self.start_stack(&event, StackKind::User);
+            }
+            PERF_STK_KDATA => self.add_stack_data(&event, StackKind::Kernel),
+            PERF_STK_UDATA => self.add_stack_data(&event, StackKind::User),
+            MACH_BLOCK => {
+                self.block_events += 1;
+                self.pending_blocks.insert(event.thread_id);
+            }
             MACH_MKRUNNABLE => {
                 self.runnable_events += 1;
+            }
+            MACH_IDLE => {
+                self.idle_events += 1;
+                match event.debug_id & 3 {
+                    DBG_FUNC_START => {
+                        self.idle_by_cpu.insert(event.cpu_id, event.timestamp_ns);
+                    }
+                    DBG_FUNC_END => {
+                        if let Some(start_ns) = self.idle_by_cpu.remove(&event.cpu_id) {
+                            self.idle_intervals.push(CpuInterval {
+                                cpu_id: event.cpu_id,
+                                start_ns,
+                                end_ns: event.timestamp_ns,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
             MACH_DISPATCH => {
                 if let Some(expected) = self.pending_dispatch_by_cpu.remove(&event.cpu_id)
@@ -158,8 +247,25 @@ impl EventConsumer for Inventory {
                     .entry(running.thread_id)
                     .or_default() += duration;
                 *self.slices_by_thread.entry(running.thread_id).or_default() += 1;
+                let blocked = self.pending_blocks.remove(&running.thread_id);
+                let slice = self.run_slices.len();
+                self.run_slices.push(RunSlice {
+                    thread_id: running.thread_id,
+                    cpu_id: event.cpu_id,
+                    start_ns: running.start_ns,
+                    end_ns: event.timestamp_ns,
+                    preempted: running.thread_id == event.thread_id
+                        && !blocked
+                        && event.args[0] & AST_PREEMPTION != 0,
+                    kernel_stack: Vec::new(),
+                    user_stack: Vec::new(),
+                });
+                self.last_closed_slice_by_thread
+                    .insert(running.thread_id, slice);
+                self.last_switch_slice_by_cpu.insert(event.cpu_id, slice);
             } else {
                 self.prefix_switches += 1;
+                self.pending_blocks.remove(&event.thread_id);
             }
 
             self.running_by_cpu.insert(
@@ -173,6 +279,62 @@ impl EventConsumer for Inventory {
                 .insert(event.cpu_id, next_thread);
         }
         Ok(())
+    }
+}
+
+impl Inventory {
+    fn start_stack(&mut self, event: &Event, kind: StackKind) {
+        let slice = match kind {
+            StackKind::Kernel => self.last_switch_slice_by_cpu.get(&event.cpu_id),
+            StackKind::User => self.last_closed_slice_by_thread.get(&event.thread_id),
+        }
+        .copied();
+        let Some(slice) = slice else {
+            return;
+        };
+        if self.run_slices[slice].thread_id != event.thread_id {
+            return;
+        }
+        let remaining = usize::try_from(event.args[1]).unwrap_or(usize::MAX);
+        if remaining == 0 {
+            self.assign_stack(slice, kind, Vec::new());
+        } else {
+            self.pending_stacks.insert(
+                (event.cpu_id, kind),
+                PendingStack {
+                    slice,
+                    remaining,
+                    frames: Vec::with_capacity(remaining.min(256)),
+                },
+            );
+        }
+    }
+
+    fn add_stack_data(&mut self, event: &Event, kind: StackKind) {
+        let key = (event.cpu_id, kind);
+        let Some(mut pending) = self.pending_stacks.remove(&key) else {
+            return;
+        };
+        let take = pending.remaining.min(event.args.len());
+        pending.frames.extend(
+            event.args[..take]
+                .iter()
+                .copied()
+                .filter(|address| *address != 0),
+        );
+        pending.remaining -= take;
+        if pending.remaining == 0 {
+            self.assign_stack(pending.slice, kind, pending.frames);
+        } else {
+            self.pending_stacks.insert(key, pending);
+        }
+    }
+
+    fn assign_stack(&mut self, slice: usize, kind: StackKind, frames: Vec<u64>) {
+        match kind {
+            StackKind::Kernel => self.run_slices[slice].kernel_stack = frames,
+            StackKind::User => self.run_slices[slice].user_stack = frames,
+        }
     }
 }
 
@@ -190,6 +352,7 @@ mod tests {
             cpu_id: 0,
             process_id: pid,
             process_name: format!("p{pid}"),
+            thread_name: String::new(),
         }
     }
 
@@ -208,5 +371,50 @@ mod tests {
         assert_eq!(process.run_slices, 1);
         assert_eq!(inventory.self_switch_events, 1);
         assert_eq!(inventory.switch_continuity_mismatches, 0);
+        assert_eq!(inventory.run_slices.len(), 1);
+        assert_eq!(inventory.run_slices[0].thread_id, 10);
+        assert_eq!(inventory.run_slices[0].cpu_id, 0);
+        assert_eq!(inventory.run_slices[0].start_ns, 10);
+        assert_eq!(inventory.run_slices[0].end_ns, 20);
+        assert!(!inventory.run_slices[0].preempted);
+    }
+
+    #[test]
+    fn attaches_user_stack_to_the_completed_machine_wide_slice() {
+        let mut inventory = Inventory::default();
+        inventory.event(switch(10, 20, 10, 2)).unwrap();
+        inventory.event(switch(20, 10, 20, 1)).unwrap();
+
+        let mut header = switch(21, 10, 10, 1);
+        header.debug_id = PERF_STK_UHDR;
+        header.args = [0, 2, 0, 0];
+        inventory.event(header).unwrap();
+
+        let mut data = switch(22, 10, 10, 1);
+        data.debug_id = PERF_STK_UDATA;
+        data.args = [0xaaaa, 0xbbbb, 0, 0];
+        inventory.event(data).unwrap();
+
+        assert_eq!(inventory.run_slices[0].user_stack, [0xaaaa, 0xbbbb]);
+    }
+
+    #[test]
+    fn reconstructs_cpu_idle_intervals() {
+        let mut inventory = Inventory::default();
+        let mut start = switch(100, 0, 0, 0);
+        start.cpu_id = 3;
+        start.debug_id = MACH_IDLE | DBG_FUNC_START;
+        inventory.event(start).unwrap();
+
+        let mut end = switch(140, 0, 0, 0);
+        end.cpu_id = 3;
+        end.debug_id = MACH_IDLE | DBG_FUNC_END;
+        inventory.event(end).unwrap();
+
+        assert_eq!(inventory.idle_events, 2);
+        assert_eq!(inventory.idle_intervals.len(), 1);
+        assert_eq!(inventory.idle_intervals[0].cpu_id, 3);
+        assert_eq!(inventory.idle_intervals[0].start_ns, 100);
+        assert_eq!(inventory.idle_intervals[0].end_ns, 140);
     }
 }

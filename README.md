@@ -38,7 +38,7 @@ To reconstruct those periods, a platform reader converts its native trace record
 
 | Event | Information required |
 | --- | --- |
-| Thread metadata | Thread ID, process ID, and process name. |
+| Thread metadata | Thread ID, process ID, process name, and an optional thread name. |
 | Scheduler switch | Timestamp, CPU, outgoing thread, incoming thread, and why the outgoing thread stopped running. |
 | Block | The thread that is about to become unable to run. |
 | Runnable | The thread made runnable and, for an ordinary wake, the thread that made it runnable. |
@@ -85,7 +85,7 @@ A client root stores the initiating process, initiating thread, and activation t
 
 ### State nodes
 
-Each node represents one uninterrupted state of one thread. It records the thread ID, process ID, process name, start and end timestamps, and the CPU number for running states.
+Each node represents one uninterrupted state of one thread. It records the thread ID, process ID, process name, start and end timestamps, and the CPU number for running states. A reader can also provide an optional thread name for reports.
 
 | State | Meaning | Starts when | Ends when | Duration measures |
 | --- | --- | --- | --- | --- |
@@ -228,7 +228,7 @@ Completion stores the final path record. Following its predecessor links backwar
 - `READY` is scheduling or CPU-availability delay;
 - `WAIT` is blocked time.
 
-Resource accounting remains separate from episode attribution. Target CPU work and reached-external CPU work sum every complete `RUN` node once. Critical paths use only the portions assigned to individual episodes. When several roots share a node, whole-trace CPU work is not arbitrarily divided between them. State totals summed across threads can exceed the trace window because threads can overlap; this is especially common for `WAIT`.
+Resource accounting remains separate from episode attribution. Target CPU work and reached-external CPU work sum every complete `RUN` node once. Critical paths use only the portions assigned to individual episodes. When several roots share a node, CPU work over the complete recording is not arbitrarily divided between them. State totals summed across threads can exceed the trace window because threads can overlap; this is especially common for `WAIT`.
 
 For a set of confident completed episodes, overlapping critical-path time ranges are merged into a **critical union**. This is the distinct wall-clock time covered by at least one critical path. The ordinary sum of episode durations counts each episode separately and can therefore be larger.
 
@@ -236,13 +236,17 @@ For a set of confident completed episodes, overlapping critical-path time ranges
 
 Each confident completed episode produces one full critical path. Grouping compares these paths across episodes; it does not group subpaths within one episode.
 
-A **stack signature** is a stable digest of captured stack frames. Paths are considered equivalent when they have the same:
+A path signature contains the parts of the scheduler path that distinguish its material latency behavior. Paths are considered equivalent when they have the same:
 
 - initiating client process;
-- ordered sequence of scheduler states and process IDs;
-- stack signature for the code that began each `WAIT`.
+- completion mode: round trip or fallback;
+- ordered sequence of material scheduler states and process IDs.
 
-Adjacent identical state/process entries collapse into one entry in the path signature. Thread IDs are omitted so equivalent work performed by different workers in the same process forms one group. Different initiating processes always form different groups.
+The state with the largest duration is material. Any other state accounting for at least 20% of the episode is material as well. Smaller state transitions remain in the latency totals but do not split otherwise equivalent groups. This prevents a brief incidental block or scheduling transition from creating a separate candidate.
+
+Adjacent identical state/process entries collapse into one entry in the path signature. Thread IDs and captured stacks are omitted so scheduler variations and incomplete stack capture do not fragment the group. Different initiating processes and different completion modes always form different groups. Stack evidence is aggregated inside the resulting group and used to explain its contributors.
+
+The ordered dependency path is retained separately from the detailed state sequence. It contains the process and thread for each critical-path stage, with adjacent states of the same thread collapsed. A thread name is included only when the trace supplies one. The initiating client is reported separately as the source; merely starting the episode or receiving its completion wake does not make the client a dependency. This exposes both in-process handoffs and cross-process chains without adding every scheduler-state transition to the report. When grouped occurrences used different workers, the most common concrete thread path is labeled with its occurrence count.
 
 An involuntary preemption can split a logical CPU phase into `RUN → READY → RUN` on the same thread. The middle `READY` is omitted from the grouping signature when the first `RUN` is explicitly marked as preempted. Its duration remains fully included as scheduling delay.
 
@@ -259,23 +263,23 @@ For every path group, the analysis accumulates:
 - total `RUN`, `READY`, and `WAIT` contribution;
 - concrete contributors within each state category.
 
-Confident round trips and confident fallback completions are ranked separately. Selection reserves places for three different questions:
+Confident round trips and confident fallback completions enter one ranking. Selection reserves places for three different questions:
 
 1. Which group accounts for the most total critical time?
 2. Which group has the worst p95?
 3. Which group contains the worst single occurrence?
 
-Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected in each completion category; a lower `--top` value reduces that limit.
+Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected by default; a different `--top` value changes that limit.
 
 The state with the largest accumulated duration is the dominant contribution. Contributors within that state are aggregated as follows:
 
 | State | Contributor identity | Evidence retained |
 | --- | --- | --- |
-| `RUN` | Process and exact thread | Total CPU time, interval count, largest interval, and strongest observed preemption stack for that thread. |
-| `READY` | Process and exact delayed thread | Total delay, interval count, largest interval, and the observed waker for the representative interval. |
-| `WAIT` | Process and blocking-stack signature | Total wait, wait count, largest wait, representative blocked thread, blocking stack, and later waker. |
+| `RUN` | Process and exact thread | Combined CPU time and the strongest observed preemption stack for that thread. |
+| `READY` | Exact delayed thread, with its owning process | Combined scheduling delay, direct replacement threads, periods when every observed CPU was busy, and the threads running in those periods. |
+| `WAIT` | Process and stable user blocking-stack signature, or unknown when it was not captured | Combined wait time, representative blocked thread, blocking stack, and later waker. |
 
-The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of the dominant state. When the largest contributor accounts for less than half, the contribution is classified as distributed.
+The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of its state category.
 
 This ranking compares observations inside the trace. It uses no latency requirement or historical baseline. “Dominant” therefore means the largest measured component, rather than a judgment that the episode is unacceptably slow.
 
@@ -283,11 +287,11 @@ This ranking compares observations inside the trace. It uses no latency requirem
 
 The stack input consists of context-switch stacks rather than periodic samples. A stack is paired with the outgoing `RUN` that just ended, using its thread and CPU context. It is never attached to the incoming thread merely because that thread becomes `RUN` at the same switch.
 
-Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames are preferred when available; kernel frames are used when user frames are unavailable. Stack scope follows the contributing state: evidence can belong to the target or to any external process reached by the episode.
+Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames are preferred when available; kernel frames are used when user frames are unavailable. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
 
 ### Blocking stacks
 
-For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Waits from different worker threads can aggregate when they belong to the same process and have the same stack signature. The wake into the following state identifies the observed waker when a wake edge exists.
+For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Waits from different worker threads aggregate when they belong to the same process and have the same stable user-stack prefix. A missing user stack is retained as unknown evidence inside the path group; an unresolved kernel-only stack is not printed as a code diagnosis. The wake into the following state identifies the observed waker when a wake edge exists.
 
 The scheduler records the blocking code and the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -297,18 +301,28 @@ For a `RUN` ending in involuntary preemption, the switch-out stack is a point ob
 
 Path-specific CPU evidence uses the stack only when the critical path includes that `RUN` through its actual switch-out timestamp. When a path follows a wake from the middle of the `RUN`, the later switch-out stack is outside the selected segment and is not used for that segment.
 
-The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, the strongest site is the stack signature observed most often at its preempted endings. The analysis retains two coverage measurements:
+The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by signature. The most frequent signature is reported as a preemption site: a point observation rather than attribution of the measured CPU duration. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
 
-- occurrences of that site divided by all preempted endings for the contributor;
-- preempted endings divided by all `RUN` segments for the contributor.
+Perfscan also measures target CPU usage independently of latency paths. It sums every complete target `RUN` interval by exact thread. The summary reports total target CPU time and the average number of CPU cores used during the trace.
 
-A single observed site is retained with its sparse coverage. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
-
-Whole-target CPU evidence is also aggregated independently of episode paths. Preemption stacks are grouped by signature and ranked by observation count. The sum of preceding `RUN` durations is kept only as context and is not assigned to the stack.
+Detailed CPU candidates are reported only when the target averaged at least 1% of one CPU core during the trace. Threads are ranked by measured CPU time; the largest is retained, followed by up to two threads that each account for at least 20% of target CPU time. A preemption site is shown only when the same stack signature was captured at least twice for that thread. It is evidence of code observed while the thread was executing, while the measured CPU duration remains attributed only to the thread. This removes low-CPU traces and one-off preemption stacks from the CPU-candidate list. Short CPU work that matters to a latency path remains visible in the latency diagnosis even when it is below this overall threshold.
 
 ### READY states
 
-A thread in `READY` is not executing, so it has no current stack. When its transition into `READY` came from an observed wake, the graph retains the waker's identity. A later stack from either thread belongs to a different moment and is not used as the cause of the scheduling delay.
+A thread in `READY` wants to run but is not executing. It therefore has no current stack, and another thread running at the same time is not automatically the cause of its delay.
+
+Perfscan analyzes each `READY` interval as follows:
+
+1. Select the parts of the interval where no observed CPU is idle.
+2. Use context switches to find the exact threads running during those selected parts.
+3. Accumulate their CPU time by thread. If several target threads were delayed at the same time, overlapping intervals are merged before measuring competing CPU work, so that work is not counted twice.
+4. Group preemption stacks from those running threads. A stack is accepted only when its preemption timestamp is inside the selected period; merely overlapping the period is insufficient. The strongest preemption site is displayed.
+
+This selected time is reported as **full CPU occupancy**. It is evidence that CPU capacity was exhausted while the target was ready. Time with an idle CPU remains part of the target's latency, but it is not blamed on threads running elsewhere.
+
+There is one separate, stronger observation. If the target entered `READY` because it was preempted, the same context switch identifies the exact thread that replaced it on that CPU. Perfscan reports only that replacement thread's immediate `RUN` time as **direct displacement**; it does not assign the target's entire later delay to that thread.
+
+Full CPU occupancy does not explain every scheduling decision. Priority, affinity, throttling, CPU eligibility, or incomplete platform evidence can keep a thread in `READY` even when an observed CPU is idle. Perfscan leaves that time unattributed.
 
 ### Symbol resolution
 
@@ -376,7 +390,7 @@ Scheduler reconstruction, graph construction, episode handling, integrity checks
 
 A platform reader must provide:
 
-- stable process and thread identities;
+- stable process and thread identities, with optional thread names;
 - timestamped scheduler switches with CPU, outgoing thread, incoming thread, and switch reason;
 - block events;
 - runnable events with waker and wakee identities when the source provides both;
