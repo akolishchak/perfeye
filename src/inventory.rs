@@ -49,6 +49,19 @@ struct PendingStack {
     frames: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum StackSource {
+    Switch(usize),
+    Wake,
+    Ignore,
+}
+
+#[derive(Clone, Copy)]
+struct StackTrigger {
+    thread_id: u64,
+    source: StackSource,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProcessSummary {
     pub process_id: i32,
@@ -88,7 +101,7 @@ pub struct Inventory {
     pending_dispatch_by_cpu: HashMap<u32, u64>,
     pending_blocks: HashSet<u64>,
     last_closed_slice_by_thread: HashMap<u64, usize>,
-    last_switch_slice_by_cpu: HashMap<u32, usize>,
+    stack_trigger_by_cpu: HashMap<u32, StackTrigger>,
     pending_stacks: HashMap<(u32, StackKind), PendingStack>,
     idle_by_cpu: HashMap<u32, u64>,
 }
@@ -201,6 +214,13 @@ impl EventConsumer for Inventory {
             }
             MACH_MKRUNNABLE => {
                 self.runnable_events += 1;
+                self.stack_trigger_by_cpu.insert(
+                    event.cpu_id,
+                    StackTrigger {
+                        thread_id: event.thread_id,
+                        source: StackSource::Wake,
+                    },
+                );
             }
             MACH_IDLE => {
                 self.idle_events += 1;
@@ -235,8 +255,16 @@ impl EventConsumer for Inventory {
             let next_thread = event.args[1];
             if next_thread == event.thread_id {
                 self.self_switch_events += 1;
+                self.stack_trigger_by_cpu.insert(
+                    event.cpu_id,
+                    StackTrigger {
+                        thread_id: event.thread_id,
+                        source: StackSource::Ignore,
+                    },
+                );
                 return Ok(());
             }
+            let mut stack_source = StackSource::Ignore;
             if let Some(running) = self.running_by_cpu.remove(&event.cpu_id) {
                 if running.thread_id != event.thread_id {
                     self.switch_continuity_mismatches += 1;
@@ -262,7 +290,7 @@ impl EventConsumer for Inventory {
                 });
                 self.last_closed_slice_by_thread
                     .insert(running.thread_id, slice);
-                self.last_switch_slice_by_cpu.insert(event.cpu_id, slice);
+                stack_source = StackSource::Switch(slice);
             } else {
                 self.prefix_switches += 1;
                 self.pending_blocks.remove(&event.thread_id);
@@ -277,6 +305,13 @@ impl EventConsumer for Inventory {
             );
             self.pending_dispatch_by_cpu
                 .insert(event.cpu_id, next_thread);
+            self.stack_trigger_by_cpu.insert(
+                event.cpu_id,
+                StackTrigger {
+                    thread_id: event.thread_id,
+                    source: stack_source,
+                },
+            );
         }
         Ok(())
     }
@@ -284,11 +319,20 @@ impl EventConsumer for Inventory {
 
 impl Inventory {
     fn start_stack(&mut self, event: &Event, kind: StackKind) {
-        let slice = match kind {
-            StackKind::Kernel => self.last_switch_slice_by_cpu.get(&event.cpu_id),
-            StackKind::User => self.last_closed_slice_by_thread.get(&event.thread_id),
-        }
-        .copied();
+        let matching_trigger = self
+            .stack_trigger_by_cpu
+            .get(&event.cpu_id)
+            .filter(|trigger| trigger.thread_id == event.thread_id)
+            .map(|trigger| trigger.source);
+        let slice = match matching_trigger {
+            Some(StackSource::Switch(slice)) => Some(slice),
+            Some(StackSource::Wake | StackSource::Ignore) => None,
+            None if kind == StackKind::User => self
+                .last_closed_slice_by_thread
+                .get(&event.thread_id)
+                .copied(),
+            None => None,
+        };
         let Some(slice) = slice else {
             return;
         };
@@ -396,6 +440,34 @@ mod tests {
         inventory.event(data).unwrap();
 
         assert_eq!(inventory.run_slices[0].user_stack, [0xaaaa, 0xbbbb]);
+    }
+
+    #[test]
+    fn wake_stack_is_not_attached_to_a_run_slice() {
+        let mut inventory = Inventory::default();
+        inventory.event(switch(10, 20, 10, 2)).unwrap();
+        let mut wake = switch(15, 10, 30, 1);
+        wake.debug_id = MACH_MKRUNNABLE;
+        inventory.event(wake).unwrap();
+        let mut header = switch(16, 10, 0, 1);
+        header.debug_id = PERF_STK_UHDR;
+        header.args[1] = 1;
+        inventory.event(header).unwrap();
+        let mut data = switch(17, 10, 0, 1);
+        data.debug_id = PERF_STK_UDATA;
+        data.args[0] = 0xaaaa;
+        inventory.event(data).unwrap();
+        inventory.event(switch(20, 10, 20, 1)).unwrap();
+        let mut header = switch(21, 10, 0, 1);
+        header.debug_id = PERF_STK_UHDR;
+        header.args[1] = 1;
+        inventory.event(header).unwrap();
+        let mut data = switch(22, 10, 0, 1);
+        data.debug_id = PERF_STK_UDATA;
+        data.args[0] = 0xbbbb;
+        inventory.event(data).unwrap();
+
+        assert_eq!(inventory.run_slices[0].user_stack, [0xbbbb]);
     }
 
     #[test]

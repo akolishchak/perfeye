@@ -93,6 +93,7 @@ trace_args=(
     --plan custom
     --add scheduling
     --add cswitch-sampling
+    --add thread-wakeup-sampling
     --omit Symbolication
     --end-after-duration "$((seconds + 2))s"
 )

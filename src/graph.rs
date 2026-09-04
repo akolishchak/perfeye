@@ -38,7 +38,7 @@ impl StateKind {
 #[derive(Clone, Copy, Debug)]
 pub enum EdgeKind {
     Continuation,
-    Wake,
+    Wake(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,28 @@ pub struct Edge {
     pub to: usize,
     pub at_ns: u64,
     pub kind: EdgeKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeSite {
+    pub thread_id: u64,
+    pub process_id: i32,
+    pub wakee_thread_id: u64,
+    pub wakee_process_id: i32,
+    pub kernel_stack: Vec<u64>,
+    pub user_stack: Vec<u64>,
+}
+
+impl WakeSite {
+    pub fn stack_signature(&self) -> Option<u64> {
+        if !self.user_stack.is_empty() {
+            Some(stack_hash(b'U', &self.user_stack))
+        } else if !self.kernel_stack.is_empty() {
+            Some(stack_hash(b'K', &self.kernel_stack))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +145,7 @@ struct ClientRoot {
     target_active_count: usize,
     target_dormant_since_ns: Option<u64>,
     target_terminal: Option<Candidate>,
+    activation_wake_site: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +157,8 @@ pub struct RoundTrip {
     pub client_thread_id: u64,
     pub client_process_id: i32,
     pub ambiguous: bool,
+    pub activation_wake_site: usize,
+    pub completion_wake_site: usize,
     terminal: Option<PathEnd>,
 }
 
@@ -157,6 +182,7 @@ pub struct FallbackBurst {
     pub client_thread_id: u64,
     pub client_process_id: i32,
     pub ambiguous: bool,
+    pub activation_wake_site: usize,
     terminal: Option<PathEnd>,
 }
 
@@ -194,9 +220,21 @@ pub struct GraphIntegrity {
     pub implicit_ready_switches: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
+enum StackTarget {
+    Run(usize),
+    Wake(usize),
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StackTrigger {
+    thread_id: u64,
+    target: StackTarget,
+}
+
 struct PendingStack {
-    node: usize,
+    target: StackTarget,
     remaining: usize,
     frames: Vec<u64>,
 }
@@ -219,14 +257,16 @@ pub struct GraphBuilder {
     pending_client_resumes: HashMap<u64, usize>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    pub wake_sites: Vec<WakeSite>,
+    wake_site_by_ready: HashMap<usize, usize>,
     pub round_trips: Vec<RoundTrip>,
     pub fallback_bursts: Vec<FallbackBurst>,
     pub integrity: GraphIntegrity,
     active_by_thread: HashMap<u64, usize>,
     pending_block: HashSet<u64>,
     last_closed_run: HashMap<u64, usize>,
-    last_switch_run_by_cpu: HashMap<u32, usize>,
     pending_stacks: HashMap<(u32, StackKind), PendingStack>,
+    stack_trigger_by_cpu: HashMap<u32, StackTrigger>,
     total_cpu_work_ns: u64,
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
@@ -268,14 +308,16 @@ impl GraphBuilder {
             pending_client_resumes: HashMap::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            wake_sites: Vec::new(),
+            wake_site_by_ready: HashMap::new(),
             round_trips: Vec::new(),
             fallback_bursts: Vec::new(),
             integrity: GraphIntegrity::default(),
             active_by_thread: HashMap::new(),
             pending_block: HashSet::new(),
             last_closed_run: HashMap::new(),
-            last_switch_run_by_cpu: HashMap::new(),
             pending_stacks: HashMap::new(),
+            stack_trigger_by_cpu: HashMap::new(),
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
             dependency_cpu_work_ns: 0,
@@ -437,7 +479,13 @@ impl GraphBuilder {
         (previous, node, candidates)
     }
 
-    fn start_root(&mut self, client_thread_id: u64, at_ns: u64, waited: bool) -> Option<PathInfo> {
+    fn start_root(
+        &mut self,
+        client_thread_id: u64,
+        at_ns: u64,
+        waited: bool,
+        activation_wake_site: usize,
+    ) -> Option<PathInfo> {
         let client_process_id = self.process_id_for_thread(client_thread_id);
         if client_process_id <= 0 || client_process_id == self.target_pid {
             self.integrity.unattributed_target_activations += 1;
@@ -465,6 +513,7 @@ impl GraphBuilder {
             target_active_count: 0,
             target_dormant_since_ns: None,
             target_terminal: None,
+            activation_wake_site,
         });
         self.open_root_by_client.insert(client_thread_id, root);
         self.client_roots += 1;
@@ -510,7 +559,13 @@ impl GraphBuilder {
         }
     }
 
-    fn complete_round_trip(&mut self, candidate: Candidate, at_ns: u64, resumed: bool) -> bool {
+    fn complete_round_trip(
+        &mut self,
+        candidate: Candidate,
+        at_ns: u64,
+        resumed: bool,
+        completion_wake_site: usize,
+    ) -> bool {
         let root = &self.roots[candidate.root];
         if !root.open || !root.client_waited {
             self.integrity.unconfirmed_client_returns += 1;
@@ -525,6 +580,8 @@ impl GraphBuilder {
             client_thread_id,
             client_process_id: root.client_process_id,
             ambiguous: root.ambiguous,
+            activation_wake_site: root.activation_wake_site,
+            completion_wake_site,
             terminal: Some(PathEnd {
                 score_ns: candidate.score_ns,
                 root: candidate.root,
@@ -558,6 +615,7 @@ impl GraphBuilder {
                 client_thread_id: state.client_thread_id,
                 client_process_id: state.client_process_id,
                 ambiguous: state.ambiguous,
+                activation_wake_site: state.activation_wake_site,
                 terminal: state.target_terminal.as_ref().map(|candidate| PathEnd {
                     score_ns: candidate.score_ns,
                     root: candidate.root,
@@ -618,7 +676,7 @@ impl GraphBuilder {
         }
     }
 
-    fn add_wake_edge(&mut self, from: usize, to: usize, at_ns: u64) {
+    fn add_wake_edge(&mut self, from: usize, to: usize, at_ns: u64, wake_site: usize) {
         if self.nodes[from].process_id == self.nodes[to].process_id {
             self.internal_wakes += 1;
         } else {
@@ -628,8 +686,31 @@ impl GraphBuilder {
             from,
             to,
             at_ns,
-            kind: EdgeKind::Wake,
+            kind: EdgeKind::Wake(wake_site),
         });
+    }
+
+    fn begin_wake_stack(&mut self, event: &Event, relevant: bool) -> Option<usize> {
+        let site = relevant.then(|| {
+            let site = self.wake_sites.len();
+            self.wake_sites.push(WakeSite {
+                thread_id: event.thread_id,
+                process_id: self.process_id_for_thread(event.thread_id),
+                wakee_thread_id: event.args[0],
+                wakee_process_id: self.process_id_for_thread(event.args[0]),
+                kernel_stack: Vec::new(),
+                user_stack: Vec::new(),
+            });
+            site
+        });
+        self.stack_trigger_by_cpu.insert(
+            event.cpu_id,
+            StackTrigger {
+                thread_id: event.thread_id,
+                target: site.map_or(StackTarget::Ignore, StackTarget::Wake),
+            },
+        );
+        site
     }
 
     fn handle_switch(&mut self, event: &Event) {
@@ -640,7 +721,13 @@ impl GraphBuilder {
             if self.is_target(outgoing) {
                 self.integrity.target_self_switches += 1;
             }
-            self.last_switch_run_by_cpu.remove(&event.cpu_id);
+            self.stack_trigger_by_cpu.insert(
+                event.cpu_id,
+                StackTrigger {
+                    thread_id: outgoing,
+                    target: StackTarget::Ignore,
+                },
+            );
             return;
         }
         if event.event_id() == MACH_STKHANDOFF
@@ -650,7 +737,7 @@ impl GraphBuilder {
         }
         self.note_client_resume(incoming, at_ns);
 
-        self.last_switch_run_by_cpu.remove(&event.cpu_id);
+        let mut stack_target = StackTarget::Ignore;
 
         if self.is_tracked(outgoing) {
             if self.is_target(outgoing) {
@@ -677,7 +764,7 @@ impl GraphBuilder {
                     } else {
                         RunEnd::RunnableOther
                     });
-                    self.last_switch_run_by_cpu.insert(event.cpu_id, previous);
+                    stack_target = StackTarget::Run(previous);
                 }
             }
         }
@@ -695,6 +782,13 @@ impl GraphBuilder {
             }
             let _ = incoming_run;
         }
+        self.stack_trigger_by_cpu.insert(
+            event.cpu_id,
+            StackTrigger {
+                thread_id: outgoing,
+                target: stack_target,
+            },
+        );
         self.update_dormant_roots(at_ns);
     }
 
@@ -708,6 +802,10 @@ impl GraphBuilder {
             }
         }
         let normal_wake = event.args[2] == THREAD_AWAKENED;
+        let wake_site = self.begin_wake_stack(
+            event,
+            normal_wake && (self.is_tracked(event.thread_id) || self.is_tracked(wakee)),
+        );
         let waker_node = normal_wake
             .then(|| self.active_by_thread.get(&event.thread_id).copied())
             .flatten();
@@ -725,7 +823,12 @@ impl GraphBuilder {
         };
         if !return_candidates.is_empty() {
             for candidate in return_candidates {
-                self.complete_round_trip(candidate, at_ns, false);
+                self.complete_round_trip(
+                    candidate,
+                    at_ns,
+                    false,
+                    wake_site.expect("a tracked ordinary wake has a stack site"),
+                );
             }
             wake_candidates.retain(|candidate| self.roots[candidate.root].open);
             if wake_candidates.is_empty() && !self.is_tracked(wakee) {
@@ -783,7 +886,14 @@ impl GraphBuilder {
             .map(Self::path_from)
             .collect();
         let inherited_roots = chosen.len();
-        if start_client_root && let Some(path) = self.start_root(event.thread_id, at_ns, false) {
+        if start_client_root
+            && let Some(path) = self.start_root(
+                event.thread_id,
+                at_ns,
+                false,
+                wake_site.expect("an external target wake has a stack site"),
+            )
+        {
             chosen.push(path);
         }
         if inherited_roots > 0 && chosen.len() > inherited_roots {
@@ -801,23 +911,38 @@ impl GraphBuilder {
 
         let (previous, ready, _) =
             self.transition(wakee, StateKind::Ready, at_ns, None, Some(chosen));
+        if let Some(site) = wake_site {
+            self.wake_site_by_ready.insert(ready, site);
+        }
         if let Some(previous) = previous
             && self.nodes[previous].kind != StateKind::Wait
         {
             self.integrity.unexpected_state_transitions += 1;
         }
         if let Some(waker) = waker_node {
-            self.add_wake_edge(waker, ready, at_ns);
+            self.add_wake_edge(
+                waker,
+                ready,
+                at_ns,
+                wake_site.expect("a tracked ordinary wake has a stack site"),
+            );
         }
         self.update_dormant_roots(at_ns);
     }
 
     fn start_stack(&mut self, event: &Event, kind: StackKind) {
-        let node = match kind {
-            StackKind::Kernel => self.last_switch_run_by_cpu.get(&event.cpu_id).copied(),
-            StackKind::User => self.last_closed_run.get(&event.thread_id).copied(),
-        };
-        let Some(node) = node else {
+        let target = self
+            .stack_trigger_by_cpu
+            .get(&event.cpu_id)
+            .filter(|trigger| trigger.thread_id == event.thread_id)
+            .map(|trigger| trigger.target)
+            .or_else(|| {
+                (kind == StackKind::User)
+                    .then(|| self.last_closed_run.get(&event.thread_id).copied())
+                    .flatten()
+                    .map(StackTarget::Run)
+            });
+        let Some(target) = target else {
             if self.is_target(event.thread_id) {
                 match kind {
                     StackKind::Kernel => self.integrity.orphan_kernel_headers += 1,
@@ -826,10 +951,11 @@ impl GraphBuilder {
             }
             return;
         };
-        if self.nodes[node].thread_id != event.thread_id {
+        if matches!(target, StackTarget::Ignore) {
             return;
         }
-        if self.nodes[node].process_id == self.target_pid {
+        if matches!(target, StackTarget::Run(node) if self.nodes[node].process_id == self.target_pid)
+        {
             match kind {
                 StackKind::Kernel => self.integrity.target_kernel_headers += 1,
                 StackKind::User => self.integrity.target_user_headers += 1,
@@ -841,12 +967,12 @@ impl GraphBuilder {
         }
         let remaining = usize::try_from(event.args[1]).unwrap_or(usize::MAX);
         if remaining == 0 {
-            self.assign_stack(node, kind, Vec::new());
+            self.assign_stack(target, kind, Vec::new());
         } else {
             self.pending_stacks.insert(
                 key,
                 PendingStack {
-                    node,
+                    target,
                     remaining,
                     frames: Vec::with_capacity(remaining.min(256)),
                 },
@@ -867,16 +993,21 @@ impl GraphBuilder {
         }
         pending.remaining -= take;
         if pending.remaining == 0 {
-            self.assign_stack(pending.node, kind, pending.frames);
+            self.assign_stack(pending.target, kind, pending.frames);
         } else {
             self.pending_stacks.insert(key, pending);
         }
     }
 
-    fn assign_stack(&mut self, node: usize, kind: StackKind, frames: Vec<u64>) {
-        match kind {
-            StackKind::Kernel => self.nodes[node].kernel_stack = frames,
-            StackKind::User => self.nodes[node].user_stack = frames,
+    fn assign_stack(&mut self, target: StackTarget, kind: StackKind, frames: Vec<u64>) {
+        match (target, kind) {
+            (StackTarget::Run(node), StackKind::Kernel) => self.nodes[node].kernel_stack = frames,
+            (StackTarget::Run(node), StackKind::User) => self.nodes[node].user_stack = frames,
+            (StackTarget::Wake(site), StackKind::Kernel) => {
+                self.wake_sites[site].kernel_stack = frames
+            }
+            (StackTarget::Wake(site), StackKind::User) => self.wake_sites[site].user_stack = frames,
+            (StackTarget::Ignore, _) => {}
         }
     }
 
@@ -943,6 +1074,10 @@ impl GraphBuilder {
 
     pub fn fallback_critical_path(&self, burst: &FallbackBurst) -> Vec<PathSegment> {
         self.path_to(burst.terminal.as_ref())
+    }
+
+    pub fn wake_site_for_ready(&self, node: usize) -> Option<usize> {
+        self.wake_site_by_ready.get(&node).copied()
     }
 
     fn path_to(&self, terminal: Option<&PathEnd>) -> Vec<PathSegment> {
@@ -1018,8 +1153,14 @@ impl GraphBuilder {
         }
         for edge in &self.edges {
             let (color, style, label) = match edge.kind {
-                EdgeKind::Continuation => ("#666666", "solid", ""),
-                EdgeKind::Wake => ("#2369bd", "dashed", "wake"),
+                EdgeKind::Continuation => ("#666666", "solid", String::new()),
+                EdgeKind::Wake(site) => {
+                    let stack = self.wake_sites[site]
+                        .stack_signature()
+                        .map(|signature| format!("\\nstack={signature:016x}"))
+                        .unwrap_or_default();
+                    ("#2369bd", "dashed", format!("wake{stack}"))
+                }
             };
             let _ = writeln!(
                 dot,
@@ -1198,6 +1339,38 @@ mod tests {
         assert!(graph.round_trips.is_empty());
         assert_eq!(graph.total_cpu_work_ns(), 18);
         assert_eq!(graph.integrity.stack_errors, 0);
+    }
+
+    #[test]
+    fn attaches_wake_stack_to_the_wake_instead_of_the_previous_run() {
+        let threads = HashMap::from([
+            (
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".to_owned(),
+                },
+            ),
+            (
+                20,
+                ThreadInfo {
+                    process_id: 2,
+                    process_name: "client".to_owned(),
+                },
+            ),
+        ]);
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        let mut header = event(11, 20, PERF_STK_UHDR, 0);
+        header.args[1] = 2;
+        graph.event(header).unwrap();
+        let mut data = event(12, 20, PERF_STK_UDATA, 0xaaaa);
+        data.args[1] = 0xbbbb;
+        graph.event(data).unwrap();
+
+        assert_eq!(graph.wake_sites.len(), 1);
+        assert_eq!(graph.wake_sites[0].user_stack, [0xaaaa, 0xbbbb]);
+        assert!(graph.nodes[0].user_stack.is_empty());
     }
 
     #[test]

@@ -74,7 +74,7 @@ struct Contributor {
     max_ns: u64,
     representative_node: usize,
     stack_node: Option<usize>,
-    waker_node: Option<usize>,
+    wake_site: Option<usize>,
     ready_intervals: Vec<ReadyInterval>,
 }
 
@@ -127,12 +127,52 @@ struct LatencyPattern {
     count: usize,
     total_span_ns: u64,
     spans: Vec<u64>,
-    dependency_paths: HashMap<Vec<(i32, u64)>, usize>,
+    routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
     times: StateTimes,
-    sources: HashMap<i32, usize>,
     contributors: HashMap<ContributorKey, Contributor>,
     preemption_stacks: HashMap<(i32, u64, u64), PreemptionEvidence>,
     preemptions_by_thread: HashMap<(i32, u64), usize>,
+}
+
+#[derive(Default)]
+struct ThreadRoute {
+    count: usize,
+    boundaries: Vec<BoundaryEvidence>,
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryEvidence {
+    Wake { kind: BoundaryKind, site: usize },
+    Block { node: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum BoundaryKind {
+    Activation,
+    Wake,
+    Block,
+    Completion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct BoundarySignature {
+    kind: BoundaryKind,
+    process_id: i32,
+    peer_process_id: i32,
+    stack: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PathKey {
+    source_process_id: i32,
+    returns_to_source: bool,
+    boundaries: Vec<BoundarySignature>,
+}
+
+#[derive(Default)]
+struct LatencyCandidates {
+    patterns: Vec<LatencyPattern>,
+    incomplete_paths: usize,
 }
 
 struct PreemptionAssessment<'a> {
@@ -144,7 +184,6 @@ struct PreemptionAssessment<'a> {
 struct GraphLinks {
     previous: HashMap<usize, usize>,
     next: HashMap<usize, usize>,
-    waker: HashMap<usize, usize>,
 }
 
 pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limit: usize) {
@@ -186,6 +225,12 @@ pub fn print_analysis(
         .iter()
         .filter(|run| run.user_stack_expected && !run.user_stack.is_empty())
         .count();
+    let kernel_only_stacks = runs
+        .iter()
+        .filter(|run| {
+            run.user_stack_expected && run.user_stack.is_empty() && !run.kernel_stack.is_empty()
+        })
+        .count();
     println!();
     println!(
         "PERFSCAN {} (pid {}) — {} trace",
@@ -200,9 +245,9 @@ pub fn print_analysis(
         );
     }
     if user_stacks < expected_user {
+        let missing = expected_user.saturating_sub(user_stacks + kernel_only_stacks);
         println!(
-            "WARNING: user stacks captured for {}/{} expected target runs",
-            user_stacks, expected_user,
+            "Target switch-out stacks: {user_stacks} user, {kernel_only_stacks} kernel-only, {missing} missing"
         );
     }
     if inventory.loss_markers > 0
@@ -222,13 +267,14 @@ pub fn print_analysis(
     }
     println!();
 
-    let patterns = latency_candidates(graph);
+    let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
+    let candidates = latency_candidates(graph, &resolved);
     print_latency_diagnoses(
         inventory,
         graph,
-        &patterns,
+        &candidates.patterns,
+        candidates.incomplete_paths,
         stack_limit,
-        "TOP LATENCY CANDIDATES",
         symbol_requests,
         symbols,
     );
@@ -317,16 +363,72 @@ fn short_stack_signature(frames: &[u64], depth: usize) -> Option<u64> {
     (count > 0).then_some(hash)
 }
 
+pub fn grouping_stack_requests(graph: &GraphBuilder) -> Vec<SymbolRequest> {
+    let links = graph_links(graph);
+    let mut requests = Vec::new();
+    for trip in graph.confident_round_trips() {
+        append_boundary_requests(
+            graph,
+            &path_boundaries(
+                graph,
+                &links,
+                &graph.critical_path(trip),
+                trip.activation_wake_site,
+                Some(trip.completion_wake_site),
+            ),
+            &mut requests,
+        );
+    }
+    for burst in graph.confident_fallback_bursts() {
+        append_boundary_requests(
+            graph,
+            &path_boundaries(
+                graph,
+                &links,
+                &graph.fallback_critical_path(burst),
+                burst.activation_wake_site,
+                None,
+            ),
+            &mut requests,
+        );
+    }
+    let mut seen = HashSet::new();
+    requests.retain(|request| seen.insert(*request));
+    requests
+}
+
+fn append_boundary_requests(
+    graph: &GraphBuilder,
+    path: &[BoundaryEvidence],
+    requests: &mut Vec<SymbolRequest>,
+) {
+    for &evidence in path {
+        let (thread_id, process_id, _, frames) = boundary_stack(graph, evidence);
+        requests.extend(frames.iter().map(|&address| SymbolRequest {
+            thread_id,
+            address,
+            process_id,
+        }));
+    }
+}
+
 pub fn reported_stack_requests(
     inventory: &Inventory,
     graph: &GraphBuilder,
     limit: usize,
+    grouping_requests: &[SymbolRequest],
+    grouping_symbols: &[Option<String>],
 ) -> Vec<SymbolRequest> {
     let runs: Vec<_> = graph
         .complete_nodes(StateKind::Run)
         .filter(|node| graph.is_target_node(node))
         .collect();
-    let patterns = latency_candidates(graph);
+    let resolved: HashMap<_, _> = grouping_requests
+        .iter()
+        .copied()
+        .zip(grouping_symbols)
+        .collect();
+    let candidates = latency_candidates(graph, &resolved);
     let (_, cpu_candidates) = cpu_usage_candidates(&runs, inventory.duration_ns(), limit);
     let mut requests: Vec<_> = cpu_candidates
         .into_iter()
@@ -343,25 +445,36 @@ pub fn reported_stack_requests(
         })
         .collect();
 
-    append_diagnosis_stack_requests(inventory, graph, &patterns, limit, &mut requests);
+    append_diagnosis_stack_requests(inventory, graph, &candidates.patterns, limit, &mut requests);
 
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(*request));
     requests
 }
 
-fn latency_candidates(graph: &GraphBuilder) -> Vec<LatencyPattern> {
-    let round_trips = graph
-        .confident_round_trips()
-        .map(|trip| (graph.critical_path(trip), trip.client_process_id, true));
+fn latency_candidates(
+    graph: &GraphBuilder,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> LatencyCandidates {
+    let round_trips = graph.confident_round_trips().map(|trip| {
+        (
+            graph.critical_path(trip),
+            trip.client_process_id,
+            true,
+            trip.activation_wake_site,
+            Some(trip.completion_wake_site),
+        )
+    });
     let fallbacks = graph.confident_fallback_bursts().map(|burst| {
         (
             graph.fallback_critical_path(burst),
             burst.client_process_id,
             false,
+            burst.activation_wake_site,
+            None,
         )
     });
-    latency_patterns(graph, round_trips.chain(fallbacks))
+    latency_patterns(graph, round_trips.chain(fallbacks), resolved)
 }
 
 fn append_diagnosis_stack_requests(
@@ -383,7 +496,7 @@ fn append_diagnosis_stack_requests(
                 });
             }
         }
-        if pattern.times.ready_ns > 0 {
+        if material_states(pattern).contains(&StateKind::Ready) {
             let analysis = scheduling_analysis(inventory, &ready_inputs(pattern));
             let direct = ranked_direct_threads(&analysis);
             let direct_ns: u64 = direct.iter().map(|(_, evidence)| evidence.direct_ns).sum();
@@ -401,6 +514,25 @@ fn append_diagnosis_stack_requests(
                     append_site_requests(process_id, site.thread_id, site, requests);
                 }
             }
+        }
+    }
+}
+
+fn boundary_stack(graph: &GraphBuilder, evidence: BoundaryEvidence) -> (u64, i32, bool, &[u64]) {
+    match evidence {
+        BoundaryEvidence::Wake { site, .. } => {
+            let site = &graph.wake_sites[site];
+            let (user, frames) = if site.user_stack.is_empty() {
+                (false, &site.kernel_stack)
+            } else {
+                (true, &site.user_stack)
+            };
+            (site.thread_id, site.process_id, user, frames)
+        }
+        BoundaryEvidence::Block { node } => {
+            let node = &graph.nodes[node];
+            let (user, frames) = preferred_stack(node);
+            (node.thread_id, node.process_id, user, frames)
         }
     }
 }
@@ -518,69 +650,170 @@ fn print_target_cpu_usage(
     println!();
 }
 
-fn path_signature(graph: &GraphBuilder, links: &GraphLinks, path: &[PathSegment]) -> u64 {
-    let mut times = StateTimes::default();
-    for segment in path {
-        times.add(graph.nodes[segment.node].kind, segment.duration_ns());
-    }
-    let material_states: HashSet<_> = material_state_kinds(times).into_iter().collect();
-    let mut tokens = Vec::new();
-    for (index, segment) in path.iter().enumerate() {
-        let node = &graph.nodes[segment.node];
-        if !material_states.contains(&node.kind) {
-            continue;
-        }
-        if node.kind == StateKind::Ready && is_preemption_bridge(graph, links, path, index) {
-            continue;
-        }
-        let process_token = (node.process_id as u32 as u64).rotate_left(17);
-        let token = match node.kind {
-            StateKind::Run => 0x5255_4e00_0000_0000 ^ process_token,
-            StateKind::Ready => 0x5245_4144_5900_0000 ^ process_token,
-            StateKind::Wait => 0x5741_4954_0000_0000 ^ process_token,
-        };
-        if tokens.last() != Some(&token) {
-            tokens.push(token);
-        }
-    }
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for token in tokens {
-        for byte in token.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    hash
-}
-
-fn is_preemption_bridge(
+fn path_boundaries(
     graph: &GraphBuilder,
     links: &GraphLinks,
     path: &[PathSegment],
-    index: usize,
-) -> bool {
-    let (Some(before), Some(after)) = (
-        index.checked_sub(1).and_then(|index| path.get(index)),
-        path.get(index + 1),
-    ) else {
-        return false;
+    activation_wake_site: usize,
+    completion_wake_site: Option<usize>,
+) -> Vec<BoundaryEvidence> {
+    let mut evidence = Vec::new();
+    let mut last_block = None;
+    evidence.push(BoundaryEvidence::Wake {
+        kind: BoundaryKind::Activation,
+        site: activation_wake_site,
+    });
+    for segment in path {
+        let node = &graph.nodes[segment.node];
+        if node.kind == StateKind::Ready
+            && let Some(site) = graph.wake_site_for_ready(node.id)
+            && site != activation_wake_site
+        {
+            evidence.push(BoundaryEvidence::Wake {
+                kind: BoundaryKind::Wake,
+                site,
+            });
+        }
+        if node.kind == StateKind::Run
+            && node.run_end == Some(RunEnd::Blocked)
+            && node.end_ns == Some(segment.end_ns)
+        {
+            evidence.push(BoundaryEvidence::Block { node: node.id });
+            last_block = Some(node.id);
+        } else if node.kind == StateKind::Wait
+            && let Some(block) = blocking_run(graph, links, node.id)
+            && last_block != Some(block)
+        {
+            evidence.push(BoundaryEvidence::Block { node: block });
+            last_block = Some(block);
+        }
+    }
+    if let Some(site) = completion_wake_site {
+        evidence.push(BoundaryEvidence::Wake {
+            kind: BoundaryKind::Completion,
+            site,
+        });
+    }
+    evidence
+}
+
+fn boundary_signature(
+    graph: &GraphBuilder,
+    evidence: BoundaryEvidence,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Option<BoundarySignature> {
+    let (kind, peer_process_id) = match evidence {
+        BoundaryEvidence::Wake { kind, site } => (kind, graph.wake_sites[site].wakee_process_id),
+        BoundaryEvidence::Block { .. } => (BoundaryKind::Block, 0),
     };
-    let before = &graph.nodes[before.node];
-    let ready = &graph.nodes[path[index].node];
-    let after = &graph.nodes[after.node];
-    before.kind == StateKind::Run
-        && before.run_end == Some(RunEnd::Preempted)
-        && after.kind == StateKind::Run
-        && before.thread_id == ready.thread_id
-        && ready.thread_id == after.thread_id
-        && links.previous.get(&ready.id) == Some(&before.id)
-        && links.previous.get(&after.id) == Some(&ready.id)
+    let (thread_id, process_id, user, frames) = boundary_stack(graph, evidence);
+    let stack = normalized_stack_hash(thread_id, process_id, user, frames, resolved)?;
+    Some(BoundarySignature {
+        kind,
+        process_id,
+        peer_process_id,
+        stack,
+    })
+}
+
+fn normalized_stack_hash(
+    thread_id: u64,
+    process_id: i32,
+    user: bool,
+    frames: &[u64],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash ^= u64::from(if user { b'U' } else { b'K' });
+    hash = hash.wrapping_mul(0x100_0000_01b3);
+    for &address in frames {
+        let request = SymbolRequest {
+            thread_id,
+            address,
+            process_id,
+        };
+        if let Some(symbol) = resolved.get(&request).and_then(|symbol| symbol.as_deref()) {
+            hash ^= u64::from(b'S');
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+            for byte in grouping_frame(symbol).bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        } else {
+            hash ^= u64::from(b'A');
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+            for byte in address.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    (!frames.is_empty()).then_some(hash)
+}
+
+fn path_key(
+    graph: &GraphBuilder,
+    source_process_id: i32,
+    returns_to_source: bool,
+    evidence: &[BoundaryEvidence],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Option<PathKey> {
+    Some(PathKey {
+        source_process_id,
+        returns_to_source,
+        boundaries: evidence
+            .iter()
+            .map(|&item| boundary_signature(graph, item, resolved))
+            .collect::<Option<_>>()?,
+    })
 }
 
 fn latency_patterns(
     graph: &GraphBuilder,
-    paths: impl IntoIterator<Item = (Vec<PathSegment>, i32, bool)>,
-) -> Vec<LatencyPattern> {
+    paths: impl IntoIterator<Item = (Vec<PathSegment>, i32, bool, usize, Option<usize>)>,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> LatencyCandidates {
+    let links = graph_links(graph);
+    let mut patterns: HashMap<PathKey, LatencyPattern> = HashMap::new();
+    let mut incomplete_paths = 0;
+    for (path, source_process_id, returns_to_source, activation, completion) in paths {
+        let span_ns = path.iter().map(PathSegment::duration_ns).sum();
+        let boundary_path = path_boundaries(graph, &links, &path, activation, completion);
+        let thread_path = boundary_thread_path(graph, &boundary_path);
+        let Some(key) = path_key(
+            graph,
+            source_process_id,
+            returns_to_source,
+            &boundary_path,
+            resolved,
+        ) else {
+            incomplete_paths += 1;
+            continue;
+        };
+        let pattern = patterns.entry(key).or_default();
+        let route = pattern.routes.entry(thread_path).or_default();
+        route.count += 1;
+        if route.boundaries.is_empty() {
+            route.boundaries = boundary_path;
+        }
+        pattern.count += 1;
+        pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
+        pattern.spans.push(span_ns);
+        for segment in &path {
+            add_contributor(graph, &links, pattern, segment, resolved);
+        }
+    }
+    let mut patterns: Vec<_> = patterns.into_values().collect();
+    patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.total_span_ns));
+    LatencyCandidates {
+        patterns,
+        incomplete_paths,
+    }
+}
+
+fn graph_links(graph: &GraphBuilder) -> GraphLinks {
     let mut links = GraphLinks::default();
     for edge in &graph.edges {
         match edge.kind {
@@ -588,37 +821,10 @@ fn latency_patterns(
                 links.previous.insert(edge.to, edge.from);
                 links.next.insert(edge.from, edge.to);
             }
-            EdgeKind::Wake => {
-                links.waker.insert(edge.to, edge.from);
-            }
+            EdgeKind::Wake(_) => {}
         }
     }
-    let mut patterns: HashMap<(i32, u64, bool), LatencyPattern> = HashMap::new();
-    for (path, source_process_id, returns_to_source) in paths {
-        let span_ns = path.iter().map(PathSegment::duration_ns).sum();
-        let dependency_path = collapsed_thread_path(path.iter().map(|segment| {
-            let node = &graph.nodes[segment.node];
-            (node.process_id, node.thread_id)
-        }));
-        let pattern = patterns
-            .entry((
-                source_process_id,
-                path_signature(graph, &links, &path),
-                returns_to_source,
-            ))
-            .or_default();
-        *pattern.dependency_paths.entry(dependency_path).or_default() += 1;
-        pattern.count += 1;
-        pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
-        pattern.spans.push(span_ns);
-        *pattern.sources.entry(source_process_id).or_default() += 1;
-        for segment in &path {
-            add_contributor(graph, &links, pattern, segment);
-        }
-    }
-    let mut patterns: Vec<_> = patterns.into_values().collect();
-    patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.total_span_ns));
-    patterns
+    links
 }
 
 fn collapsed_thread_path(threads: impl IntoIterator<Item = (i32, u64)>) -> Vec<(i32, u64)> {
@@ -631,11 +837,33 @@ fn collapsed_thread_path(threads: impl IntoIterator<Item = (i32, u64)>) -> Vec<(
     path
 }
 
+fn boundary_thread_path(graph: &GraphBuilder, boundaries: &[BoundaryEvidence]) -> Vec<(i32, u64)> {
+    collapsed_thread_path(
+        boundaries
+            .iter()
+            .flat_map(|evidence| match evidence {
+                BoundaryEvidence::Wake { site, .. } => {
+                    let site = &graph.wake_sites[*site];
+                    [
+                        Some((site.process_id, site.thread_id)),
+                        Some((site.wakee_process_id, site.wakee_thread_id)),
+                    ]
+                }
+                BoundaryEvidence::Block { node } => {
+                    let node = &graph.nodes[*node];
+                    [Some((node.process_id, node.thread_id)), None]
+                }
+            })
+            .flatten(),
+    )
+}
+
 fn add_contributor(
     graph: &GraphBuilder,
     links: &GraphLinks,
     pattern: &mut LatencyPattern,
     segment: &PathSegment,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
     let duration_ns = segment.duration_ns();
     if duration_ns == 0 {
@@ -648,7 +876,11 @@ fn add_contributor(
         StateKind::Wait => blocking_run(graph, links, node.id),
         StateKind::Ready => None,
     };
-    let stack_signature = stack_node.and_then(|id| wait_stack_signature(&graph.nodes[id]));
+    let stack_signature = stack_node.and_then(|id| {
+        let node = &graph.nodes[id];
+        let (user, frames) = preferred_stack(node);
+        normalized_stack_hash(node.thread_id, node.process_id, user, frames, resolved)
+    });
     let key = ContributorKey {
         kind: node.kind,
         process_id: node.process_id,
@@ -681,10 +913,10 @@ fn add_contributor(
         contributor.max_ns = duration_ns;
         contributor.representative_node = node.id;
         contributor.stack_node = stack_node;
-        contributor.waker_node = match node.kind {
+        contributor.wake_site = match node.kind {
             StateKind::Run => None,
-            StateKind::Ready => links.waker.get(&node.id).copied(),
-            StateKind::Wait => wait_waker(links, node.id),
+            StateKind::Ready => graph.wake_site_for_ready(node.id),
+            StateKind::Wait => wait_wake_site(graph, links, node.id),
         };
     }
     if node.kind == StateKind::Run
@@ -713,15 +945,9 @@ fn blocking_run(graph: &GraphBuilder, links: &GraphLinks, wait_node: usize) -> O
     })
 }
 
-fn wait_stack_signature(node: &crate::graph::Node) -> Option<u64> {
-    (!node.user_stack.is_empty())
-        .then(|| short_stack_signature(&node.user_stack, COMPACT_FRAME_COUNT))
-        .flatten()
-}
-
-fn wait_waker(links: &GraphLinks, wait_node: usize) -> Option<usize> {
+fn wait_wake_site(graph: &GraphBuilder, links: &GraphLinks, wait_node: usize) -> Option<usize> {
     let resumed = links.next.get(&wait_node)?;
-    links.waker.get(resumed).copied()
+    graph.wake_site_for_ready(*resumed)
 }
 
 fn material_states(pattern: &LatencyPattern) -> Vec<StateKind> {
@@ -872,16 +1098,31 @@ fn runtime_location(location: &str) -> bool {
 }
 
 fn compact_symbol(symbol: &str) -> String {
-    let function = symbol
-        .split_once(" (in ")
-        .map_or(symbol, |(function, _)| function);
-    let function = try_demangle(function)
-        .map(|name| format!("{name:#}"))
-        .unwrap_or_else(|_| function.replace('`', "::"));
+    let function = compact_function(symbol);
     match source_location(symbol) {
         Some(location) => format!("{function} [{location}]"),
         None => function,
     }
+}
+
+fn compact_function(symbol: &str) -> String {
+    let function = symbol
+        .split_once(" (in ")
+        .map_or(symbol, |(function, _)| function);
+    try_demangle(function)
+        .map(|name| format!("{name:#}"))
+        .unwrap_or_else(|_| function.replace('`', "::"))
+}
+
+fn grouping_frame(symbol: &str) -> String {
+    let function = compact_function(symbol);
+    let Some((_, image_and_source)) = symbol.split_once(" (in ") else {
+        return function;
+    };
+    let Some((image, _)) = image_and_source.split_once(')') else {
+        return function;
+    };
+    format!("{function} (in {image})")
 }
 
 fn compact_frame_indices(symbols: &[Option<&str>]) -> Vec<usize> {
@@ -960,13 +1201,13 @@ fn print_latency_diagnoses(
     inventory: &Inventory,
     graph: &GraphBuilder,
     patterns: &[LatencyPattern],
+    incomplete_paths: usize,
     limit: usize,
-    title: &str,
     symbol_requests: &[SymbolRequest],
     symbols: &[Option<String>],
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
-    println!("{title}");
+    println!("TOP LATENCY CANDIDATES");
     for (rank, index) in diagnosis_pattern_indices(patterns, limit)
         .into_iter()
         .enumerate()
@@ -990,58 +1231,7 @@ fn print_latency_diagnoses(
             format_duration(max),
             format_duration(pattern.total_span_ns),
         );
-        if let Some((&source, &count)) = pattern.sources.iter().max_by_key(|(_, count)| *count) {
-            if count == pattern.count {
-                println!(
-                    "      source: {} (pid {})",
-                    graph.process_name(source),
-                    source
-                );
-            } else {
-                println!(
-                    "      most common source: {} (pid {}), {}/{} occurrence(s)",
-                    graph.process_name(source),
-                    source,
-                    count,
-                    pattern.count,
-                );
-            }
-        }
-        if let Some((dependency_path, path_count)) = pattern
-            .dependency_paths
-            .iter()
-            .filter(|(path, _)| path.len() > 1)
-            .max_by_key(|(_, count)| *count)
-        {
-            let path = dependency_path
-                .iter()
-                .map(|&(process_id, thread_id)| {
-                    let process_name = graph.process_name(process_id);
-                    match inventory
-                        .thread_names
-                        .get(&thread_id)
-                        .filter(|name| !name.is_empty() && name.as_str() != process_name)
-                    {
-                        Some(thread_name) => format!(
-                            "{} (pid {}, tid {}, {:?})",
-                            process_name, process_id, thread_id, thread_name,
-                        ),
-                        None => {
-                            format!("{} (pid {}, tid {})", process_name, process_id, thread_id,)
-                        }
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" → ");
-            if *path_count == pattern.count {
-                println!("      dependency path: {path}");
-            } else {
-                println!(
-                    "      most common dependency path ({}/{} occurrence(s)): {path}",
-                    path_count, pattern.count,
-                );
-            }
-        }
+        print_thread_route(inventory, graph, pattern, &resolved);
         let states = material_states(pattern);
         if states.is_empty() {
             println!("      No positive-duration critical-path state was reconstructed.");
@@ -1054,7 +1244,150 @@ fn print_latency_diagnoses(
     if patterns.is_empty() {
         println!("  No reconstructable critical path is available.");
     }
+    if incomplete_paths > 0 {
+        println!(
+            "  {incomplete_paths} episode(s) omitted: at least one wake or blocking stack was missing."
+        );
+    }
     println!();
+}
+
+fn print_thread_route(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    pattern: &LatencyPattern,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) {
+    let Some((threads, route)) = pattern.routes.iter().max_by_key(|(_, route)| route.count) else {
+        return;
+    };
+    if route.count == pattern.count {
+        println!("      thread path:");
+    } else {
+        println!(
+            "      most common thread path ({}/{} occurrences; {} variants):",
+            route.count,
+            pattern.count,
+            pattern.routes.len(),
+        );
+    }
+    let mut unique_threads = Vec::new();
+    for &thread in threads {
+        if !unique_threads.contains(&thread) {
+            unique_threads.push(thread);
+        }
+    }
+    for (index, &(process_id, thread_id)) in unique_threads.iter().enumerate() {
+        println!(
+            "        [{}] {}",
+            index + 1,
+            thread_label(inventory, graph, process_id, thread_id),
+        );
+    }
+    let route_text = threads
+        .iter()
+        .map(|thread| {
+            format!(
+                "[{}]",
+                unique_threads
+                    .iter()
+                    .position(|candidate| candidate == thread)
+                    .expect("route thread is in its legend")
+                    + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" → ");
+    println!("        route: {route_text}");
+
+    let mut transitions = Vec::new();
+    for &evidence in &route.boundaries {
+        let (thread_id, process_id, _, frames) = boundary_stack(graph, evidence);
+        let Some(action) = boundary_action(thread_id, process_id, frames, resolved) else {
+            continue;
+        };
+        let actor = unique_threads
+            .iter()
+            .position(|thread| *thread == (process_id, thread_id))
+            .map(|index| index + 1);
+        let Some(actor) = actor else { continue };
+        match evidence {
+            BoundaryEvidence::Wake { kind, site } => {
+                let site = &graph.wake_sites[site];
+                let wakee = unique_threads
+                    .iter()
+                    .position(|thread| *thread == (site.wakee_process_id, site.wakee_thread_id))
+                    .map(|index| index + 1);
+                let Some(wakee) = wakee else { continue };
+                let verb = match kind {
+                    BoundaryKind::Activation => "starts",
+                    BoundaryKind::Wake => "wakes",
+                    BoundaryKind::Completion => "returns to",
+                    BoundaryKind::Block => unreachable!(),
+                };
+                transitions.push(format!("[{actor}] {verb} [{wakee}] at {action}"));
+            }
+            BoundaryEvidence::Block { .. } => {
+                transitions.push(format!("[{actor}] blocks at {action}"));
+            }
+        }
+    }
+    if !transitions.is_empty() {
+        println!("        code transitions:");
+        for transition in transitions {
+            println!("          {transition}");
+        }
+    }
+}
+
+fn thread_label(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    process_id: i32,
+    thread_id: u64,
+) -> String {
+    let process = graph.process_name(process_id);
+    match inventory
+        .thread_names
+        .get(&thread_id)
+        .filter(|name| !name.is_empty() && name.as_str() != process)
+    {
+        Some(name) => format!("{process} (pid {process_id}), tid {thread_id} {name:?}"),
+        None => format!("{process} (pid {process_id}), tid {thread_id}"),
+    }
+}
+
+fn boundary_action(
+    thread_id: u64,
+    process_id: i32,
+    frames: &[u64],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Option<String> {
+    let mut fallback = None;
+    for &address in frames {
+        let Some(symbol) = resolved
+            .get(&SymbolRequest {
+                thread_id,
+                address,
+                process_id,
+            })
+            .and_then(|symbol| symbol.as_deref())
+        else {
+            continue;
+        };
+        fallback.get_or_insert_with(|| compact_symbol(symbol));
+        let function = compact_function(symbol);
+        let plain = function.trim_start_matches('<');
+        if source_location(symbol).is_some_and(|location| !runtime_location(location))
+            && !plain.ends_with("::main")
+            && !plain.starts_with("std::")
+            && !plain.starts_with("core::")
+            && !plain.starts_with("alloc::")
+        {
+            return Some(compact_symbol(symbol));
+        }
+    }
+    fallback
 }
 
 fn print_latency_state(
@@ -1116,13 +1449,11 @@ fn print_latency_state(
             ),
             StateKind::Ready => unreachable!(),
         }
-        if let Some(waker_node) = contributor.waker_node {
-            let waker = &graph.nodes[waker_node];
+        if let Some(site) = contributor.wake_site {
+            let waker = &graph.wake_sites[site];
             println!(
-                "        resumed by {} (pid {}, tid {})",
-                graph.process_name(waker.process_id),
-                waker.process_id,
-                waker.thread_id,
+                "        resumed by {}",
+                thread_label(inventory, graph, waker.process_id, waker.thread_id),
             );
         } else if kind == StateKind::Wait {
             println!("        wake source not observed");
@@ -1547,7 +1878,7 @@ fn print_action_stack(
                 .is_some()
         })
     {
-        println!("          code not localized: user blocking stack was not captured");
+        println!("          code not localized: captured kernel stack has no resolved frame");
         return;
     }
     print_compact_stack(
@@ -1624,7 +1955,7 @@ fn percentile(values: &[u64], quantile: f64) -> u64 {
 mod tests {
     use super::*;
     use crate::event::{AST_PREEMPTION, Event, MACH_BLOCK, MACH_MKRUNNABLE, MACH_SCHED};
-    use crate::graph::GraphBuilder;
+    use crate::graph::{GraphBuilder, WakeSite};
     use crate::inventory::{CpuInterval, RunSlice, ThreadInfo};
     use crate::reader::EventConsumer;
 
@@ -1673,33 +2004,99 @@ mod tests {
     }
 
     #[test]
-    fn identical_scheduler_shapes_from_different_sources_are_not_grouped() {
-        let graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
-        let patterns = latency_patterns(
-            &graph,
-            [
-                (Vec::<PathSegment>::new(), 20, true),
-                (Vec::new(), 21, true),
-            ],
-        );
-
-        assert_eq!(patterns.len(), 2);
-        assert!(patterns.iter().all(|pattern| pattern.count == 1));
+    fn path_identity_includes_source_process() {
+        let boundary = BoundarySignature {
+            kind: BoundaryKind::Activation,
+            process_id: 20,
+            peer_process_id: 1,
+            stack: 7,
+        };
+        let left = PathKey {
+            source_process_id: 20,
+            returns_to_source: true,
+            boundaries: vec![boundary],
+        };
+        let right = PathKey {
+            source_process_id: 21,
+            ..left.clone()
+        };
+        assert_ne!(left, right);
     }
 
     #[test]
-    fn identical_round_trip_and_fallback_shapes_are_not_grouped() {
-        let graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
-        let patterns = latency_patterns(
-            &graph,
-            [
-                (Vec::<PathSegment>::new(), 20, true),
-                (Vec::new(), 20, false),
-            ],
+    fn path_identity_includes_completion_mode() {
+        let round_trip = PathKey {
+            source_process_id: 20,
+            returns_to_source: true,
+            boundaries: Vec::new(),
+        };
+        let fallback = PathKey {
+            returns_to_source: false,
+            ..round_trip.clone()
+        };
+        assert_ne!(round_trip, fallback);
+    }
+
+    #[test]
+    fn wake_identity_uses_code_stack_instead_of_worker_thread() {
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
+        graph.wake_sites = vec![
+            WakeSite {
+                thread_id: 10,
+                process_id: 1,
+                wakee_thread_id: 20,
+                wakee_process_id: 2,
+                kernel_stack: Vec::new(),
+                user_stack: vec![1, 2, 3],
+            },
+            WakeSite {
+                thread_id: 11,
+                process_id: 1,
+                wakee_thread_id: 20,
+                wakee_process_id: 2,
+                kernel_stack: Vec::new(),
+                user_stack: vec![1, 2, 3],
+            },
+        ];
+        let first = BoundaryEvidence::Wake {
+            kind: BoundaryKind::Wake,
+            site: 0,
+        };
+        let second = BoundaryEvidence::Wake {
+            kind: BoundaryKind::Wake,
+            site: 1,
+        };
+        let resolved = HashMap::new();
+        assert_eq!(
+            boundary_signature(&graph, first, &resolved),
+            boundary_signature(&graph, second, &resolved),
         );
 
-        assert_eq!(patterns.len(), 2);
-        assert!(patterns.iter().all(|pattern| pattern.count == 1));
+        graph.wake_sites[1].user_stack[1] = 9;
+        assert_ne!(
+            boundary_signature(&graph, first, &resolved),
+            boundary_signature(&graph, second, &resolved),
+        );
+
+        graph.wake_sites[1].user_stack.clear();
+        graph.wake_sites[1].kernel_stack = vec![1, 2, 3];
+        assert_ne!(
+            boundary_signature(&graph, first, &resolved),
+            boundary_signature(&graph, second, &resolved),
+        );
+        assert!(boundary_signature(&graph, second, &resolved).is_some());
+    }
+
+    #[test]
+    fn grouping_frame_ignores_instruction_and_source_location() {
+        assert_eq!(
+            grouping_frame("crate::work (in app) (work.rs:10)"),
+            grouping_frame("crate::work (in app) (work.rs:40)"),
+        );
+        assert_ne!(
+            grouping_frame("crate::work (in app) (work.rs:10)"),
+            grouping_frame("crate::other (in app) (work.rs:10)"),
+        );
     }
 
     #[test]
@@ -1707,6 +2104,68 @@ mod tests {
         assert_eq!(
             collapsed_thread_path([(1, 10), (1, 10), (1, 11), (2, 20), (1, 10)]),
             [(1, 10), (1, 11), (2, 20), (1, 10)],
+        );
+    }
+
+    #[test]
+    fn thread_path_comes_from_observed_wake_transitions() {
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
+        graph.wake_sites = vec![
+            WakeSite {
+                thread_id: 30,
+                process_id: 3,
+                wakee_thread_id: 10,
+                wakee_process_id: 1,
+                kernel_stack: Vec::new(),
+                user_stack: vec![1],
+            },
+            WakeSite {
+                thread_id: 10,
+                process_id: 1,
+                wakee_thread_id: 20,
+                wakee_process_id: 2,
+                kernel_stack: Vec::new(),
+                user_stack: vec![2],
+            },
+            WakeSite {
+                thread_id: 20,
+                process_id: 2,
+                wakee_thread_id: 10,
+                wakee_process_id: 1,
+                kernel_stack: Vec::new(),
+                user_stack: vec![3],
+            },
+            WakeSite {
+                thread_id: 10,
+                process_id: 1,
+                wakee_thread_id: 30,
+                wakee_process_id: 3,
+                kernel_stack: Vec::new(),
+                user_stack: vec![4],
+            },
+        ];
+        let boundaries = [
+            BoundaryEvidence::Wake {
+                kind: BoundaryKind::Activation,
+                site: 0,
+            },
+            BoundaryEvidence::Wake {
+                kind: BoundaryKind::Wake,
+                site: 1,
+            },
+            BoundaryEvidence::Wake {
+                kind: BoundaryKind::Wake,
+                site: 2,
+            },
+            BoundaryEvidence::Wake {
+                kind: BoundaryKind::Completion,
+                site: 3,
+            },
+        ];
+
+        assert_eq!(
+            boundary_thread_path(&graph, &boundaries),
+            [(3, 30), (1, 10), (2, 20), (1, 10), (3, 30)],
         );
     }
 
@@ -1751,20 +2210,30 @@ mod tests {
         graph.event(switch(37, 30, 10, 0)).unwrap();
         graph.event(event(40, 10, MACH_MKRUNNABLE, 20)).unwrap();
 
+        for site in &mut graph.wake_sites {
+            site.user_stack = vec![0xaaaa, 0xbbbb];
+        }
         let patterns = latency_patterns(
             &graph,
-            graph
-                .confident_round_trips()
-                .map(|trip| (graph.critical_path(trip), trip.client_process_id, true)),
+            graph.confident_round_trips().map(|trip| {
+                (
+                    graph.critical_path(trip),
+                    trip.client_process_id,
+                    true,
+                    trip.activation_wake_site,
+                    Some(trip.completion_wake_site),
+                )
+            }),
+            &HashMap::new(),
         );
         assert_eq!(graph.round_trips.len(), 2);
-        assert_eq!(patterns.len(), 1);
-        assert_eq!(patterns[0].count, 2);
-        assert!(patterns[0].times.ready_ns > 0);
+        assert_eq!(patterns.patterns.len(), 1);
+        assert_eq!(patterns.patterns[0].count, 2);
+        assert!(patterns.patterns[0].times.ready_ns > 0);
     }
 
     #[test]
-    fn blocking_stack_and_incidental_state_do_not_fragment_path_grouping() {
+    fn different_blocking_stacks_form_different_path_groups() {
         let threads = HashMap::from([
             (
                 10,
@@ -1802,6 +2271,14 @@ mod tests {
             .unwrap();
         graph.nodes[run_10].user_stack = vec![1, 2, 3, 4];
         graph.nodes[run_11].user_stack = vec![5, 6, 7, 8];
+        graph.wake_sites.push(WakeSite {
+            thread_id: 30,
+            process_id: 3,
+            wakee_thread_id: 10,
+            wakee_process_id: 1,
+            kernel_stack: Vec::new(),
+            user_stack: vec![9, 10],
+        });
 
         let wait_10 = graph
             .nodes
@@ -1821,7 +2298,7 @@ mod tests {
                         PathSegment {
                             node: run_10,
                             start_ns: 10,
-                            end_ns: 11,
+                            end_ns: 16,
                         },
                         PathSegment {
                             node: wait_10,
@@ -1830,22 +2307,34 @@ mod tests {
                         },
                     ],
                     30,
-                    true,
+                    false,
+                    0,
+                    None,
                 ),
                 (
-                    vec![PathSegment {
-                        node: wait_11,
-                        start_ns: 26,
-                        end_ns: 126,
-                    }],
+                    vec![
+                        PathSegment {
+                            node: run_11,
+                            start_ns: 20,
+                            end_ns: 26,
+                        },
+                        PathSegment {
+                            node: wait_11,
+                            start_ns: 26,
+                            end_ns: 126,
+                        },
+                    ],
                     30,
-                    true,
+                    false,
+                    0,
+                    None,
                 ),
             ],
+            &HashMap::new(),
         );
 
-        assert_eq!(patterns.len(), 1);
-        assert_eq!(patterns[0].count, 2);
+        assert_eq!(patterns.patterns.len(), 2);
+        assert!(patterns.patterns.iter().all(|pattern| pattern.count == 1));
     }
 
     #[test]

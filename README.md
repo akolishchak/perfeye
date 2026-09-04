@@ -43,6 +43,7 @@ To reconstruct those periods, a platform reader converts its native trace record
 | Block | The thread that is about to become unable to run. |
 | Runnable | The thread made runnable and, for an ordinary wake, the thread that made it runnable. |
 | Context-switch stack | Stack frames captured when a thread stopped running. |
+| Wake stack | Stack frames captured from the waker when it made another thread runnable. |
 | Integrity marker | Loss, ordering, or stack-capture failure reported by the trace source. |
 
 The thread that causes a runnable event is the **waker**. The thread made runnable is the **wakee**. Timer expiry and similar events may have a wakee without a meaningful waker.
@@ -116,6 +117,7 @@ Events are processed in timestamp order:
 | Switch-in with no preceding runnable event | Change the incoming thread directly from its previous state to `RUN`. Timing is preserved, while the wake source remains unknown. |
 | Direct scheduler handoff | Apply the ordinary outgoing and incoming switch transitions. A handoff is a scheduling mechanism, so it supplies no wake edge between those threads. |
 | Context-switch stack | Attach the available user and kernel frames to the `RUN` node that just ended. |
+| Wake stack | Attach the available user and kernel frames to the corresponding wake edge. |
 
 A completed `RUN` is also labeled by how it ended: blocking, involuntary preemption, voluntary yield, or another runnable switch-out. An **involuntary preemption** means the scheduler removed the thread from its CPU while the thread remained runnable. These labels determine how the switch-out stack can be interpreted later.
 
@@ -128,7 +130,7 @@ The graph has two edge types:
 - A **continuation edge** joins consecutive states of the same thread, such as `READY → RUN` or `RUN → WAIT`.
 - A **wake edge** joins the waker's current state to the wakee's new `READY` state. The two threads can belong to different processes.
 
-A wake edge stores the wake timestamp separately from the node boundaries. A thread can wake another thread in the middle of its `RUN` interval and continue executing afterward.
+A wake edge stores the wake timestamp and the waker's captured stack. The timestamp can fall in the middle of the waker's `RUN` interval because the waker may continue executing after making another thread runnable.
 
 ### Which external work enters the graph
 
@@ -236,21 +238,23 @@ For a set of confident completed episodes, overlapping critical-path time ranges
 
 Each confident completed episode produces one full critical path. Grouping compares these paths across episodes; it does not group subpaths within one episode.
 
-A path signature contains the parts of the scheduler path that distinguish its material latency behavior. Paths are considered equivalent when they have the same:
+A path signature describes the stable code boundaries along the causal path. It begins with the client's activation of the target, follows every blocking and waking operation on the critical path, and ends at either the round-trip completion wake or the fallback stopping point.
 
-- initiating client process;
-- completion mode: round trip or fallback;
-- ordered sequence of material scheduler states and process IDs.
+Every boundary contributes:
 
-The state with the largest duration is material. Any other state accounting for at least 20% of the episode is material as well. Smaller state transitions remain in the latency totals but do not split otherwise equivalent groups. This prevents a brief incidental block or scheduling transition from creating a separate candidate.
+- the kind of operation: activation, block, wake, or completion;
+- the process performing the operation and, for a wake, the receiving process;
+- a fingerprint of the complete captured stack.
 
-Adjacent identical state/process entries collapse into one entry in the path signature. Thread IDs and captured stacks are omitted so scheduler variations and incomplete stack capture do not fragment the group. Different initiating processes and different completion modes always form different groups. Stack evidence is aggregated inside the resulting group and used to explain its contributors.
+The initiating client process and the completion mode are also part of the signature. Two episodes enter the same group only when this complete ordered signature matches. Different blocking code, different handoff code, or a different dependency process creates a different group even if the scheduler-state sequence happens to be identical.
 
-The ordered dependency path is retained separately from the detailed state sequence. It contains the process and thread for each critical-path stage, with adjacent states of the same thread collapsed. A thread name is included only when the trace supplies one. The initiating client is reported separately as the source; merely starting the episode or receiving its completion wake does not make the client a dependency. This exposes both in-process handoffs and cross-process chains without adding every scheduler-state transition to the report. When grouped occurrences used different workers, the most common concrete thread path is labeled with its occurrence count.
+Thread IDs and thread names are execution instances rather than code identity, so they do not enter the signature. Equivalent work can therefore group across workers in a thread pool. Perfscan retains the concrete thread route of every occurrence. It reports the most frequent route, its frequency when alternatives exist, and the process, thread ID, and available name for each participant. The route is assembled directly from the recorded waker and wakee of each boundary; blocking boundaries identify the thread that blocked.
 
-An involuntary preemption can split a logical CPU phase into `RUN → READY → RUN` on the same thread. The middle `READY` is omitted from the grouping signature when the first `RUN` is explicitly marked as preempted. Its duration remains fully included as scheduling delay.
+Before grouping, each captured address is resolved to its function and loaded image. Instruction offsets and source-line positions are removed, so two samples in the same call chain match even when they stopped at different instructions. If a frame cannot be resolved, its address is retained as the conservative identity for that frame.
 
-Stacks captured when `RUN` ends are excluded from path identity. Such a stack describes code at the end of the interval and cannot characterize all CPU work in that interval.
+Each boundary uses its user stack when one was captured and otherwise uses its kernel stack. The stack kind is part of the signature. If neither stack is available, the episode is counted as unclassified and is not combined with other incomplete episodes.
+
+The signature retains the order of these operations. Involuntary preemptions do not enter it because their number and location depend on scheduler timing. Their stacks remain code evidence inside the resulting group, and their `READY` intervals remain part of its latency. A preemption stack is a point observation; it does not assign the preceding `RUN` duration to that function.
 
 ### Automated latency diagnosis
 
@@ -277,7 +281,7 @@ The state with the largest accumulated duration is the dominant contribution. Co
 | --- | --- | --- |
 | `RUN` | Process and exact thread | Combined CPU time and the strongest observed preemption stack for that thread. |
 | `READY` | Exact delayed thread, with its owning process | Combined scheduling delay, direct replacement threads, periods when every observed CPU was busy, and the threads running in those periods. |
-| `WAIT` | Process and stable user blocking-stack signature, or unknown when it was not captured | Combined wait time, representative blocked thread, blocking stack, and later waker. |
+| `WAIT` | Process and user blocking-stack signature | Combined wait time, representative blocked thread, blocking stack, and later waker. |
 
 The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of its state category.
 
@@ -285,13 +289,13 @@ This ranking compares observations inside the trace. It uses no latency requirem
 
 ## Stack attachment and interpretation
 
-The stack input consists of context-switch stacks rather than periodic samples. A stack is paired with the outgoing `RUN` that just ended, using its thread and CPU context. It is never attached to the incoming thread merely because that thread becomes `RUN` at the same switch.
+Perfscan uses stacks triggered by context switches and wakes rather than periodic samples. A context-switch stack is paired with the outgoing `RUN` that just ended. A wake stack is paired with the runnable event emitted by the waker. Pairing uses the triggering event's CPU and thread identity; a delayed context-switch user stack can still be recovered from the last completed `RUN` of that thread.
 
-Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames are preferred when available; kernel frames are used when user frames are unavailable. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
+Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames identify application code. Kernel frames identify the operating-system path executing for that thread and remain valid boundary evidence when no user stack is available. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
 
 ### Blocking stacks
 
-For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Waits from different worker threads aggregate when they belong to the same process and have the same stable user-stack prefix. A missing user stack is retained as unknown evidence inside the path group; an unresolved kernel-only stack is not printed as a code diagnosis. The wake into the following state identifies the observed waker when a wake edge exists.
+For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Equivalent waits can aggregate across worker threads because thread identity is outside the signature. A user stack identifies application code; when it is absent, an available kernel stack still identifies the boundary. The episode is unclassified only when neither stack was captured. The wake into the following state identifies the observed waker when a wake edge exists.
 
 The scheduler records the blocking code and the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -326,7 +330,7 @@ Full CPU occupancy does not explain every scheduling decision. Priority, affinit
 
 ### Symbol resolution
 
-**Symbol resolution** converts captured instruction addresses into function names and source locations. It runs after latency analysis and only for stacks selected as evidence.
+**Symbol resolution** converts captured instruction addresses into function names and source locations. Perfscan resolves the stacks needed to identify path groups first, then resolves any additional stacks selected for latency or CPU diagnosis.
 
 The reader supplies a mapping from each process address to the executable or library loaded there. The resolver first uses symbols stored with the trace, then matching local binaries and debug artifacts when available. Stable image identifiers prevent an address from being resolved against the wrong binary. Unresolved frames retain their raw addresses.
 
@@ -334,7 +338,7 @@ Local binaries used for source-level resolution must keep debug information and 
 
 ## Capture integrity
 
-Integrity is evaluated independently from latency. Some trace sources encode one captured stack as a header followed by several frame records; the reader treats that sequence as one stack block and verifies that it is paired with the correct `RUN`. The analysis records:
+Integrity is evaluated independently from latency. Some trace sources encode one captured stack as a header followed by several frame records. The reader treats that sequence as one stack block and pairs it with its triggering context switch or wake. The analysis records:
 
 - trace loss and out-of-order markers;
 - stack-capture error records;
@@ -396,6 +400,7 @@ A platform reader must provide:
 - runnable events with waker and wakee identities when the source provides both;
 - loss and ordering markers;
 - context-switch stack records with well-defined attachment timing;
+- wake-stack records with well-defined attachment timing;
 - loaded-image metadata and a symbol resolver when symbolic stacks are required.
 
 A reader can leave a field unavailable when its source cannot provide it. The graph preserves the corresponding uncertainty through unknown wake sources, incomplete stack evidence, censored intervals, or ambiguous roots instead of fabricating the missing relationship.

@@ -4,6 +4,7 @@ mod inventory;
 mod reader;
 mod report;
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -167,14 +168,38 @@ fn run() -> Result<(), String> {
     );
     reader::read_trace(trace, &mut graph)?;
     graph.finalize();
-    let symbol_requests = report::reported_stack_requests(&inventory, &graph, options.top);
-    let symbols = match reader::symbolicate_trace(trace, &symbol_requests) {
-        Ok(symbols) => symbols,
-        Err(error) => {
-            eprintln!("perfscan: warning: {error}; displaying raw stack addresses");
-            vec![None; symbol_requests.len()]
+    let mut symbol_requests = report::grouping_stack_requests(&graph);
+    let mut symbols = resolve_symbols(trace, &symbol_requests);
+    let mut diagnosis_requests = report::reported_stack_requests(
+        &inventory,
+        &graph,
+        options.top,
+        &symbol_requests,
+        &symbols,
+    );
+    let grouping_requests: HashSet<_> = symbol_requests.iter().copied().collect();
+    diagnosis_requests.retain(|request| !grouping_requests.contains(request));
+    let known_symbols: HashMap<_, _> = symbol_requests
+        .iter()
+        .zip(&symbols)
+        .filter_map(|(request, symbol)| {
+            symbol
+                .as_ref()
+                .map(|symbol| ((request.process_id, request.address), symbol.clone()))
+        })
+        .collect();
+    diagnosis_requests.retain(|request| {
+        if let Some(symbol) = known_symbols.get(&(request.process_id, request.address)) {
+            symbol_requests.push(*request);
+            symbols.push(Some(symbol.clone()));
+            false
+        } else {
+            true
         }
-    };
+    });
+    let diagnosis_symbols = resolve_symbols(trace, &diagnosis_requests);
+    symbol_requests.extend(diagnosis_requests);
+    symbols.extend(diagnosis_symbols);
     report::print_analysis(&inventory, &graph, options.top, &symbol_requests, &symbols);
 
     if let Some(dot) = &options.dot {
@@ -182,6 +207,19 @@ fn run() -> Result<(), String> {
         println!("Graphviz graph written to {}", dot.display());
     }
     Ok(())
+}
+
+fn resolve_symbols(
+    trace: &std::path::Path,
+    requests: &[reader::SymbolRequest],
+) -> Vec<Option<String>> {
+    match reader::symbolicate_trace(trace, requests) {
+        Ok(symbols) => symbols,
+        Err(error) => {
+            eprintln!("perfscan: warning: {error}; displaying raw stack addresses");
+            vec![None; requests.len()]
+        }
+    }
 }
 
 fn main() {
