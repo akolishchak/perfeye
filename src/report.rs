@@ -484,6 +484,17 @@ fn append_diagnosis_stack_requests(
     limit: usize,
     requests: &mut Vec<SymbolRequest>,
 ) {
+    for (site, slice) in route_wakee_stacks(inventory, graph, patterns, limit) {
+        requests.extend(
+            preferred_slice_stack(slice)
+                .iter()
+                .map(|&address| SymbolRequest {
+                    thread_id: slice.thread_id,
+                    process_id: graph.wake_sites[site].wakee_process_id,
+                    address,
+                }),
+        );
+    }
     for index in diagnosis_pattern_indices(patterns, limit) {
         let pattern = &patterns[index];
         for stack_node in diagnosis_stack_nodes(pattern) {
@@ -795,9 +806,9 @@ fn latency_patterns(
         let pattern = patterns.entry(key).or_default();
         let route = pattern.routes.entry(thread_path).or_default();
         route.count += 1;
-        if route.boundaries.is_empty() {
-            route.boundaries = boundary_path;
-        }
+        // Use a later occurrence so the example can include blocks before activation;
+        // the first occurrence often starts with threads already asleep at trace start.
+        route.boundaries = boundary_path;
         pattern.count += 1;
         pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
         pattern.spans.push(span_ns);
@@ -1207,6 +1218,7 @@ fn print_latency_diagnoses(
     symbols: &[Option<String>],
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
+    let wakee_stacks = route_wakee_stacks(inventory, graph, patterns, limit);
     println!("TOP LATENCY CANDIDATES");
     for (rank, index) in diagnosis_pattern_indices(patterns, limit)
         .into_iter()
@@ -1231,7 +1243,7 @@ fn print_latency_diagnoses(
             format_duration(max),
             format_duration(pattern.total_span_ns),
         );
-        print_thread_route(inventory, graph, pattern, &resolved);
+        print_thread_route(inventory, graph, pattern, &wakee_stacks, &resolved);
         let states = material_states(pattern);
         if states.is_empty() {
             println!("      No positive-duration critical-path state was reconstructed.");
@@ -1252,17 +1264,66 @@ fn print_latency_diagnoses(
     println!();
 }
 
+fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
+    pattern
+        .routes
+        .iter()
+        .max_by(|(left, a), (right, b)| a.count.cmp(&b.count).then_with(|| left.cmp(right)))
+        .map(|(_, route)| route)
+}
+
+fn route_wakee_stacks<'a>(
+    inventory: &'a Inventory,
+    graph: &GraphBuilder,
+    patterns: &[LatencyPattern],
+    limit: usize,
+) -> HashMap<usize, &'a RunSlice> {
+    let sites: Vec<_> = diagnosis_pattern_indices(patterns, limit)
+        .into_iter()
+        .filter_map(|index| representative_route(&patterns[index]))
+        .flat_map(|route| &route.boundaries)
+        .filter_map(|boundary| match boundary {
+            BoundaryEvidence::Wake { site, .. } => Some(*site),
+            _ => None,
+        })
+        .collect();
+    let mut by_thread: HashMap<u64, Vec<&RunSlice>> = sites
+        .iter()
+        .map(|&site| (graph.wake_sites[site].wakee_thread_id, Vec::new()))
+        .collect();
+    // Index only displayed receivers, including callers outside the graph.
+    for slice in &inventory.run_slices {
+        if let Some(slices) = by_thread.get_mut(&slice.thread_id) {
+            slices.push(slice);
+        }
+    }
+    sites
+        .into_iter()
+        .filter_map(|site| {
+            let wake = &graph.wake_sites[site];
+            let slices = &by_thread[&wake.wakee_thread_id];
+            let index = slices.partition_point(|slice| slice.start_ns <= wake.at_ns);
+            let slice = *slices.get(index.checked_sub(1)?)?;
+            (slice.blocked && slice.end_ns <= wake.at_ns).then_some((site, slice))
+        })
+        .collect()
+}
+
 fn print_thread_route(
     inventory: &Inventory,
     graph: &GraphBuilder,
     pattern: &LatencyPattern,
+    wakee_stacks: &HashMap<usize, &RunSlice>,
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
-    let Some((threads, route)) = pattern.routes.iter().max_by_key(|(_, route)| route.count) else {
+    let Some(route) = representative_route(pattern) else {
         return;
     };
     if route.count == pattern.count {
-        println!("      thread path:");
+        println!(
+            "      thread path ({}/{} occurrences):",
+            route.count, pattern.count
+        );
     } else {
         println!(
             "      most common thread path ({}/{} occurrences; {} variants):",
@@ -1271,72 +1332,208 @@ fn print_thread_route(
             pattern.routes.len(),
         );
     }
-    let mut unique_threads = Vec::new();
-    for &thread in threads {
-        if !unique_threads.contains(&thread) {
-            unique_threads.push(thread);
-        }
+    println!("        Stacks from one occurrence; frames shown caller → callee.");
+    for line in thread_route_lines(inventory, graph, route, wakee_stacks, resolved) {
+        println!("        {line}");
     }
-    for (index, &(process_id, thread_id)) in unique_threads.iter().enumerate() {
-        println!(
-            "        [{}] {}",
-            index + 1,
-            thread_label(inventory, graph, process_id, thread_id),
-        );
-    }
-    let route_text = threads
-        .iter()
-        .map(|thread| {
-            format!(
-                "[{}]",
-                unique_threads
-                    .iter()
-                    .position(|candidate| candidate == thread)
-                    .expect("route thread is in its legend")
-                    + 1
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" → ");
-    println!("        route: {route_text}");
+}
 
-    let mut transitions = Vec::new();
-    for &evidence in &route.boundaries {
-        let (thread_id, process_id, _, frames) = boundary_stack(graph, evidence);
-        let Some(action) = boundary_action(thread_id, process_id, frames, resolved) else {
-            continue;
+fn thread_route_lines(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    route: &ThreadRoute,
+    wakee_stacks: &HashMap<usize, &RunSlice>,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Vec<String> {
+    let Some(BoundaryEvidence::Wake {
+        kind: BoundaryKind::Activation,
+        site,
+    }) = route.boundaries.first().copied()
+    else {
+        return Vec::new();
+    };
+    let activation = &graph.wake_sites[site];
+    let caller = (activation.process_id, activation.thread_id);
+    let label = |thread: (i32, u64)| {
+        let role = if thread == caller {
+            "caller "
+        } else if thread.0 == graph.target_pid {
+            "target "
+        } else {
+            ""
         };
-        let actor = unique_threads
-            .iter()
-            .position(|thread| *thread == (process_id, thread_id))
-            .map(|index| index + 1);
-        let Some(actor) = actor else { continue };
-        match evidence {
-            BoundaryEvidence::Wake { kind, site } => {
-                let site = &graph.wake_sites[site];
-                let wakee = unique_threads
-                    .iter()
-                    .position(|thread| *thread == (site.wakee_process_id, site.wakee_thread_id))
-                    .map(|index| index + 1);
-                let Some(wakee) = wakee else { continue };
-                let verb = match kind {
-                    BoundaryKind::Activation => "starts",
-                    BoundaryKind::Wake => "wakes",
-                    BoundaryKind::Completion => "returns to",
-                    BoundaryKind::Block => unreachable!(),
-                };
-                transitions.push(format!("[{actor}] {verb} [{wakee}] at {action}"));
+        format!(
+            "{role}{}",
+            thread_label(inventory, graph, thread.0, thread.1)
+        )
+    };
+    let mut output = vec![label(caller)];
+    let mut current = caller;
+    let mut level = 0;
+    let mut steps = Vec::new();
+    let mut index = 0;
+    while index < route.boundaries.len() {
+        let mut lines = Vec::new();
+        if let BoundaryEvidence::Block { node } = route.boundaries[index] {
+            let node = &graph.nodes[node];
+            let actor = (node.process_id, node.thread_id);
+            if actor != current {
+                level = 0;
+                lines.push((level, label(actor)));
+                current = actor;
             }
-            BoundaryEvidence::Block { .. } => {
-                transitions.push(format!("[{actor}] blocks at {action}"));
+            let terminal = index + 1 == route.boundaries.len();
+            let title = if terminal {
+                "BLOCK [fallback ends]"
+            } else {
+                "BLOCK"
+            };
+            let (user, frames) = preferred_stack(node);
+            lines.extend(
+                route_stack_lines(actor, user, frames, title, resolved)
+                    .into_iter()
+                    .map(|line| (level + 1, line)),
+            );
+            index += 1;
+            if !matches!(route.boundaries.get(index),
+                Some(BoundaryEvidence::Wake { kind: BoundaryKind::Wake, site })
+                    if (graph.wake_sites[*site].wakee_process_id,
+                        graph.wake_sites[*site].wakee_thread_id) == actor)
+            {
+                add_route_step(&mut steps, lines);
+                continue;
             }
+        }
+        let BoundaryEvidence::Wake { kind, site } = route.boundaries[index] else {
+            unreachable!()
+        };
+        let wake = &graph.wake_sites[site];
+        let actor = (wake.process_id, wake.thread_id);
+        let wakee = (wake.wakee_process_id, wake.wakee_thread_id);
+        if actor != current {
+            // The path contains this incoming wake, but no preceding wake to its source.
+            level = 0;
+            lines.push((level, format!("waker {}", label(actor))));
+        }
+        let (_, _, user, frames) = boundary_stack(graph, route.boundaries[index]);
+        lines.extend(
+            route_stack_lines(actor, user, frames, "at wake", resolved)
+                .into_iter()
+                .map(|line| (level + 1, line)),
+        );
+        let ending = if kind == BoundaryKind::Completion {
+            " [round trip ends]"
+        } else {
+            ""
+        };
+        lines.push((level + 1, format!("└─ WAKE → {}{ending}", label(wakee))));
+        level += 1;
+        if let Some(slice) = wakee_stacks.get(&site) {
+            lines.extend(
+                route_stack_lines(
+                    wakee,
+                    !slice.user_stack.is_empty(),
+                    preferred_slice_stack(slice),
+                    "previously blocked in",
+                    resolved,
+                )
+                .into_iter()
+                .map(|line| (level + 1, line)),
+            );
+        } else {
+            lines.push((
+                level + 1,
+                "previously blocked in: <stack unavailable>".to_owned(),
+            ));
+        }
+        current = wakee;
+        add_route_step(&mut steps, lines);
+        index += 1;
+    }
+    for (lines, count) in steps {
+        for (index, (level, mut line)) in lines.into_iter().enumerate() {
+            if count > 1 && index == 0 {
+                line.push_str(&format!(" ({count} times)"));
+            }
+            output.push(format!("{}{line}", "  ".repeat(level)));
         }
     }
-    if !transitions.is_empty() {
-        println!("        code transitions:");
-        for transition in transitions {
-            println!("          {transition}");
-        }
+    output
+}
+
+fn route_stack_lines(
+    thread: (i32, u64),
+    user: bool,
+    frames: &[u64],
+    title: &str,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Vec<String> {
+    let kind = if user { "" } else { " (kernel stack)" };
+    if frames.is_empty() {
+        return vec![format!("{title}: <stack not captured>")];
+    }
+    let symbols: Vec<_> = frames
+        .iter()
+        .map(|&address| {
+            resolved
+                .get(&SymbolRequest {
+                    process_id: thread.0,
+                    thread_id: thread.1,
+                    address,
+                })
+                .and_then(|symbol| symbol.as_deref())
+        })
+        .collect();
+    if !user && symbols.iter().all(Option::is_none) {
+        return vec![format!(
+            "{title}: <kernel stack captured; no resolved frames>"
+        )];
+    }
+    // Keep the contiguous call chain through the outer application frame.
+    // Only the older runtime/thread-start tail is shortened.
+    let end = symbols
+        .iter()
+        .rposition(|symbol| {
+            symbol.is_some_and(|symbol| {
+                let function = compact_function(symbol);
+                let plain = function.trim_start_matches('<');
+                source_location(symbol).is_some_and(|location| !runtime_location(location))
+                    && !["std::", "core::", "alloc::"]
+                        .iter()
+                        .any(|prefix| plain.starts_with(prefix))
+            })
+        })
+        .map_or(frames.len(), |index| index + 1);
+    let mut lines = vec![format!("{title}{kind}:")];
+    if end < frames.len() {
+        lines.push("  … older frames".to_owned());
+    }
+    for index in (0..end).rev() {
+        lines.push(match symbols[index] {
+            Some(symbol) => {
+                let function = brief_function(symbol);
+                if function.starts_with("0x") {
+                    format!("  {:#018x} <unresolved>", frames[index])
+                } else {
+                    match source_location(symbol).filter(|location| !location.ends_with(":0")) {
+                        Some(location) => format!("  {function} [{location}]"),
+                        None => format!("  {function}"),
+                    }
+                }
+            }
+            None => format!("  {:#018x} <unresolved>", frames[index]),
+        });
+    }
+    lines
+}
+
+fn add_route_step(steps: &mut Vec<(Vec<(usize, String)>, usize)>, lines: Vec<(usize, String)>) {
+    if let Some((previous, count)) = steps.last_mut()
+        && *previous == lines
+    {
+        *count += 1;
+    } else {
+        steps.push((lines, 1));
     }
 }
 
@@ -1357,37 +1554,23 @@ fn thread_label(
     }
 }
 
-fn boundary_action(
-    thread_id: u64,
-    process_id: i32,
-    frames: &[u64],
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) -> Option<String> {
-    let mut fallback = None;
-    for &address in frames {
-        let Some(symbol) = resolved
-            .get(&SymbolRequest {
-                thread_id,
-                address,
-                process_id,
-            })
-            .and_then(|symbol| symbol.as_deref())
-        else {
-            continue;
-        };
-        fallback.get_or_insert_with(|| compact_symbol(symbol));
-        let function = compact_function(symbol);
-        let plain = function.trim_start_matches('<');
-        if source_location(symbol).is_some_and(|location| !runtime_location(location))
-            && !plain.ends_with("::main")
-            && !plain.starts_with("std::")
-            && !plain.starts_with("core::")
-            && !plain.starts_with("alloc::")
-        {
-            return Some(compact_symbol(symbol));
-        }
+fn brief_function(symbol: &str) -> String {
+    let function = compact_function(symbol);
+    let function = function.split("::<").next().unwrap_or(&function);
+    if let Some((receiver, method)) = function.rsplit_once(">::") {
+        let receiver = receiver
+            .trim_start_matches('<')
+            .split_once(" as ")
+            .map_or(receiver.trim_start_matches('<'), |(receiver, _)| receiver)
+            .split('<')
+            .next()
+            .unwrap_or(receiver)
+            .rsplit("::")
+            .next()
+            .unwrap_or(receiver);
+        return format!("{receiver}::{method}");
     }
-    fallback
+    function.rsplit("::").next().unwrap_or(function).to_owned()
 }
 
 fn print_latency_state(
@@ -2042,6 +2225,7 @@ mod tests {
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
         graph.wake_sites = vec![
             WakeSite {
+                at_ns: 0,
                 thread_id: 10,
                 process_id: 1,
                 wakee_thread_id: 20,
@@ -2050,6 +2234,7 @@ mod tests {
                 user_stack: vec![1, 2, 3],
             },
             WakeSite {
+                at_ns: 0,
                 thread_id: 11,
                 process_id: 1,
                 wakee_thread_id: 20,
@@ -2088,6 +2273,140 @@ mod tests {
     }
 
     #[test]
+    fn receiving_stack_is_the_preceding_block_even_outside_the_target_graph() {
+        let mut inventory = Inventory::default();
+        // The last thread is an external caller; none needs a graph state node.
+        for (thread_id, start_ns, end_ns, blocked, frame) in [
+            (10, 10, 20, true, 1),
+            (99, 21, 24, true, 9),
+            (10, 30, 40, false, 2),
+            (10, 50, 60, true, 3),
+        ] {
+            inventory.run_slices.push(RunSlice {
+                thread_id,
+                cpu_id: 0,
+                start_ns,
+                end_ns,
+                blocked,
+                preempted: !blocked,
+                kernel_stack: Vec::new(),
+                user_stack: vec![frame],
+            });
+        }
+        let mut graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
+        graph.wake_sites = [(5, 10), (25, 10), (45, 10), (55, 10), (65, 10), (65, 99)]
+            .into_iter()
+            .map(|(at_ns, wakee_thread_id)| WakeSite {
+                at_ns,
+                thread_id: 50,
+                process_id: 5,
+                wakee_thread_id,
+                wakee_process_id: if wakee_thread_id == 99 { 9 } else { 1 },
+                kernel_stack: Vec::new(),
+                user_stack: vec![50],
+            })
+            .collect();
+        let route = ThreadRoute {
+            count: 1,
+            boundaries: (0..graph.wake_sites.len())
+                .map(|site| BoundaryEvidence::Wake {
+                    kind: if site == 0 {
+                        BoundaryKind::Activation
+                    } else {
+                        BoundaryKind::Wake
+                    },
+                    site,
+                })
+                .collect(),
+        };
+        let patterns = [LatencyPattern {
+            count: 1,
+            total_span_ns: 1,
+            routes: HashMap::from([(vec![], route)]),
+            ..LatencyPattern::default()
+        }];
+        let matched = route_wakee_stacks(&inventory, &graph, &patterns, 1);
+        assert_eq!(matched.len(), 3);
+        assert_eq!(matched[&1].user_stack, [1]);
+        assert_eq!(matched[&4].user_stack, [3]);
+        assert_eq!(matched[&5].user_stack, [9]);
+        // No earlier run, last run preempted, and currently running: all unavailable.
+        for site in [0, 2, 3] {
+            assert!(!matched.contains_key(&site));
+        }
+    }
+
+    #[test]
+    fn wake_tree_keeps_sender_and_receiver_stacks_under_their_own_threads() {
+        let mut graph = GraphBuilder::new(1, "app".to_owned(), &HashMap::new());
+        graph.wake_sites.push(WakeSite {
+            at_ns: 30,
+            thread_id: 99,
+            process_id: 9,
+            wakee_thread_id: 10,
+            wakee_process_id: 1,
+            kernel_stack: Vec::new(),
+            user_stack: vec![1, 2, 3],
+        });
+        let slice = RunSlice {
+            thread_id: 10,
+            cpu_id: 0,
+            start_ns: 10,
+            end_ns: 20,
+            blocked: true,
+            preempted: false,
+            kernel_stack: Vec::new(),
+            user_stack: vec![4, 5],
+        };
+        let symbols: Vec<_> = [
+            (9, 99, 1, "system_send"),
+            (9, 99, 2, "transport_send"),
+            (9, 99, 3, "app::request (in app) (app.rs:10)"),
+            (1, 10, 4, "system_receive"),
+            (1, 10, 5, "app::receive (in app) (app.rs:20)"),
+        ]
+        .into_iter()
+        .map(|(process_id, thread_id, address, symbol)| {
+            (
+                SymbolRequest {
+                    process_id,
+                    thread_id,
+                    address,
+                },
+                Some(symbol.to_owned()),
+            )
+        })
+        .collect();
+        let resolved = symbols
+            .iter()
+            .map(|(request, symbol)| (*request, symbol))
+            .collect();
+        let route = ThreadRoute {
+            count: 1,
+            boundaries: vec![BoundaryEvidence::Wake {
+                kind: BoundaryKind::Activation,
+                site: 0,
+            }],
+        };
+        let output = thread_route_lines(
+            &Inventory::default(),
+            &graph,
+            &route,
+            &HashMap::from([(0, &slice)]),
+            &resolved,
+        );
+        let text = output.join("\n");
+        let wake = text.find("└─ WAKE → target app (pid 1), tid 10").unwrap();
+        assert!(text.find("request [app.rs:10]").unwrap() < text.find("transport_send").unwrap());
+        assert!(text.find("transport_send").unwrap() < text.find("system_send").unwrap());
+        assert!(text.find("system_send").unwrap() < wake);
+        assert!(text.find("previously blocked in:").unwrap() > wake);
+        assert!(text.find("receive [app.rs:20]").unwrap() > wake);
+        assert!(text.find("system_receive").unwrap() > text.find("receive [app.rs:20]").unwrap());
+        assert_eq!(output.iter().filter(|line| line.contains("└─")).count(), 1);
+    }
+
+    #[test]
     fn grouping_frame_ignores_instruction_and_source_location() {
         assert_eq!(
             grouping_frame("crate::work (in app) (work.rs:10)"),
@@ -2112,6 +2431,7 @@ mod tests {
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &HashMap::new());
         graph.wake_sites = vec![
             WakeSite {
+                at_ns: 0,
                 thread_id: 30,
                 process_id: 3,
                 wakee_thread_id: 10,
@@ -2120,6 +2440,7 @@ mod tests {
                 user_stack: vec![1],
             },
             WakeSite {
+                at_ns: 0,
                 thread_id: 10,
                 process_id: 1,
                 wakee_thread_id: 20,
@@ -2128,6 +2449,7 @@ mod tests {
                 user_stack: vec![2],
             },
             WakeSite {
+                at_ns: 0,
                 thread_id: 20,
                 process_id: 2,
                 wakee_thread_id: 10,
@@ -2136,6 +2458,7 @@ mod tests {
                 user_stack: vec![3],
             },
             WakeSite {
+                at_ns: 0,
                 thread_id: 10,
                 process_id: 1,
                 wakee_thread_id: 30,
@@ -2272,6 +2595,7 @@ mod tests {
         graph.nodes[run_10].user_stack = vec![1, 2, 3, 4];
         graph.nodes[run_11].user_stack = vec![5, 6, 7, 8];
         graph.wake_sites.push(WakeSite {
+            at_ns: 0,
             thread_id: 30,
             process_id: 3,
             wakee_thread_id: 10,
@@ -2392,6 +2716,36 @@ mod tests {
     }
 
     #[test]
+    fn route_actions_use_short_type_and_method_names() {
+        assert_eq!(
+            brief_function("std::io::Write::write_fmt::<perfscan_lab::transport::Stream>"),
+            "write_fmt"
+        );
+        assert_eq!(
+            brief_function(
+                "std::io::append_to_string::<<Reader as BufRead>::read_line::{closure#0}>"
+            ),
+            "append_to_string"
+        );
+        assert_eq!(
+            brief_function("<perfscan_lab::transport::Stream as std::io::Write>::write_all"),
+            "Stream::write_all"
+        );
+        assert_eq!(
+            brief_function("<std::fs::File>::sync_all"),
+            "File::sync_all"
+        );
+        assert_eq!(
+            brief_function("<std::sync::mpmc::SyncSender<perfscan_lab::Job>>::send"),
+            "SyncSender::send"
+        );
+        assert_eq!(
+            brief_function("perfscan_lab::lab_file_sync"),
+            "lab_file_sync"
+        );
+    }
+
+    #[test]
     fn cpu_sites_ignore_deeper_caller_frames() {
         assert_eq!(
             short_stack_signature(&[10, 20, 30], 2),
@@ -2441,6 +2795,7 @@ mod tests {
             start_ns: 100,
             end_ns: 150,
             preempted: true,
+            blocked: false,
             kernel_stack: Vec::new(),
             user_stack: vec![0xaaaa, 0xbbbb],
         });
@@ -2450,6 +2805,7 @@ mod tests {
             start_ns: 160,
             end_ns: 170,
             preempted: true,
+            blocked: false,
             kernel_stack: Vec::new(),
             user_stack: vec![0xcccc, 0xdddd],
         });
