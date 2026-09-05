@@ -12,6 +12,41 @@ const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
 const COMPACT_FRAME_COUNT: usize = 4;
 
+const BOLD: &str = "1";
+const DIM: &str = "2";
+const THREAD: &str = "36";
+const CPU: &str = "32";
+const READY: &str = "33";
+const WAIT: &str = "35";
+const WARNING: &str = "1;33";
+
+// Styling is confined to rendering; redirected reports stay plain by default.
+fn color(text: impl std::fmt::Display, style: &str) -> String {
+    use std::io::IsTerminal;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = ENABLED.get_or_init(|| {
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let force = std::env::var_os("CLICOLOR_FORCE")
+            .is_some_and(|value| !value.is_empty() && value != "0");
+        !no_color
+            && std::env::var_os("TERM").is_none_or(|value| value != "dumb")
+            && (std::io::stdout().is_terminal() || force)
+    });
+    if *enabled {
+        format!("\x1b[{style}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn state_color(kind: StateKind) -> &'static str {
+    match kind {
+        StateKind::Run => CPU,
+        StateKind::Ready => READY,
+        StateKind::Wait => WAIT,
+    }
+}
+
 #[derive(Default)]
 struct CpuThreadWork {
     cpu_ns: u64,
@@ -192,7 +227,7 @@ struct GraphLinks {
 }
 
 pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limit: usize) {
-    println!("Top processes by reconstructed CPU work");
+    println!("{}", color("Top processes by reconstructed CPU work", BOLD));
     println!(
         "  {:>7}  {:>12}  {:>8}  {:>7}  name",
         "pid", "CPU", "slices", "threads"
@@ -238,14 +273,16 @@ pub fn print_analysis(
         .count();
     println!();
     println!(
-        "PERFSCAN {} (pid {}) — {} trace",
+        "{} {} (pid {}) — {} trace",
+        color("PERFSCAN", BOLD),
         graph.target_name,
         graph.target_pid,
         format_duration(inventory.duration_ns())
     );
     if graph.ambiguous_root_count() > 0 {
         println!(
-            "WARNING: {} ambiguous root(s) excluded",
+            "{} {} ambiguous root(s) excluded",
+            color("WARNING:", WARNING),
             graph.ambiguous_root_count(),
         );
     }
@@ -262,7 +299,8 @@ pub fn print_analysis(
         || inventory.stack_errors > 0
     {
         println!(
-            "WARNING: capture anomalies: loss {}, timestamp regressions {}, CPU continuity {}, dispatch {}, stack errors {}",
+            "{} capture anomalies: loss {}, timestamp regressions {}, CPU continuity {}, dispatch {}, stack errors {}",
+            color("WARNING:", WARNING),
             inventory.loss_markers,
             inventory.timestamp_regressions,
             inventory.switch_continuity_mismatches,
@@ -618,10 +656,10 @@ fn print_target_cpu_usage(
     } else {
         format!("{average_cores:.2} CPU cores")
     };
-    println!("TOP CPU USAGE");
+    println!("{}", color("TARGET CPU USAGE", BOLD));
     println!(
         "  {} CPU during the {} trace ({average_cpu} on average)",
-        format_duration(total_cpu_ns),
+        color(format_duration(total_cpu_ns), CPU),
         format_duration(trace_ns),
     );
     if !sustained_target_cpu_usage(total_cpu_ns, trace_ns) {
@@ -637,12 +675,18 @@ fn print_target_cpu_usage(
     );
     for (rank, thread) in candidates.iter().enumerate() {
         println!(
-            "  #{:<2} {} (pid {}), tid {} — {} CPU",
-            rank + 1,
-            graph.process_name(thread.process_id),
-            thread.process_id,
-            thread.thread_id,
-            format_duration(thread.cpu_ns),
+            "  {} {} — {} CPU",
+            color(format_args!("#{:<2}", rank + 1), BOLD),
+            color(
+                format_args!(
+                    "{} (pid {}), tid {}",
+                    graph.process_name(thread.process_id),
+                    thread.process_id,
+                    thread.thread_id
+                ),
+                THREAD,
+            ),
+            color(format_duration(thread.cpu_ns), CPU),
         );
         if let Some(site) = strongest_repeated_site(thread) {
             println!(
@@ -1131,9 +1175,9 @@ fn runtime_location(location: &str) -> bool {
 }
 
 fn compact_symbol(symbol: &str) -> String {
-    let function = compact_function(symbol);
+    let function = color(compact_function(symbol), BOLD);
     match source_location(symbol) {
-        Some(location) => format!("{function} [{location}]"),
+        Some(location) => format!("{function} {}", color(format_args!("[{location}]"), DIM)),
         None => function,
     }
 }
@@ -1221,11 +1265,14 @@ fn print_compact_stack(
             resolved.get(&request).and_then(|symbol| symbol.as_deref())
         })
         .collect();
-    println!("{indent}code (leaf first):");
+    println!("{indent}{}", color("code (leaf first):", DIM));
     for index in compact_frame_indices(&descriptions) {
         match descriptions[index] {
             Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
-            None => println!("{indent}  → {:#018x} <unresolved>", frames[index]),
+            None => println!(
+                "{indent}  → {}",
+                color(format_args!("{:#018x} <unresolved>", frames[index]), DIM)
+            ),
         }
     }
 }
@@ -1266,14 +1313,17 @@ fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
         .into_iter()
         .filter(|kind| work.times.get(*kind) > 0)
         .map(|kind| {
-            format!(
-                "{} {}",
-                if kind == StateKind::Run {
-                    "CPU"
-                } else {
-                    kind.label()
-                },
-                format_duration(work.times.get(kind) / count.max(1) as u64)
+            color(
+                format_args!(
+                    "{} {}",
+                    if kind == StateKind::Run {
+                        "CPU"
+                    } else {
+                        kind.label()
+                    },
+                    format_duration(work.times.get(kind) / count.max(1) as u64)
+                ),
+                state_color(kind),
             )
         })
         .collect();
@@ -1294,7 +1344,7 @@ fn print_latency_diagnoses(
     symbols: &[Option<String>],
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
-    println!("TOP LATENCY CANDIDATES");
+    println!("{}", color("TOP LATENCY CANDIDATES", BOLD));
     for (rank, index) in diagnosis_pattern_indices(patterns, limit)
         .into_iter()
         .enumerate()
@@ -1304,10 +1354,13 @@ fn print_latency_diagnoses(
         }
         let pattern = &patterns[index];
         println!(
-            "  #{:<2} {} occurrence(s) — average {}; p95 {}; worst {}; total impact {}",
-            rank + 1,
+            "  {} {} occurrence(s) — average {}; p95 {}; worst {}; total impact {}",
+            color(format_args!("#{:<2}", rank + 1), BOLD),
             pattern.count,
-            format_duration(pattern.total_span_ns / pattern.count.max(1) as u64),
+            color(
+                format_duration(pattern.total_span_ns / pattern.count.max(1) as u64),
+                BOLD
+            ),
             format_duration(percentile(&pattern.spans, 0.95)),
             format_duration(pattern.spans.iter().copied().max().unwrap_or(0)),
             format_duration(pattern.total_span_ns),
@@ -1315,7 +1368,10 @@ fn print_latency_diagnoses(
         let Some(route) = representative_route(pattern) else {
             continue;
         };
-        println!("      Step contributions are averages per occurrence.");
+        println!(
+            "      {}",
+            color("Step contributions are averages per occurrence.", DIM)
+        );
         if route.count != pattern.count {
             println!(
                 "      Thread IDs illustrate the most common route ({}/{} occurrences); times cover the whole group.",
@@ -1342,9 +1398,12 @@ fn print_latency_diagnoses(
             } else {
                 ""
             };
-            format!(
-                "{role}{}",
-                thread_label(inventory, graph, thread.0, thread.1)
+            color(
+                format_args!(
+                    "{role}{}",
+                    thread_label(inventory, graph, thread.0, thread.1)
+                ),
+                THREAD,
             )
         };
         println!("      {}", label(caller));
@@ -1370,14 +1429,19 @@ fn print_latency_diagnoses(
                 );
             }
             if *kind == BoundaryKind::Completion {
-                println!("      → {} — completion", label(receiver));
+                println!(
+                    "      {} {} — completion",
+                    color("→", THREAD),
+                    label(receiver)
+                );
                 break;
             }
             let Some(work) = pattern.visits.get(visit) else {
                 continue;
             };
             println!(
-                "      → {} — {}",
+                "      {} {} — {}",
+                color("→", THREAD),
                 label(receiver),
                 visit_summary(work, pattern.count, pattern.total_span_ns)
             );
@@ -1398,7 +1462,13 @@ fn print_latency_diagnoses(
     }
     if incomplete_paths > 0 {
         println!(
-            "  {incomplete_paths} episode(s) omitted: at least one wake or blocking stack was missing."
+            "  {}",
+            color(
+                format_args!(
+                    "{incomplete_paths} episode(s) omitted: at least one wake or blocking stack was missing."
+                ),
+                WARNING
+            )
         );
     }
     println!();
@@ -1439,7 +1509,10 @@ fn print_visit_evidence(
             if (node.process_id, node.thread_id) != displayed_thread {
                 println!(
                     "        evidence from {}",
-                    thread_label(inventory, graph, node.process_id, node.thread_id)
+                    color(
+                        thread_label(inventory, graph, node.process_id, node.thread_id),
+                        THREAD
+                    )
                 );
             }
             if kind == StateKind::Run {
@@ -1455,8 +1528,12 @@ fn print_visit_evidence(
                 }
             } else {
                 println!(
-                    "        WAIT at this site: {} per occurrence",
-                    format_duration(contributor.total_ns / count.max(1) as u64)
+                    "        {} at this site: {} per occurrence",
+                    color("WAIT", WAIT),
+                    color(
+                        format_duration(contributor.total_ns / count.max(1) as u64),
+                        WAIT
+                    )
                 );
                 if let Some(stack) = contributor.stack_node {
                     print_action_stack(graph, stack, resolved);
@@ -1467,7 +1544,10 @@ fn print_visit_evidence(
                     let waker = &graph.wake_sites[site];
                     println!(
                         "          woken by {}",
-                        thread_label(inventory, graph, waker.process_id, waker.thread_id)
+                        color(
+                            thread_label(inventory, graph, waker.process_id, waker.thread_id),
+                            THREAD
+                        )
                     );
                 } else {
                     println!("          wake source not observed");
@@ -1495,8 +1575,9 @@ fn print_scheduling_competition(
             .sum();
         if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
             println!(
-                "        READY: direct displacement {} per occurrence; {} observed preemption(s)",
-                average(direct_ns),
+                "        {} direct displacement {} per occurrence; {} observed preemption(s)",
+                color("READY:", READY),
+                color(average(direct_ns), READY),
                 direct_preemptions,
             );
             for (&thread_id, evidence) in direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT) {
@@ -1528,16 +1609,19 @@ fn print_scheduling_competition(
         return;
     }
     println!(
-        "        READY: all observed CPUs busy during {} of {} per occurrence",
-        average(analysis.saturated_ready_ns),
+        "        {} all observed CPUs busy during {} of {} per occurrence",
+        color("READY:", READY),
+        color(average(analysis.saturated_ready_ns), READY),
         average(pattern.times.ready_ns),
     );
     if analysis.saturated_ready_ns > 0 {
         for (process_id, _, thread_count) in material_saturated_processes(&analysis) {
             println!(
-                "          competing process: {} (pid {}) — {} thread(s) ran concurrently",
-                graph.process_name(process_id),
-                process_id,
+                "          competing process: {} — {} thread(s) ran concurrently",
+                color(
+                    format_args!("{} (pid {})", graph.process_name(process_id), process_id),
+                    THREAD
+                ),
                 thread_count,
             );
             let threads: Vec<_> = ranked_saturated_threads(&analysis)
@@ -1581,8 +1665,9 @@ fn print_scheduling_competition(
         .saturating_sub(analysis.saturated_ready_ns);
     if unexplained_ns > 0 {
         println!(
-            "        READY: {} per occurrence with at least one observed CPU idle; cause not established",
-            average(unexplained_ns),
+            "        {} {} per occurrence with at least one observed CPU idle; cause not established",
+            color("READY:", READY),
+            color(average(unexplained_ns), READY),
         );
     }
 }
@@ -1886,11 +1971,16 @@ fn print_preemption_action_stack(
     let node = &graph.nodes[evidence.representative_node];
     if evidence.snapshots > 1 {
         println!(
-            "        CPU preemption stack ({}/{} samples; point evidence only):",
-            evidence.snapshots, assessment.preemptions,
+            "        {} ({}/{} samples; point evidence only):",
+            color("CPU preemption stack", CPU),
+            evidence.snapshots,
+            assessment.preemptions,
         );
     } else {
-        println!("        CPU preemption stack (1 sample; point evidence only):");
+        println!(
+            "        {} (1 sample; point evidence only):",
+            color("CPU preemption stack", CPU)
+        );
     }
     print_compact_stack(
         node.thread_id,
@@ -2289,8 +2379,13 @@ mod tests {
                 .all(|site| graph.nodes[site.representative_node].start_ns % 100 == 17)
         );
         assert!(
-            visit_summary(&group.visits[1], group.count, group.total_span_ns)
-                .starts_with("CPU 8 ns + READY 4 ns")
+            visit_summary(&group.visits[1], group.count, group.total_span_ns).starts_with(
+                &format!(
+                    "{} + {}",
+                    color("CPU 8 ns", CPU),
+                    color("READY 4 ns", READY)
+                )
+            )
         );
     }
 

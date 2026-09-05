@@ -127,8 +127,15 @@ cat "$lab_log"
 cat "$record_log"
 
 echo "Analyzing target pid $target_pid..."
+report_color=0
+if [[ -t 1 ]]; then
+    report_color=1
+fi
+CLICOLOR_FORCE="$report_color" \
 "$repo_dir/target/release/perfscan" analyze "$trace_file" --pid "$target_pid" \
     | tee "$report_file"
+# Keep the saved report plain even when the terminal received colored output.
+sed -i '' $'s/\033\\[[0-9;]*m//g' "$report_file"
 
 echo "Trace:  $trace_file"
 echo "Report: $report_file"

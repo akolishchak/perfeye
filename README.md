@@ -24,6 +24,8 @@ cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --dot graph.dot
 
 The trace reader is selected by the build. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the non-system process with the most reconstructed CPU time.
 
+Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe.
+
 ## Scheduler information used by perfscan
 
 A scheduler decides which runnable thread owns each CPU. A thread can therefore spend time in three fundamentally different ways:
