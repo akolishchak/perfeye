@@ -43,7 +43,7 @@ To reconstruct those periods, a platform reader converts its native trace record
 | Thread metadata | Thread ID, process ID, process name, and an optional thread name. |
 | Scheduler switch | Timestamp, CPU, outgoing thread, incoming thread, and why the outgoing thread stopped running. |
 | Block | The thread that is about to become unable to run. |
-| Runnable | The thread made runnable and, for an ordinary wake, the thread that made it runnable. |
+| Runnable | The thread made runnable, the recorded reason (such as a wake or timeout), and the waking thread for an ordinary wake. |
 | Context-switch stack | Stack frames captured when a thread stopped running. |
 | Wake stack | Stack frames captured from the waker when it made another thread runnable. |
 | Integrity marker | Loss, ordering, or stack-capture failure reported by the trace source. |
@@ -297,7 +297,9 @@ This ranking compares observations inside the trace. It uses no latency requirem
 
 ## Stack attachment and interpretation
 
-Perfscan uses stacks triggered by context switches and wakes rather than periodic samples. A context-switch stack is paired with the outgoing `RUN` that just ended. A wake stack is paired with the runnable event emitted by the waker. Pairing uses the triggering event's CPU and thread identity; a delayed context-switch user stack can still be recovered from the last completed `RUN` of that thread.
+Perfscan uses stacks triggered by context switches and wakes rather than periodic samples. A context-switch stack is paired with the outgoing `RUN` that just ended. A wake stack is paired with the runnable event emitted by the waker. Immediate stacks are paired using the triggering event's CPU and thread identity.
+
+A trace source can defer user-stack collection until the thread is about to return to application code. Several sampled switches and wakes inside that kernel execution can share the same pending user sample. Perfscan retains those sampling requests per thread, across CPU migration, and attaches the returned user stack to their boundaries. Each boundary keeps its separately captured kernel stack. An intervening event without a sampling request does not acquire the pending stack. Captures without request markers retain pairing based on the current trigger or the thread's last completed `RUN`.
 
 Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames identify application code. Kernel frames identify the operating-system path executing for that thread and remain valid boundary evidence when no user stack is available. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
 
@@ -305,7 +307,9 @@ Captured stacks can contain application-level **user frames** and operating-syst
 
 For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Equivalent waits can aggregate across worker threads because thread identity is outside the signature. A user stack identifies application code; when it is absent, an available kernel stack still identifies the boundary. The episode is unclassified only when neither stack was captured. The wake into the following state identifies the observed waker when a wake edge exists.
 
-The scheduler records the blocking code and the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
+The recorded wake reason distinguishes ordinary wakes, timeout expiry, interruption, and operation restart. A timeout ends the wait without adding a waking-thread dependency. The report displays the recorded reason; when waits at the same site ended for different reasons, it identifies that variation. A wait resumed without a recorded wake retains an unknown reason.
+
+The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
 ### CPU preemption stacks
 

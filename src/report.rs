@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use rustc_demangle::try_demangle;
 
+use crate::event::WakeReason;
 use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind, format_duration};
 use crate::inventory::{Inventory, ProcessSummary, RunSlice};
 use crate::reader::SymbolRequest;
@@ -110,6 +111,8 @@ struct Contributor {
     representative_node: usize,
     stack_node: Option<usize>,
     wake_site: Option<usize>,
+    wake_reason: Option<WakeReason>,
+    mixed_wake_reasons: bool,
     ready_intervals: Vec<ReadyInterval>,
 }
 
@@ -965,6 +968,11 @@ fn add_contributor(
         stack_signature,
     };
     let contributor = pattern.contributors.entry(key).or_default();
+    if contributor.intervals == 0 {
+        contributor.wake_reason = node.wake_reason;
+    } else if contributor.wake_reason != node.wake_reason {
+        contributor.mixed_wake_reasons = true;
+    }
     contributor.total_ns = contributor.total_ns.saturating_add(duration_ns);
     contributor.intervals += 1;
     if node.kind == StateKind::Ready {
@@ -1540,7 +1548,9 @@ fn print_visit_evidence(
                 } else {
                     println!("          blocking stack not captured");
                 }
-                if let Some(site) = contributor.wake_site {
+                if let Some(reason) = wait_resume_reason(contributor) {
+                    println!("          {reason}");
+                } else if let Some(site) = contributor.wake_site {
                     let waker = &graph.wake_sites[site];
                     println!(
                         "          woken by {}",
@@ -1554,6 +1564,19 @@ fn print_visit_evidence(
                 }
             }
         }
+    }
+}
+
+fn wait_resume_reason(contributor: &Contributor) -> Option<&'static str> {
+    if contributor.mixed_wake_reasons {
+        return Some("wake reason varies across these waits");
+    }
+    match contributor.wake_reason? {
+        WakeReason::TimedOut => Some("resumed when timeout expired"),
+        WakeReason::Interrupted => Some("wait interrupted"),
+        WakeReason::Restart => Some("resumed to restart the operation"),
+        WakeReason::Other(_) => Some("resumed for another scheduler-reported reason"),
+        WakeReason::Awakened => None,
     }
 }
 
@@ -2709,6 +2732,52 @@ mod tests {
         };
 
         assert_eq!(material_states(&pattern), [StateKind::Run, StateKind::Wait]);
+    }
+
+    #[test]
+    fn wait_reason_reporting_distinguishes_timeouts_unknown_and_mixed_waits() {
+        let threads = HashMap::from([(
+            10,
+            ThreadInfo {
+                process_id: 1,
+                process_name: "target".into(),
+            },
+        )]);
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        graph.event(switch(0, 20, 10, 0)).unwrap();
+        graph.event(event(4, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(switch(5, 10, 20, 0)).unwrap();
+        graph.event(switch(10, 20, 10, 0)).unwrap();
+        let wait = graph.complete_nodes(StateKind::Wait).next().unwrap().id;
+        let segment = PathSegment {
+            node: wait,
+            start_ns: 5,
+            end_ns: 10,
+        };
+        let links = graph_links(&graph);
+        let mut work = LatencyWork::default();
+        for reason in [Some(WakeReason::TimedOut), Some(WakeReason::TimedOut), None] {
+            graph.nodes[wait].wake_reason = reason;
+            add_contributor(&graph, &links, &mut work, &segment, &HashMap::new());
+            let contributor = work.contributors.values().next().unwrap();
+            assert_eq!(
+                wait_resume_reason(contributor),
+                Some(if reason.is_some() {
+                    "resumed when timeout expired"
+                } else {
+                    "wake reason varies across these waits"
+                })
+            );
+        }
+        assert_eq!(work.times.wait_ns, 15);
+        assert_eq!(wait_resume_reason(&Contributor::default()), None);
+        assert_eq!(
+            wait_resume_reason(&Contributor {
+                wake_reason: Some(WakeReason::Awakened),
+                ..Contributor::default()
+            }),
+            None
+        );
     }
 
     #[test]

@@ -4,8 +4,9 @@ use std::path::Path;
 
 use crate::event::{
     AST_PREEMPTION, AST_YIELD, Event, MACH_BLOCK, MACH_MKRUNNABLE, MACH_STKHANDOFF, MACH_WAIT,
-    PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR, THREAD_AWAKENED,
-    THREAD_TIMED_OUT, TRACE_LOST_EVENTS, TRACE_PAST_EVENTS, TRACE_RETROGRADE_EVENTS, is_switch,
+    PERF_SAMPLE, PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
+    THREAD_AWAKENED, THREAD_TIMED_OUT, TRACE_LOST_EVENTS, TRACE_PAST_EVENTS,
+    TRACE_RETROGRADE_EVENTS, WakeReason, is_switch,
 };
 use crate::inventory::ThreadInfo;
 use crate::reader::EventConsumer;
@@ -97,6 +98,7 @@ pub struct Node {
     pub user_stack: Vec<u64>,
     pub user_stack_expected: bool,
     pub run_end: Option<RunEnd>,
+    pub wake_reason: Option<WakeReason>,
     paths: Vec<PathInfo>,
 }
 
@@ -220,7 +222,7 @@ pub struct GraphIntegrity {
     pub implicit_ready_switches: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StackTarget {
     Run(usize),
     Wake(usize),
@@ -234,7 +236,7 @@ struct StackTrigger {
 }
 
 struct PendingStack {
-    target: StackTarget,
+    targets: Vec<StackTarget>,
     remaining: usize,
     frames: Vec<u64>,
 }
@@ -267,6 +269,7 @@ pub struct GraphBuilder {
     last_closed_run: HashMap<u64, usize>,
     pending_stacks: HashMap<(u32, StackKind), PendingStack>,
     stack_trigger_by_cpu: HashMap<u32, StackTrigger>,
+    deferred_user_stacks: HashMap<u64, Vec<StackTarget>>,
     total_cpu_work_ns: u64,
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
@@ -318,6 +321,7 @@ impl GraphBuilder {
             last_closed_run: HashMap::new(),
             pending_stacks: HashMap::new(),
             stack_trigger_by_cpu: HashMap::new(),
+            deferred_user_stacks: HashMap::new(),
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
             dependency_cpu_work_ns: 0,
@@ -392,6 +396,7 @@ impl GraphBuilder {
             user_stack: Vec::new(),
             user_stack_expected: false,
             run_end: None,
+            wake_reason: None,
             paths,
         });
         self.active_by_thread.insert(thread_id, id);
@@ -914,10 +919,12 @@ impl GraphBuilder {
         if let Some(site) = wake_site {
             self.wake_site_by_ready.insert(ready, site);
         }
-        if let Some(previous) = previous
-            && self.nodes[previous].kind != StateKind::Wait
-        {
-            self.integrity.unexpected_state_transitions += 1;
+        if let Some(previous) = previous {
+            if self.nodes[previous].kind == StateKind::Wait {
+                self.nodes[previous].wake_reason = Some(event.wake_reason());
+            } else {
+                self.integrity.unexpected_state_transitions += 1;
+            }
         }
         if let Some(waker) = waker_node {
             self.add_wake_edge(
@@ -931,18 +938,27 @@ impl GraphBuilder {
     }
 
     fn start_stack(&mut self, event: &Event, kind: StackKind) {
-        let target = self
-            .stack_trigger_by_cpu
-            .get(&event.cpu_id)
-            .filter(|trigger| trigger.thread_id == event.thread_id)
-            .map(|trigger| trigger.target)
-            .or_else(|| {
-                (kind == StackKind::User)
-                    .then(|| self.last_closed_run.get(&event.thread_id).copied())
-                    .flatten()
-                    .map(StackTarget::Run)
-            });
-        let Some(target) = target else {
+        let deferred = (kind == StackKind::User)
+            .then(|| self.deferred_user_stacks.remove(&event.thread_id))
+            .flatten();
+        if deferred.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let targets = deferred.unwrap_or_else(|| {
+            self.stack_trigger_by_cpu
+                .get(&event.cpu_id)
+                .filter(|trigger| trigger.thread_id == event.thread_id)
+                .map(|trigger| trigger.target)
+                .or_else(|| {
+                    (kind == StackKind::User)
+                        .then(|| self.last_closed_run.get(&event.thread_id).copied())
+                        .flatten()
+                        .map(StackTarget::Run)
+                })
+                .into_iter()
+                .collect()
+        });
+        if targets.is_empty() {
             if self.is_target(event.thread_id) {
                 match kind {
                     StackKind::Kernel => self.integrity.orphan_kernel_headers += 1,
@@ -950,11 +966,11 @@ impl GraphBuilder {
                 }
             }
             return;
-        };
-        if matches!(target, StackTarget::Ignore) {
+        }
+        if matches!(targets.as_slice(), [StackTarget::Ignore]) {
             return;
         }
-        if matches!(target, StackTarget::Run(node) if self.nodes[node].process_id == self.target_pid)
+        if targets.iter().any(|target| matches!(target, StackTarget::Run(node) if self.nodes[*node].process_id == self.target_pid))
         {
             match kind {
                 StackKind::Kernel => self.integrity.target_kernel_headers += 1,
@@ -967,12 +983,12 @@ impl GraphBuilder {
         }
         let remaining = usize::try_from(event.args[1]).unwrap_or(usize::MAX);
         if remaining == 0 {
-            self.assign_stack(target, kind, Vec::new());
+            self.assign_stack(targets, kind, Vec::new());
         } else {
             self.pending_stacks.insert(
                 key,
                 PendingStack {
-                    target,
+                    targets,
                     remaining,
                     frames: Vec::with_capacity(remaining.min(256)),
                 },
@@ -993,21 +1009,30 @@ impl GraphBuilder {
         }
         pending.remaining -= take;
         if pending.remaining == 0 {
-            self.assign_stack(pending.target, kind, pending.frames);
+            self.assign_stack(pending.targets, kind, pending.frames);
         } else {
             self.pending_stacks.insert(key, pending);
         }
     }
 
-    fn assign_stack(&mut self, target: StackTarget, kind: StackKind, frames: Vec<u64>) {
-        match (target, kind) {
-            (StackTarget::Run(node), StackKind::Kernel) => self.nodes[node].kernel_stack = frames,
-            (StackTarget::Run(node), StackKind::User) => self.nodes[node].user_stack = frames,
-            (StackTarget::Wake(site), StackKind::Kernel) => {
-                self.wake_sites[site].kernel_stack = frames
-            }
-            (StackTarget::Wake(site), StackKind::User) => self.wake_sites[site].user_stack = frames,
-            (StackTarget::Ignore, _) => {}
+    fn assign_stack(&mut self, targets: Vec<StackTarget>, kind: StackKind, frames: Vec<u64>) {
+        let mut frames = frames;
+        let count = targets.len();
+        for (index, target) in targets.into_iter().enumerate() {
+            let destination = match (target, kind) {
+                (StackTarget::Run(node), StackKind::Kernel) => &mut self.nodes[node].kernel_stack,
+                (StackTarget::Run(node), StackKind::User) => &mut self.nodes[node].user_stack,
+                (StackTarget::Wake(site), StackKind::Kernel) => {
+                    &mut self.wake_sites[site].kernel_stack
+                }
+                (StackTarget::Wake(site), StackKind::User) => &mut self.wake_sites[site].user_stack,
+                (StackTarget::Ignore, _) => continue,
+            };
+            *destination = if index + 1 == count {
+                std::mem::take(&mut frames)
+            } else {
+                frames.clone()
+            };
         }
     }
 
@@ -1184,10 +1209,32 @@ impl EventConsumer for GraphBuilder {
         self.last_timestamp_ns = self.last_timestamp_ns.max(event.timestamp_ns);
         let event_id = event.event_id();
         match event_id {
-            TRACE_LOST_EVENTS => self.integrity.loss_markers += 1,
+            TRACE_LOST_EVENTS => {
+                self.integrity.loss_markers += 1;
+                self.deferred_user_stacks.clear();
+            }
             TRACE_RETROGRADE_EVENTS => self.integrity.retrograde_markers += 1,
             TRACE_PAST_EVENTS => self.integrity.past_event_markers += 1,
             PERF_STK_ERROR => self.integrity.stack_errors += 1,
+            PERF_SAMPLE if event.finishes_kernel_user_sample() => {
+                // User sampling runs before return to user space. Boundaries
+                // sampled while that request is pending share its user context.
+                let target = self
+                    .stack_trigger_by_cpu
+                    .get(&event.cpu_id)
+                    .filter(|trigger| trigger.thread_id == event.thread_id)
+                    .map_or(StackTarget::Ignore, |trigger| trigger.target);
+                if event.pends_user_stack() {
+                    self.deferred_user_stacks
+                        .insert(event.thread_id, Vec::new());
+                }
+                if !matches!(target, StackTarget::Ignore)
+                    && let Some(targets) = self.deferred_user_stacks.get_mut(&event.thread_id)
+                    && targets.last() != Some(&target)
+                {
+                    targets.push(target);
+                }
+            }
             MACH_WAIT if self.is_tracked(event.thread_id) => {
                 if self.is_target(event.thread_id) {
                     self.target_wait_events += 1;
@@ -1255,7 +1302,10 @@ pub fn format_duration(ns: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{MACH_SCHED, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR};
+    use crate::event::{
+        DBG_FUNC_END, MACH_SCHED, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
+        SAMPLE_META_UPEND,
+    };
 
     fn event(timestamp_ns: u64, thread_id: u64, debug_id: u32, arg1: u64) -> Event {
         Event {
@@ -1371,6 +1421,132 @@ mod tests {
         assert_eq!(graph.wake_sites.len(), 1);
         assert_eq!(graph.wake_sites[0].user_stack, [0xaaaa, 0xbbbb]);
         assert!(graph.nodes[0].user_stack.is_empty());
+    }
+
+    #[test]
+    fn deferred_user_stacks_cover_coalesced_requests_in_both_passes() {
+        // Sampled boundaries before return to user space share one user context.
+        // Migration and an unsampled wake must not steal that pending sample.
+        for wake_requested in [false, true] {
+            for resume_cpu in [0, 1] {
+                let threads = HashMap::from([(
+                    10,
+                    ThreadInfo {
+                        process_id: 1,
+                        process_name: "target".into(),
+                    },
+                )]);
+                let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+                let mut inventory = crate::inventory::Inventory::default();
+                let sample_end = |time, requested| {
+                    let mut e = event(time, 10, PERF_SAMPLE | DBG_FUNC_END, 0xc);
+                    e.args[1] = if requested { SAMPLE_META_UPEND } else { 0 };
+                    e
+                };
+                let header = |time| {
+                    let mut e = event(time, 10, PERF_STK_UHDR, 0);
+                    e.args[1] = 1;
+                    e
+                };
+                for e in [
+                    switch(1, 20, 10),
+                    event(3, 10, MACH_MKRUNNABLE, 30),
+                    sample_end(4, wake_requested),
+                    event(5, 10, MACH_BLOCK, 0),
+                    switch(6, 10, 20),
+                    sample_end(7, !wake_requested),
+                ]
+                .into_iter()
+                .chain(
+                    [
+                        switch(10, 20, 10),
+                        event(11, 10, MACH_BLOCK, 0),
+                        switch(12, 10, 20),
+                        sample_end(13, false),
+                        switch(16, 20, 10),
+                        event(17, 10, MACH_MKRUNNABLE, 30),
+                        sample_end(18, false),
+                        event(19, 10, MACH_MKRUNNABLE, 30),
+                        header(20),
+                        event(21, 10, PERF_STK_UDATA, 0xaaaa),
+                        event(22, 10, MACH_MKRUNNABLE, 30),
+                        sample_end(23, true),
+                        header(24),
+                        event(25, 10, PERF_STK_UDATA, 0xbbbb),
+                    ]
+                    .into_iter()
+                    .map(|mut e| {
+                        e.cpu_id = resume_cpu;
+                        e
+                    }),
+                ) {
+                    inventory.event(e.clone()).unwrap();
+                    graph.event(e).unwrap();
+                }
+                let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
+                assert_eq!(runs.len(), 2);
+                assert!(runs.iter().all(|run| run.user_stack == [0xaaaa]));
+                assert!(
+                    inventory
+                        .run_slices
+                        .iter()
+                        .filter(|slice| slice.thread_id == 10)
+                        .all(|slice| slice.user_stack == [0xaaaa])
+                );
+                assert_eq!(
+                    graph.wake_sites[0].user_stack,
+                    if wake_requested { vec![0xaaaa] } else { vec![] }
+                );
+                assert_eq!(graph.wake_sites[1].user_stack, [0xaaaa]);
+                assert!(graph.wake_sites[2].user_stack.is_empty());
+                assert_eq!(graph.wake_sites[3].user_stack, [0xbbbb]);
+                assert!(graph.deferred_user_stacks.is_empty());
+                assert_eq!(runs[0].duration_ns(), Some(5));
+                assert_eq!(runs[1].duration_ns(), Some(2));
+                assert_eq!(
+                    inventory.run_slices[0].end_ns - inventory.run_slices[0].start_ns,
+                    5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wait_end_retains_recorded_reason_without_inventing_wake_edges() {
+        for result in [None, Some(0), Some(1), Some(2), Some(3), Some(99)] {
+            let threads = HashMap::from([(
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".into(),
+                },
+            )]);
+            let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+            graph.event(switch(1, 20, 10)).unwrap();
+            graph.event(event(4, 10, MACH_BLOCK, 0)).unwrap();
+            graph.event(switch(5, 10, 20)).unwrap();
+            let expected = result.map(|result| {
+                let mut wake = event(10, 20, MACH_MKRUNNABLE, 10);
+                wake.args[2] = result;
+                let reason = wake.wake_reason();
+                graph.event(wake).unwrap();
+                reason
+            });
+            graph.event(switch(10, 20, 10)).unwrap();
+            let wait = graph.complete_nodes(StateKind::Wait).next().unwrap();
+            assert_eq!(wait.wake_reason, expected);
+            assert_eq!(wait.duration_ns(), Some(5));
+            if result != Some(THREAD_AWAKENED) {
+                assert!(graph.wake_sites.is_empty());
+                assert!(
+                    graph
+                        .edges
+                        .iter()
+                        .all(|e| matches!(e.kind, EdgeKind::Continuation))
+                );
+                assert_eq!(graph.client_roots, 0);
+            }
+        }
     }
 
     #[test]

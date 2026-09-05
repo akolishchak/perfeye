@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::event::{
     AST_PREEMPTION, DBG_FUNC_END, DBG_FUNC_START, Event, MACH_BLOCK, MACH_DISPATCH, MACH_IDLE,
-    MACH_MKRUNNABLE, PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
-    TRACE_LOST_EVENTS, TRACE_PAST_EVENTS, TRACE_RETROGRADE_EVENTS, is_switch,
+    MACH_MKRUNNABLE, PERF_SAMPLE, PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA,
+    PERF_STK_UHDR, TRACE_LOST_EVENTS, TRACE_PAST_EVENTS, TRACE_RETROGRADE_EVENTS, is_switch,
 };
 use crate::reader::EventConsumer;
 
@@ -44,7 +44,7 @@ enum StackKind {
 }
 
 struct PendingStack {
-    slice: usize,
+    slices: Vec<usize>,
     remaining: usize,
     frames: Vec<u64>,
 }
@@ -102,6 +102,7 @@ pub struct Inventory {
     pending_blocks: HashSet<u64>,
     last_closed_slice_by_thread: HashMap<u64, usize>,
     stack_trigger_by_cpu: HashMap<u32, StackTrigger>,
+    deferred_user_stacks: HashMap<u64, Vec<usize>>,
     pending_stacks: HashMap<(u32, StackKind), PendingStack>,
     idle_by_cpu: HashMap<u32, u64>,
 }
@@ -194,10 +195,30 @@ impl EventConsumer for Inventory {
 
         let event_id = event.event_id();
         match event_id {
-            TRACE_LOST_EVENTS => self.loss_markers += 1,
+            TRACE_LOST_EVENTS => {
+                self.loss_markers += 1;
+                self.deferred_user_stacks.clear();
+            }
             TRACE_RETROGRADE_EVENTS => self.retrograde_markers += 1,
             TRACE_PAST_EVENTS => self.past_event_markers += 1,
             PERF_STK_ERROR => self.stack_errors += 1,
+            PERF_SAMPLE if event.finishes_kernel_user_sample() => {
+                let source = self
+                    .stack_trigger_by_cpu
+                    .get(&event.cpu_id)
+                    .filter(|trigger| trigger.thread_id == event.thread_id)
+                    .map_or(StackSource::Ignore, |trigger| trigger.source);
+                if event.pends_user_stack() {
+                    self.deferred_user_stacks
+                        .insert(event.thread_id, Vec::new());
+                }
+                if let StackSource::Switch(slice) = source
+                    && let Some(slices) = self.deferred_user_stacks.get_mut(&event.thread_id)
+                    && slices.last() != Some(&slice)
+                {
+                    slices.push(slice);
+                }
+            }
             PERF_STK_KHDR => {
                 self.kernel_stack_headers += 1;
                 self.start_stack(&event, StackKind::Kernel);
@@ -319,34 +340,38 @@ impl EventConsumer for Inventory {
 
 impl Inventory {
     fn start_stack(&mut self, event: &Event, kind: StackKind) {
-        let matching_trigger = self
-            .stack_trigger_by_cpu
-            .get(&event.cpu_id)
-            .filter(|trigger| trigger.thread_id == event.thread_id)
-            .map(|trigger| trigger.source);
-        let slice = match matching_trigger {
-            Some(StackSource::Switch(slice)) => Some(slice),
-            Some(StackSource::Wake | StackSource::Ignore) => None,
-            None if kind == StackKind::User => self
-                .last_closed_slice_by_thread
-                .get(&event.thread_id)
-                .copied(),
-            None => None,
-        };
-        let Some(slice) = slice else {
-            return;
-        };
-        if self.run_slices[slice].thread_id != event.thread_id {
+        let deferred = (kind == StackKind::User)
+            .then(|| self.deferred_user_stacks.remove(&event.thread_id))
+            .flatten();
+        let slices = deferred.unwrap_or_else(|| {
+            let matching_trigger = self
+                .stack_trigger_by_cpu
+                .get(&event.cpu_id)
+                .filter(|trigger| trigger.thread_id == event.thread_id)
+                .map(|trigger| trigger.source);
+            match matching_trigger {
+                Some(StackSource::Switch(slice)) => Some(slice),
+                Some(StackSource::Wake | StackSource::Ignore) => None,
+                None if kind == StackKind::User => self
+                    .last_closed_slice_by_thread
+                    .get(&event.thread_id)
+                    .copied(),
+                None => None,
+            }
+            .into_iter()
+            .collect()
+        });
+        if slices.is_empty() {
             return;
         }
         let remaining = usize::try_from(event.args[1]).unwrap_or(usize::MAX);
         if remaining == 0 {
-            self.assign_stack(slice, kind, Vec::new());
+            self.assign_stack(slices, kind, Vec::new());
         } else {
             self.pending_stacks.insert(
                 (event.cpu_id, kind),
                 PendingStack {
-                    slice,
+                    slices,
                     remaining,
                     frames: Vec::with_capacity(remaining.min(256)),
                 },
@@ -368,16 +393,25 @@ impl Inventory {
         );
         pending.remaining -= take;
         if pending.remaining == 0 {
-            self.assign_stack(pending.slice, kind, pending.frames);
+            self.assign_stack(pending.slices, kind, pending.frames);
         } else {
             self.pending_stacks.insert(key, pending);
         }
     }
 
-    fn assign_stack(&mut self, slice: usize, kind: StackKind, frames: Vec<u64>) {
-        match kind {
-            StackKind::Kernel => self.run_slices[slice].kernel_stack = frames,
-            StackKind::User => self.run_slices[slice].user_stack = frames,
+    fn assign_stack(&mut self, slices: Vec<usize>, kind: StackKind, frames: Vec<u64>) {
+        let mut frames = frames;
+        let count = slices.len();
+        for (index, slice) in slices.into_iter().enumerate() {
+            let destination = match kind {
+                StackKind::Kernel => &mut self.run_slices[slice].kernel_stack,
+                StackKind::User => &mut self.run_slices[slice].user_stack,
+            };
+            *destination = if index + 1 == count {
+                std::mem::take(&mut frames)
+            } else {
+                frames.clone()
+            };
         }
     }
 }
