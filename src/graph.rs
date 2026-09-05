@@ -51,7 +51,6 @@ pub struct Edge {
 
 #[derive(Clone, Debug)]
 pub struct WakeSite {
-    pub at_ns: u64,
     pub thread_id: u64,
     pub process_id: i32,
     pub wakee_thread_id: u64,
@@ -695,7 +694,6 @@ impl GraphBuilder {
         let site = relevant.then(|| {
             let site = self.wake_sites.len();
             self.wake_sites.push(WakeSite {
-                at_ns: event.timestamp_ns,
                 thread_id: event.thread_id,
                 process_id: self.process_id_for_thread(event.thread_id),
                 wakee_thread_id: event.args[0],

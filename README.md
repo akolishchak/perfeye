@@ -250,9 +250,9 @@ The initiating client process and the completion mode are also part of the signa
 
 Thread IDs and thread names are execution instances rather than code identity, so they do not enter the signature. Equivalent work can therefore group across workers in a thread pool. Perfscan retains the concrete thread route of every occurrence. It reports the most frequent route, its frequency when alternatives exist, and the process, thread ID, and available name for each participant. The route is assembled directly from the recorded waker and wakee of each boundary; blocking boundaries identify the thread that blocked.
 
-Each displayed wake has two separate stack snapshots: the sending thread's stack at the wake, and the receiving thread's stack when it previously blocked. To recover the receiving stack, perfscan finds that thread's last execution interval before the wake and checks that it ended by blocking. This also works for callers and dependencies whose earlier execution is present in the inventory but outside the target graph. A later stack or a preemption stack cannot stand in for the preceding block. An unavailable stack is identified explicitly. These additional receiving stacks describe one representative occurrence; they supply context without changing the path signature or its measured latency.
+The diagnosis follows this route and places each thread's latency contribution beside its work. A **visit** is consecutive work on one thread along the critical path. It ends when the path moves to another thread. A return starts a new visit, so work before the handoff and after the return is accumulated separately. Preemptions, waits, and resumptions stay together while the selected path remains on the same thread. The waker responsible for ending a measured wait is retained with its blocking-stack evidence.
 
-The thread tree follows wakes in order, including returns to earlier threads. Tree connectors mark wakes between threads; each stack is a flat list from caller to deepest captured frame. The call chain through the application and system operation is retained, with any shortened older frames marked. Blocking operations stay under their own thread, and identical consecutive block/wake cycles can share a count. An incoming waker with no recorded preceding connection is shown separately, so the display adds no implied wake to that thread. Round-trip completion and the fallback stopping point are labeled explicitly.
+Visits align across occurrences by their position in the ordered wake sequence used for grouping. This allows equivalent work to aggregate across different pool workers. Thread IDs illustrate the most common route; when other routes occur, the report states that the averages cover the whole group. Evidence from another worker identifies that worker explicitly. An incoming waker with no recorded preceding connection is identified separately. Round-trip completion and the fallback stopping point are labeled.
 
 Before grouping, each captured address is resolved to its function and loaded image. Instruction offsets and source-line positions are removed, so two samples in the same call chain match even when they stopped at different instructions. If a frame cannot be resolved, its address is retained as the conservative identity for that frame.
 
@@ -279,7 +279,9 @@ Confident round trips and confident fallback completions enter one ranking. Sele
 
 Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected by default; a different `--top` value changes that limit.
 
-The state with the largest accumulated duration is the dominant contribution. Contributors within that state are aggregated as follows:
+Each critical-path segment contributes once to its visit's CPU, scheduling, or wait time. A segment ending at a wake remains clipped at that timestamp. Visit times sum to the group's critical duration; dividing each by the group's occurrence count produces the average contribution shown beside each step. Percentages use the whole path's latency as their denominator. Display rounding can produce a small difference between the sum of printed values and the printed average.
+
+Stack and scheduling evidence appears directly beneath the visits responsible for most of the latency. The largest visit is expanded, along with visits contributing at least 20% of the group's latency. The remaining visits retain their timing breakdown. Within an expanded visit, the largest state contribution and other states contributing at least 20% of that visit are examined. Their contributors are aggregated as follows:
 
 | State | Contributor identity | Evidence retained |
 | --- | --- | --- |
@@ -289,7 +291,7 @@ The state with the largest accumulated duration is the dominant contribution. Co
 
 The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of its state category.
 
-This ranking compares observations inside the trace. It uses no latency requirement or historical baseline. “Dominant” therefore means the largest measured component, rather than a judgment that the episode is unacceptably slow.
+This ranking compares observations inside the trace. It uses no latency requirement or historical baseline. Expanded evidence identifies large measured contributions; it does not establish that an episode violates a latency requirement.
 
 ## Stack attachment and interpretation
 

@@ -26,7 +26,6 @@ pub struct RunSlice {
     pub start_ns: u64,
     pub end_ns: u64,
     pub preempted: bool,
-    pub blocked: bool,
     pub kernel_stack: Vec<u64>,
     pub user_stack: Vec<u64>,
 }
@@ -283,7 +282,6 @@ impl EventConsumer for Inventory {
                     cpu_id: event.cpu_id,
                     start_ns: running.start_ns,
                     end_ns: event.timestamp_ns,
-                    blocked: running.thread_id == event.thread_id && blocked,
                     preempted: running.thread_id == event.thread_id
                         && !blocked
                         && event.args[0] & AST_PREEMPTION != 0,
@@ -423,20 +421,6 @@ mod tests {
         assert_eq!(inventory.run_slices[0].start_ns, 10);
         assert_eq!(inventory.run_slices[0].end_ns, 20);
         assert!(!inventory.run_slices[0].preempted);
-    }
-
-    #[test]
-    fn retains_blocking_reason_for_receiver_stack_lookup() {
-        let mut inventory = Inventory::default();
-        inventory.event(switch(10, 20, 10, 2)).unwrap();
-        let mut block = switch(19, 10, 20, 1);
-        block.debug_id = MACH_BLOCK;
-        inventory.event(block).unwrap();
-        inventory.event(switch(20, 10, 20, 1)).unwrap();
-        inventory.event(switch(30, 20, 10, 2)).unwrap();
-        inventory.event(switch(40, 10, 20, 1)).unwrap();
-        assert!(inventory.run_slices[0].blocked);
-        assert!(!inventory.run_slices[2].blocked);
     }
 
     #[test]
