@@ -1,8 +1,4 @@
-mod event;
-mod graph;
-mod inventory;
-mod reader;
-mod report;
+use perfscan::{graph, inventory, reader, report};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -134,7 +130,7 @@ fn select_process<'a>(
     }
     processes
         .iter()
-        .find(|process| process.process_id > 0 && process.process_name != "kernel_task")
+        .find(|process| process.process_id > 0)
         .map(|process| (process, true))
         .ok_or_else(|| "no non-kernel process has complete RUN slices in this trace".to_owned())
 }

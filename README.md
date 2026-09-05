@@ -42,10 +42,11 @@ To reconstruct those periods, a platform reader converts its native trace record
 | --- | --- |
 | Thread metadata | Thread ID, process ID, process name, and an optional thread name. |
 | Scheduler switch | Timestamp, CPU, outgoing thread, incoming thread, and why the outgoing thread stopped running. |
-| Block | The thread that is about to become unable to run. |
+| Block | Optional advance notice that a thread will block. A switch can report the blocked state directly. |
 | Runnable | The thread made runnable, the recorded reason (such as a wake or timeout), and the waking thread for an ordinary wake. |
 | Context-switch stack | Stack frames captured when a thread stopped running. |
 | Wake stack | Stack frames captured from the waker when it made another thread runnable. |
+| CPU idle | Timestamp and CPU entering or leaving idle. |
 | Integrity marker | Loss, ordering, or stack-capture failure reported by the trace source. |
 
 The thread that causes a runnable event is the **waker**. The thread made runnable is the **wakee**. Timer expiry and similar events may have a wakee without a meaningful waker.
@@ -402,17 +403,33 @@ The export is a graph description. Rendering it is a separate Graphviz operation
 
 ## Platform adapter contract
 
-Scheduler reconstruction, graph construction, episode handling, integrity checks, and latency analysis are platform-independent. `src/reader.rs` is the boundary between native trace data and the normalized events used by those algorithms.
+`src/event.rs` defines the shared event meanings and the interface used by both analysis passes. Each platform implementation translates its native records into that interface. `src/reader.rs` exposes trace reading and symbol resolution, with the implementation selected in `src/platform/mod.rs`.
+
+The shared analysis is a Rust library (`src/lib.rs`); the command-line entry point selects a trace and invokes it. The code is divided by responsibility:
+
+- `src/platform/`: native readers, record decoding, stack-packet assembly, sample association, symbol resolution, and native build requirements.
+- `src/inventory.rs`: CPU intervals, thread and process metadata, and scheduler continuity checks.
+- `src/graph.rs`: thread states, wake dependencies, client roots, completion, and critical paths.
+- `src/report.rs`: grouping, contributor analysis, and presentation.
+- `src/bin/lab/`: platform operations used by the test programs, including transport, thread priority, and the thread CPU clock.
+- `scripts/platform/`: recording and capture-start synchronization for the lab launcher.
 
 A platform reader must provide:
 
 - stable process and thread identities, with optional thread names;
 - timestamped scheduler switches with CPU, outgoing thread, incoming thread, and switch reason;
-- block events;
-- runnable events with waker and wakee identities when the source provides both;
+- the outgoing state at a switch; a separate block announcement is optional;
+- runnable events, with the causal waker and wake reason each optional;
+- CPU idle intervals when occupancy analysis is supported;
 - loss and ordering markers;
 - context-switch stack records with well-defined attachment timing;
 - wake-stack records with well-defined attachment timing;
 - loaded-image metadata and a symbol resolver when symbolic stacks are required.
 
 A reader can leave a field unavailable when its source cannot provide it. The graph preserves the corresponding uncertainty through unknown wake sources, incomplete stack evidence, censored intervals, or ambiguous roots instead of fabricating the missing relationship.
+
+Stack attachment uses a small streaming interface. When an analysis pass receives a switch or wake, it returns a handle for the location where an associated stack should be stored. The reader keeps that handle while assembling and matching stack records, then delivers the frames to it. Several handles can receive a shared deferred sample. The reader also supplies capture-coverage expectations and whether a user stack was collected at the event, deferred, or has unknown timing. Raw packet formats and deferred-sampling rules are handled once in the platform decoder, shared by both passes.
+
+Each pass reads incrementally. The decoder retains pending samples and recent per-thread/per-CPU associations; it does not buffer the full trace. Frame packets are assembled in place and their buffers are transferred to the consumer. Copying is needed only when several retained boundaries share a sample. A trace-loss marker discards unfinished sample associations so frames cannot be attached across a gap.
+
+The current native trace implementation is under `src/platform/macos/`. Linux and Windows readers can implement the same interface while retaining their own capture and symbol-resolution mechanisms. Their native trace support remains to be implemented. The lab's existing fallback transports and priority behavior are isolated separately for replacement during those ports.

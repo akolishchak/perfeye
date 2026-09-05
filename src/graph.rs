@@ -2,28 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub use crate::event::RunEnd;
 use crate::event::{
-    AST_PREEMPTION, AST_YIELD, Event, MACH_BLOCK, MACH_MKRUNNABLE, MACH_STKHANDOFF, MACH_WAIT,
-    PERF_SAMPLE, PERF_STK_ERROR, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
-    THREAD_AWAKENED, THREAD_TIMED_OUT, TRACE_LOST_EVENTS, TRACE_PAST_EVENTS,
-    TRACE_RETROGRADE_EVENTS, WakeReason, is_switch,
+    Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
 };
 use crate::inventory::ThreadInfo;
-use crate::reader::EventConsumer;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StateKind {
     Run,
     Ready,
     Wait,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RunEnd {
-    Blocked,
-    Preempted,
-    Yielded,
-    RunnableOther,
 }
 
 impl StateKind {
@@ -58,6 +47,7 @@ pub struct WakeSite {
     pub wakee_process_id: i32,
     pub kernel_stack: Vec<u64>,
     pub user_stack: Vec<u64>,
+    pub user_stack_timing: Option<StackTiming>,
 }
 
 impl WakeSite {
@@ -96,6 +86,7 @@ pub struct Node {
     pub cpu_id: Option<u32>,
     pub kernel_stack: Vec<u64>,
     pub user_stack: Vec<u64>,
+    pub user_stack_timing: Option<StackTiming>,
     pub user_stack_expected: bool,
     pub run_end: Option<RunEnd>,
     pub wake_reason: Option<WakeReason>,
@@ -223,28 +214,9 @@ pub struct GraphIntegrity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StackTarget {
+pub enum StackTarget {
     Run(usize),
     Wake(usize),
-    Ignore,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct StackTrigger {
-    thread_id: u64,
-    target: StackTarget,
-}
-
-struct PendingStack {
-    targets: Vec<StackTarget>,
-    remaining: usize,
-    frames: Vec<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum StackKind {
-    Kernel,
-    User,
 }
 
 pub struct GraphBuilder {
@@ -266,10 +238,8 @@ pub struct GraphBuilder {
     pub integrity: GraphIntegrity,
     active_by_thread: HashMap<u64, usize>,
     pending_block: HashSet<u64>,
+    // Coverage notifications can refer to a thread after its RUN has closed.
     last_closed_run: HashMap<u64, usize>,
-    pending_stacks: HashMap<(u32, StackKind), PendingStack>,
-    stack_trigger_by_cpu: HashMap<u32, StackTrigger>,
-    deferred_user_stacks: HashMap<u64, Vec<StackTarget>>,
     total_cpu_work_ns: u64,
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
@@ -319,9 +289,6 @@ impl GraphBuilder {
             active_by_thread: HashMap::new(),
             pending_block: HashSet::new(),
             last_closed_run: HashMap::new(),
-            pending_stacks: HashMap::new(),
-            stack_trigger_by_cpu: HashMap::new(),
-            deferred_user_stacks: HashMap::new(),
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
             dependency_cpu_work_ns: 0,
@@ -394,6 +361,7 @@ impl GraphBuilder {
             cpu_id,
             kernel_stack: Vec::new(),
             user_stack: Vec::new(),
+            user_stack_timing: None,
             user_stack_expected: false,
             run_end: None,
             wake_reason: None,
@@ -422,6 +390,7 @@ impl GraphBuilder {
         }
         node.end_ns = Some(end_ns.max(node.start_ns));
         if node.kind == StateKind::Run {
+            self.last_closed_run.insert(node.thread_id, node_id);
             let duration = end_ns.saturating_sub(node.start_ns);
             self.total_cpu_work_ns = self.total_cpu_work_ns.saturating_add(duration);
             if node.process_id == self.target_pid {
@@ -429,7 +398,6 @@ impl GraphBuilder {
             } else {
                 self.dependency_cpu_work_ns = self.dependency_cpu_work_ns.saturating_add(duration);
             }
-            self.last_closed_run.insert(node.thread_id, node_id);
         }
     }
 
@@ -695,60 +663,53 @@ impl GraphBuilder {
         });
     }
 
-    fn begin_wake_stack(&mut self, event: &Event, relevant: bool) -> Option<usize> {
-        let site = relevant.then(|| {
+    fn begin_wake_stack(&mut self, wakee: u64, waker: u64, relevant: bool) -> Option<usize> {
+        relevant.then(|| {
             let site = self.wake_sites.len();
             self.wake_sites.push(WakeSite {
-                thread_id: event.thread_id,
-                process_id: self.process_id_for_thread(event.thread_id),
-                wakee_thread_id: event.args[0],
-                wakee_process_id: self.process_id_for_thread(event.args[0]),
+                thread_id: waker,
+                process_id: self.process_id_for_thread(waker),
+                wakee_thread_id: wakee,
+                wakee_process_id: self.process_id_for_thread(wakee),
                 kernel_stack: Vec::new(),
                 user_stack: Vec::new(),
+                user_stack_timing: None,
             });
             site
-        });
-        self.stack_trigger_by_cpu.insert(
-            event.cpu_id,
-            StackTrigger {
-                thread_id: event.thread_id,
-                target: site.map_or(StackTarget::Ignore, StackTarget::Wake),
-            },
-        );
-        site
+        })
     }
 
-    fn handle_switch(&mut self, event: &Event) {
+    fn handle_switch(
+        &mut self,
+        event: &Event,
+        incoming: u64,
+        reason: RunEnd,
+        handoff: bool,
+    ) -> Option<StackTarget> {
         let at_ns = event.timestamp_ns;
         let outgoing = event.thread_id;
-        let incoming = event.args[1];
         if outgoing == incoming {
             if self.is_target(outgoing) {
                 self.integrity.target_self_switches += 1;
             }
-            self.stack_trigger_by_cpu.insert(
-                event.cpu_id,
-                StackTrigger {
-                    thread_id: outgoing,
-                    target: StackTarget::Ignore,
-                },
-            );
-            return;
+            return None;
         }
-        if event.event_id() == MACH_STKHANDOFF
-            && (self.is_tracked(outgoing) || self.is_tracked(incoming))
-        {
+        if handoff && (self.is_tracked(outgoing) || self.is_tracked(incoming)) {
             self.integrity.target_stack_handoff_switches += 1;
         }
         self.note_client_resume(incoming, at_ns);
+        if reason == RunEnd::Blocked {
+            self.note_client_block(outgoing);
+        }
 
-        let mut stack_target = StackTarget::Ignore;
+        let mut stack_target = None;
 
         if self.is_tracked(outgoing) {
             if self.is_target(outgoing) {
                 self.integrity.target_switches += 1;
             }
-            let blocked = self.pending_block.remove(&outgoing);
+            let announced_block = self.pending_block.remove(&outgoing);
+            let blocked = announced_block || reason == RunEnd::Blocked;
             let next_kind = if blocked {
                 StateKind::Wait
             } else {
@@ -760,24 +721,14 @@ impl GraphBuilder {
                     self.integrity.unexpected_state_transitions += 1;
                     self.integrity.switch_out_not_running += 1;
                 } else {
-                    self.nodes[previous].run_end = Some(if blocked {
-                        RunEnd::Blocked
-                    } else if event.args[0] & AST_PREEMPTION != 0 {
-                        RunEnd::Preempted
-                    } else if event.args[0] & AST_YIELD != 0 {
-                        RunEnd::Yielded
-                    } else {
-                        RunEnd::RunnableOther
-                    });
-                    stack_target = StackTarget::Run(previous);
+                    self.nodes[previous].run_end =
+                        Some(if blocked { RunEnd::Blocked } else { reason });
+                    stack_target = Some(StackTarget::Run(previous));
                 }
             }
         }
 
         if self.is_tracked(incoming) {
-            if let Some(&previous_run) = self.last_closed_run.get(&incoming) {
-                self.nodes[previous_run].user_stack_expected = true;
-            }
             let (previous, incoming_run, _) =
                 self.transition(incoming, StateKind::Run, at_ns, Some(event.cpu_id), None);
             if let Some(previous) = previous
@@ -787,37 +738,38 @@ impl GraphBuilder {
             }
             let _ = incoming_run;
         }
-        self.stack_trigger_by_cpu.insert(
-            event.cpu_id,
-            StackTrigger {
-                thread_id: outgoing,
-                target: stack_target,
-            },
-        );
         self.update_dormant_roots(at_ns);
+        stack_target
     }
 
-    fn handle_runnable(&mut self, event: &Event) {
+    fn handle_runnable(
+        &mut self,
+        event: &Event,
+        wakee: u64,
+        waker: Option<u64>,
+        reason: Option<WakeReason>,
+    ) -> Option<StackTarget> {
         let at_ns = event.timestamp_ns;
-        let wakee = event.args[0];
+        let normal_wake = waker.is_some();
+        let waker = waker.unwrap_or(event.thread_id);
         if self.is_target(wakee) {
             self.target_runnable_events += 1;
-            if event.args[2] == THREAD_TIMED_OUT {
+            if reason == Some(WakeReason::TimedOut) {
                 self.integrity.target_timer_expirations += 1;
             }
         }
-        let normal_wake = event.args[2] == THREAD_AWAKENED;
         let wake_site = self.begin_wake_stack(
-            event,
-            normal_wake && (self.is_tracked(event.thread_id) || self.is_tracked(wakee)),
+            wakee,
+            waker,
+            normal_wake && (self.is_tracked(waker) || self.is_tracked(wakee)),
         );
         let waker_node = normal_wake
-            .then(|| self.active_by_thread.get(&event.thread_id).copied())
+            .then(|| self.active_by_thread.get(&waker).copied())
             .flatten();
         let mut wake_candidates = waker_node
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let return_candidates: Vec<_> = if self.is_target(event.thread_id) {
+        let return_candidates: Vec<_> = if self.is_target(waker) {
             wake_candidates
                 .iter()
                 .filter(|candidate| self.roots[candidate.root].client_thread_id == wakee)
@@ -838,7 +790,7 @@ impl GraphBuilder {
             wake_candidates.retain(|candidate| self.roots[candidate.root].open);
             if wake_candidates.is_empty() && !self.is_tracked(wakee) {
                 self.integrity.cross_process_wakes += 1;
-                return;
+                return wake_site.map(StackTarget::Wake);
             }
         }
 
@@ -847,11 +799,11 @@ impl GraphBuilder {
             match self.nodes[node].kind {
                 StateKind::Ready => {
                     self.integrity.duplicate_runnable_events += 1;
-                    return;
+                    return wake_site.map(StackTarget::Wake);
                 }
                 StateKind::Run => {
                     self.integrity.runnable_while_running += 1;
-                    return;
+                    return wake_site.map(StackTarget::Wake);
                 }
                 StateKind::Wait => {}
             }
@@ -859,20 +811,19 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let external_target_wake =
-            normal_wake && self.is_target(wakee) && !self.is_target(event.thread_id);
+        let external_target_wake = normal_wake && self.is_target(wakee) && !self.is_target(waker);
         let next_request_from_same_client = external_target_wake
             && wake_candidates.is_empty()
             && continuation.iter().any(|candidate| {
                 let root = &self.roots[candidate.root];
-                root.client_thread_id == event.thread_id && root.target_dormant_since_ns.is_some()
+                root.client_thread_id == waker && root.target_dormant_since_ns.is_some()
             });
         if next_request_from_same_client {
             let previous_roots: Vec<_> = continuation
                 .iter()
                 .filter_map(|candidate| {
                     let root = &self.roots[candidate.root];
-                    (root.client_thread_id == event.thread_id)
+                    (root.client_thread_id == waker)
                         .then_some((candidate.root, root.target_dormant_since_ns?))
                 })
                 .collect();
@@ -893,7 +844,7 @@ impl GraphBuilder {
         let inherited_roots = chosen.len();
         if start_client_root
             && let Some(path) = self.start_root(
-                event.thread_id,
+                waker,
                 at_ns,
                 false,
                 wake_site.expect("an external target wake has a stack site"),
@@ -909,7 +860,7 @@ impl GraphBuilder {
         }
         if !self.is_target(wakee) {
             if chosen.is_empty() || self.process_id_for_thread(wakee) <= 0 {
-                return;
+                return wake_site.map(StackTarget::Wake);
             }
             self.dependency_threads.insert(wakee);
         }
@@ -921,7 +872,7 @@ impl GraphBuilder {
         }
         if let Some(previous) = previous {
             if self.nodes[previous].kind == StateKind::Wait {
-                self.nodes[previous].wake_reason = Some(event.wake_reason());
+                self.nodes[previous].wake_reason = reason;
             } else {
                 self.integrity.unexpected_state_transitions += 1;
             }
@@ -935,109 +886,10 @@ impl GraphBuilder {
             );
         }
         self.update_dormant_roots(at_ns);
-    }
-
-    fn start_stack(&mut self, event: &Event, kind: StackKind) {
-        let deferred = (kind == StackKind::User)
-            .then(|| self.deferred_user_stacks.remove(&event.thread_id))
-            .flatten();
-        if deferred.as_ref().is_some_and(Vec::is_empty) {
-            return;
-        }
-        let targets = deferred.unwrap_or_else(|| {
-            self.stack_trigger_by_cpu
-                .get(&event.cpu_id)
-                .filter(|trigger| trigger.thread_id == event.thread_id)
-                .map(|trigger| trigger.target)
-                .or_else(|| {
-                    (kind == StackKind::User)
-                        .then(|| self.last_closed_run.get(&event.thread_id).copied())
-                        .flatten()
-                        .map(StackTarget::Run)
-                })
-                .into_iter()
-                .collect()
-        });
-        if targets.is_empty() {
-            if self.is_target(event.thread_id) {
-                match kind {
-                    StackKind::Kernel => self.integrity.orphan_kernel_headers += 1,
-                    StackKind::User => self.integrity.orphan_user_headers += 1,
-                }
-            }
-            return;
-        }
-        if matches!(targets.as_slice(), [StackTarget::Ignore]) {
-            return;
-        }
-        if targets.iter().any(|target| matches!(target, StackTarget::Run(node) if self.nodes[*node].process_id == self.target_pid))
-        {
-            match kind {
-                StackKind::Kernel => self.integrity.target_kernel_headers += 1,
-                StackKind::User => self.integrity.target_user_headers += 1,
-            }
-        }
-        let key = (event.cpu_id, kind);
-        if self.pending_stacks.contains_key(&key) {
-            self.integrity.replaced_stack_blocks += 1;
-        }
-        let remaining = usize::try_from(event.args[1]).unwrap_or(usize::MAX);
-        if remaining == 0 {
-            self.assign_stack(targets, kind, Vec::new());
-        } else {
-            self.pending_stacks.insert(
-                key,
-                PendingStack {
-                    targets,
-                    remaining,
-                    frames: Vec::with_capacity(remaining.min(256)),
-                },
-            );
-        }
-    }
-
-    fn add_stack_data(&mut self, event: &Event, kind: StackKind) {
-        let key = (event.cpu_id, kind);
-        let Some(mut pending) = self.pending_stacks.remove(&key) else {
-            return;
-        };
-        let take = pending.remaining.min(event.args.len());
-        for &address in &event.args[..take] {
-            if address != 0 {
-                pending.frames.push(address);
-            }
-        }
-        pending.remaining -= take;
-        if pending.remaining == 0 {
-            self.assign_stack(pending.targets, kind, pending.frames);
-        } else {
-            self.pending_stacks.insert(key, pending);
-        }
-    }
-
-    fn assign_stack(&mut self, targets: Vec<StackTarget>, kind: StackKind, frames: Vec<u64>) {
-        let mut frames = frames;
-        let count = targets.len();
-        for (index, target) in targets.into_iter().enumerate() {
-            let destination = match (target, kind) {
-                (StackTarget::Run(node), StackKind::Kernel) => &mut self.nodes[node].kernel_stack,
-                (StackTarget::Run(node), StackKind::User) => &mut self.nodes[node].user_stack,
-                (StackTarget::Wake(site), StackKind::Kernel) => {
-                    &mut self.wake_sites[site].kernel_stack
-                }
-                (StackTarget::Wake(site), StackKind::User) => &mut self.wake_sites[site].user_stack,
-                (StackTarget::Ignore, _) => continue,
-            };
-            *destination = if index + 1 == count {
-                std::mem::take(&mut frames)
-            } else {
-                frames.clone()
-            };
-        }
+        wake_site.map(StackTarget::Wake)
     }
 
     pub fn finalize(&mut self) {
-        self.integrity.incomplete_stack_blocks += self.pending_stacks.len() as u64;
         self.update_dormant_roots(self.last_timestamp_ns);
     }
 
@@ -1205,42 +1057,34 @@ impl GraphBuilder {
 }
 
 impl EventConsumer for GraphBuilder {
-    fn event(&mut self, event: Event) -> Result<(), String> {
+    type StackTarget = StackTarget;
+
+    fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
         self.last_timestamp_ns = self.last_timestamp_ns.max(event.timestamp_ns);
-        let event_id = event.event_id();
-        match event_id {
-            TRACE_LOST_EVENTS => {
+        let target = match event.kind {
+            EventKind::Lost => {
                 self.integrity.loss_markers += 1;
-                self.deferred_user_stacks.clear();
+                None
             }
-            TRACE_RETROGRADE_EVENTS => self.integrity.retrograde_markers += 1,
-            TRACE_PAST_EVENTS => self.integrity.past_event_markers += 1,
-            PERF_STK_ERROR => self.integrity.stack_errors += 1,
-            PERF_SAMPLE if event.finishes_kernel_user_sample() => {
-                // User sampling runs before return to user space. Boundaries
-                // sampled while that request is pending share its user context.
-                let target = self
-                    .stack_trigger_by_cpu
-                    .get(&event.cpu_id)
-                    .filter(|trigger| trigger.thread_id == event.thread_id)
-                    .map_or(StackTarget::Ignore, |trigger| trigger.target);
-                if event.pends_user_stack() {
-                    self.deferred_user_stacks
-                        .insert(event.thread_id, Vec::new());
-                }
-                if !matches!(target, StackTarget::Ignore)
-                    && let Some(targets) = self.deferred_user_stacks.get_mut(&event.thread_id)
-                    && targets.last() != Some(&target)
-                {
-                    targets.push(target);
-                }
+            EventKind::OutOfOrder => {
+                self.integrity.retrograde_markers += 1;
+                None
             }
-            MACH_WAIT if self.is_tracked(event.thread_id) => {
+            EventKind::Past => {
+                self.integrity.past_event_markers += 1;
+                None
+            }
+            EventKind::StackError => {
+                self.integrity.stack_errors += 1;
+                None
+            }
+            EventKind::Wait => {
                 if self.is_target(event.thread_id) {
                     self.target_wait_events += 1;
                 }
+                None
             }
-            MACH_BLOCK => {
+            EventKind::Block => {
                 self.note_client_block(event.thread_id);
                 if self.is_tracked(event.thread_id) {
                     if self.is_target(event.thread_id) {
@@ -1248,16 +1092,81 @@ impl EventConsumer for GraphBuilder {
                     }
                     self.pending_block.insert(event.thread_id);
                 }
+                None
             }
-            MACH_MKRUNNABLE => self.handle_runnable(&event),
-            PERF_STK_KHDR => self.start_stack(&event, StackKind::Kernel),
-            PERF_STK_UHDR => self.start_stack(&event, StackKind::User),
-            PERF_STK_KDATA => self.add_stack_data(&event, StackKind::Kernel),
-            PERF_STK_UDATA => self.add_stack_data(&event, StackKind::User),
-            _ if is_switch(event_id) => self.handle_switch(&event),
+            EventKind::Wake {
+                wakee,
+                waker,
+                reason,
+            } => self.handle_runnable(&event, wakee, waker, reason),
+            EventKind::Switch {
+                incoming,
+                reason,
+                handoff,
+            } => self.handle_switch(&event, incoming, reason, handoff),
+            _ => None,
+        };
+        Ok(target)
+    }
+
+    fn stack(
+        &mut self,
+        targets: &[StackTarget],
+        kind: StackKind,
+        mut frames: Vec<u64>,
+        timing: StackTiming,
+    ) {
+        for (index, &target) in targets.iter().enumerate() {
+            let destination = match (target, kind) {
+                (StackTarget::Run(node), StackKind::Kernel) => &mut self.nodes[node].kernel_stack,
+                (StackTarget::Run(node), StackKind::User) => {
+                    self.nodes[node].user_stack_timing = Some(timing);
+                    &mut self.nodes[node].user_stack
+                }
+                (StackTarget::Wake(site), StackKind::Kernel) => {
+                    &mut self.wake_sites[site].kernel_stack
+                }
+                (StackTarget::Wake(site), StackKind::User) => {
+                    self.wake_sites[site].user_stack_timing = Some(timing);
+                    &mut self.wake_sites[site].user_stack
+                }
+            };
+            *destination = if index + 1 == targets.len() {
+                std::mem::take(&mut frames)
+            } else {
+                frames.clone()
+            };
+        }
+    }
+
+    fn stack_status(&mut self, thread_id: u64, targets: &[StackTarget], status: StackStatus) {
+        match status {
+            StackStatus::Expected(StackKind::User) => {
+                if targets.is_empty() && self.is_tracked(thread_id)
+                    && let Some(&node) = self.last_closed_run.get(&thread_id) {
+                    self.nodes[node].user_stack_expected = true;
+                }
+                for target in targets {
+                    if let StackTarget::Run(node) = target {
+                        self.nodes[*node].user_stack_expected = true;
+                    }
+                }
+            }
+            StackStatus::Header(kind) if targets.iter().any(|target|
+                matches!(target, StackTarget::Run(node) if self.nodes[*node].process_id == self.target_pid)) => {
+                match kind {
+                    StackKind::Kernel => self.integrity.target_kernel_headers += 1,
+                    StackKind::User => self.integrity.target_user_headers += 1,
+                }
+            }
+            StackStatus::Orphan(kind) if self.is_target(thread_id) => match kind {
+                StackKind::Kernel => self.integrity.orphan_kernel_headers += 1,
+                StackKind::User => self.integrity.orphan_user_headers += 1,
+            },
+            StackStatus::Replaced => self.integrity.replaced_stack_blocks += 1,
+            StackStatus::Incomplete => self.integrity.incomplete_stack_blocks += 1,
             _ => {}
         }
-        Ok(())
     }
 }
 
@@ -1302,218 +1211,91 @@ pub fn format_duration(ns: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{
-        DBG_FUNC_END, MACH_SCHED, PERF_STK_KDATA, PERF_STK_KHDR, PERF_STK_UDATA, PERF_STK_UHDR,
-        SAMPLE_META_UPEND,
-    };
-
-    fn event(timestamp_ns: u64, thread_id: u64, debug_id: u32, arg1: u64) -> Event {
-        Event {
-            timestamp_ns,
-            args: [arg1, 0, 0, 0],
-            thread_id,
-            debug_id,
-            cpu_id: 0,
-            process_id: if matches!(thread_id, 10 | 11) { 1 } else { 2 },
-            process_name: String::new(),
-            thread_name: String::new(),
-        }
-    }
+    use crate::event::test_events::{event, wake};
 
     fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64) -> Event {
-        let mut event = event(timestamp_ns, outgoing, MACH_SCHED, 0);
-        event.args[1] = incoming;
-        event
+        switch_with_reason(timestamp_ns, outgoing, incoming, RunEnd::RunnableOther)
     }
-
-    fn switch_with_reason(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: u64) -> Event {
-        let mut event = switch(timestamp_ns, outgoing, incoming);
-        event.args[0] = reason;
-        event
+    fn switch_with_reason(
+        timestamp_ns: u64,
+        outgoing: u64,
+        incoming: u64,
+        reason: RunEnd,
+    ) -> Event {
+        event(
+            timestamp_ns,
+            outgoing,
+            EventKind::Switch {
+                incoming,
+                reason,
+                handoff: false,
+            },
+        )
     }
 
     #[test]
-    fn attaches_context_switch_stacks_to_target_runs() {
-        let threads = HashMap::from([
-            (
+    fn direct_blocking_switch_and_explicit_waker_need_no_platform_markers() {
+        let mut threads = HashMap::from([(
+            10,
+            ThreadInfo {
+                process_id: 1,
+                process_name: "target".into(),
+            },
+        )]);
+        threads.insert(
+            20,
+            ThreadInfo {
+                process_id: 2,
+                process_name: "caller".into(),
+            },
+        );
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        // Recording context differs from the causal waker, and no wake reason is available.
+        graph
+            .event(event(
                 10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
+                99,
+                EventKind::Wake {
+                    wakee: 10,
+                    waker: Some(20),
+                    reason: None,
                 },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(21, 10, 20)).unwrap();
-        let mut header = event(22, 10, PERF_STK_KHDR, 0);
-        header.args[1] = 2;
-        graph.event(header).unwrap();
-        let mut data = event(23, 10, PERF_STK_KDATA, 0xaaaa);
-        data.args[1] = 0xbbbb;
-        graph.event(data).unwrap();
-
-        graph.event(event(30, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(switch(32, 20, 10)).unwrap();
-        let mut header = event(33, 10, PERF_STK_UHDR, 0);
-        header.args[1] = 2;
-        graph.event(header).unwrap();
-        let mut data = event(34, 10, PERF_STK_UDATA, 0x1111);
-        data.args[1] = 0x2222;
-        graph.event(data).unwrap();
-        graph.event(event(40, 10, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(41, 10, 20)).unwrap();
-        let mut header = event(42, 10, PERF_STK_KHDR, 0);
-        header.args[1] = 1;
-        graph.event(header).unwrap();
-        graph.event(event(43, 10, PERF_STK_KDATA, 0xcccc)).unwrap();
-        graph.finalize();
-
-        let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].kernel_stack, [0xaaaa, 0xbbbb]);
-        assert_eq!(runs[0].user_stack, [0x1111, 0x2222]);
-        assert_eq!(runs[1].kernel_stack, [0xcccc]);
-        assert!(runs[1].user_stack.is_empty());
-        assert_eq!(graph.client_roots, 2);
-        assert!(graph.round_trips.is_empty());
-        assert_eq!(graph.total_cpu_work_ns(), 18);
-        assert_eq!(graph.integrity.stack_errors, 0);
-    }
-
-    #[test]
-    fn attaches_wake_stack_to_the_wake_instead_of_the_previous_run() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        let mut header = event(11, 20, PERF_STK_UHDR, 0);
-        header.args[1] = 2;
-        graph.event(header).unwrap();
-        let mut data = event(12, 20, PERF_STK_UDATA, 0xaaaa);
-        data.args[1] = 0xbbbb;
-        graph.event(data).unwrap();
-
-        assert_eq!(graph.wake_sites.len(), 1);
-        assert_eq!(graph.wake_sites[0].user_stack, [0xaaaa, 0xbbbb]);
-        assert!(graph.nodes[0].user_stack.is_empty());
-    }
-
-    #[test]
-    fn deferred_user_stacks_cover_coalesced_requests_in_both_passes() {
-        // Sampled boundaries before return to user space share one user context.
-        // Migration and an unsampled wake must not steal that pending sample.
-        for wake_requested in [false, true] {
-            for resume_cpu in [0, 1] {
-                let threads = HashMap::from([(
-                    10,
-                    ThreadInfo {
-                        process_id: 1,
-                        process_name: "target".into(),
-                    },
-                )]);
-                let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-                let mut inventory = crate::inventory::Inventory::default();
-                let sample_end = |time, requested| {
-                    let mut e = event(time, 10, PERF_SAMPLE | DBG_FUNC_END, 0xc);
-                    e.args[1] = if requested { SAMPLE_META_UPEND } else { 0 };
-                    e
-                };
-                let header = |time| {
-                    let mut e = event(time, 10, PERF_STK_UHDR, 0);
-                    e.args[1] = 1;
-                    e
-                };
-                for e in [
-                    switch(1, 20, 10),
-                    event(3, 10, MACH_MKRUNNABLE, 30),
-                    sample_end(4, wake_requested),
-                    event(5, 10, MACH_BLOCK, 0),
-                    switch(6, 10, 20),
-                    sample_end(7, !wake_requested),
-                ]
-                .into_iter()
-                .chain(
-                    [
-                        switch(10, 20, 10),
-                        event(11, 10, MACH_BLOCK, 0),
-                        switch(12, 10, 20),
-                        sample_end(13, false),
-                        switch(16, 20, 10),
-                        event(17, 10, MACH_MKRUNNABLE, 30),
-                        sample_end(18, false),
-                        event(19, 10, MACH_MKRUNNABLE, 30),
-                        header(20),
-                        event(21, 10, PERF_STK_UDATA, 0xaaaa),
-                        event(22, 10, MACH_MKRUNNABLE, 30),
-                        sample_end(23, true),
-                        header(24),
-                        event(25, 10, PERF_STK_UDATA, 0xbbbb),
-                    ]
-                    .into_iter()
-                    .map(|mut e| {
-                        e.cpu_id = resume_cpu;
-                        e
-                    }),
-                ) {
-                    inventory.event(e.clone()).unwrap();
-                    graph.event(e).unwrap();
-                }
-                let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
-                assert_eq!(runs.len(), 2);
-                assert!(runs.iter().all(|run| run.user_stack == [0xaaaa]));
-                assert!(
-                    inventory
-                        .run_slices
-                        .iter()
-                        .filter(|slice| slice.thread_id == 10)
-                        .all(|slice| slice.user_stack == [0xaaaa])
-                );
-                assert_eq!(
-                    graph.wake_sites[0].user_stack,
-                    if wake_requested { vec![0xaaaa] } else { vec![] }
-                );
-                assert_eq!(graph.wake_sites[1].user_stack, [0xaaaa]);
-                assert!(graph.wake_sites[2].user_stack.is_empty());
-                assert_eq!(graph.wake_sites[3].user_stack, [0xbbbb]);
-                assert!(graph.deferred_user_stacks.is_empty());
-                assert_eq!(runs[0].duration_ns(), Some(5));
-                assert_eq!(runs[1].duration_ns(), Some(2));
-                assert_eq!(
-                    inventory.run_slices[0].end_ns - inventory.run_slices[0].start_ns,
-                    5
-                );
-            }
-        }
+            ))
+            .unwrap();
+        graph
+            .event(switch_with_reason(12, 20, 10, RunEnd::Blocked))
+            .unwrap();
+        graph.event(wake(20, 10, 20)).unwrap();
+        let handle = graph
+            .event(switch_with_reason(21, 10, 20, RunEnd::Blocked))
+            .unwrap()
+            .unwrap();
+        graph.stack(
+            &[handle],
+            StackKind::User,
+            vec![0x1234],
+            StackTiming::AtEvent,
+        );
+        assert_eq!(graph.round_trips.len(), 1);
+        assert_eq!(graph.round_trips[0].client_thread_id, 20);
+        assert_eq!(graph.round_trips[0].response_wake_ns(), 10);
+        let run = graph.complete_nodes(StateKind::Run).next().unwrap();
+        assert_eq!(run.run_end, Some(RunEnd::Blocked));
+        assert_eq!(run.user_stack, [0x1234]);
+        assert_eq!(run.user_stack_timing, Some(StackTiming::AtEvent));
+        assert!(!run.user_stack_expected); // Only the reader knows capture coverage.
     }
 
     #[test]
     fn wait_end_retains_recorded_reason_without_inventing_wake_edges() {
-        for result in [None, Some(0), Some(1), Some(2), Some(3), Some(99)] {
+        for result in [
+            None,
+            Some(WakeReason::Awakened),
+            Some(WakeReason::TimedOut),
+            Some(WakeReason::Interrupted),
+            Some(WakeReason::Restart),
+            Some(WakeReason::Other(99)),
+        ] {
             let threads = HashMap::from([(
                 10,
                 ThreadInfo {
@@ -1523,20 +1305,27 @@ mod tests {
             )]);
             let mut graph = GraphBuilder::new(1, "target".into(), &threads);
             graph.event(switch(1, 20, 10)).unwrap();
-            graph.event(event(4, 10, MACH_BLOCK, 0)).unwrap();
+            graph.event(event(4, 10, EventKind::Block)).unwrap();
             graph.event(switch(5, 10, 20)).unwrap();
-            let expected = result.map(|result| {
-                let mut wake = event(10, 20, MACH_MKRUNNABLE, 10);
-                wake.args[2] = result;
-                let reason = wake.wake_reason();
-                graph.event(wake).unwrap();
-                reason
+            let expected = result.inspect(|&result| {
+                let waker = (result == WakeReason::Awakened).then_some(20);
+                graph
+                    .event(event(
+                        10,
+                        20,
+                        EventKind::Wake {
+                            wakee: 10,
+                            waker,
+                            reason: Some(result),
+                        },
+                    ))
+                    .unwrap();
             });
             graph.event(switch(10, 20, 10)).unwrap();
             let wait = graph.complete_nodes(StateKind::Wait).next().unwrap();
             assert_eq!(wait.wake_reason, expected);
             assert_eq!(wait.duration_ns(), Some(5));
-            if result != Some(THREAD_AWAKENED) {
+            if result != Some(WakeReason::Awakened) {
                 assert!(graph.wake_sites.is_empty());
                 assert!(
                     graph
@@ -1568,8 +1357,15 @@ mod tests {
             ),
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-        let mut handoff = event(10, 20, MACH_STKHANDOFF, 0);
-        handoff.args[1] = 10;
+        let handoff = event(
+            10,
+            20,
+            EventKind::Switch {
+                incoming: 10,
+                reason: RunEnd::RunnableOther,
+                handoff: true,
+            },
+        );
 
         graph.event(handoff).unwrap();
 
@@ -1601,8 +1397,15 @@ mod tests {
             ),
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-        let mut timeout = event(10, 20, MACH_MKRUNNABLE, 10);
-        timeout.args[2] = THREAD_TIMED_OUT;
+        let timeout = event(
+            10,
+            20,
+            EventKind::Wake {
+                wakee: 10,
+                waker: None,
+                reason: Some(WakeReason::TimedOut),
+            },
+        );
 
         graph.event(timeout).unwrap();
 
@@ -1637,12 +1440,12 @@ mod tests {
 
         graph.event(switch(0, 20, 10)).unwrap();
         graph
-            .event(switch_with_reason(10, 10, 20, AST_PREEMPTION))
+            .event(switch_with_reason(10, 10, 20, RunEnd::Preempted))
             .unwrap();
         graph.event(switch(20, 20, 10)).unwrap();
-        graph.event(event(25, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(event(25, 10, EventKind::Block)).unwrap();
         graph
-            .event(switch_with_reason(30, 10, 20, AST_PREEMPTION))
+            .event(switch_with_reason(30, 10, 20, RunEnd::Preempted))
             .unwrap();
 
         let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
@@ -1685,28 +1488,28 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(11, 20, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
+        graph.event(event(11, 20, EventKind::Block)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(15, 10, MACH_MKRUNNABLE, 30)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(15, 10, 30)).unwrap();
+        graph.event(event(20, 10, EventKind::Block)).unwrap();
         graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(event(25, 30, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(26, 30, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(25, 30, 10)).unwrap();
+        graph.event(event(26, 30, EventKind::Block)).unwrap();
         graph.event(switch(27, 30, 10)).unwrap();
-        graph.event(event(30, 10, MACH_MKRUNNABLE, 40)).unwrap();
-        graph.event(event(35, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(30, 10, 40)).unwrap();
+        graph.event(event(35, 10, EventKind::Block)).unwrap();
         graph.event(switch(36, 10, 40)).unwrap();
-        graph.event(event(40, 40, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(41, 40, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(40, 40, 10)).unwrap();
+        graph.event(event(41, 40, EventKind::Block)).unwrap();
         graph.event(switch(42, 40, 10)).unwrap();
-        graph.event(event(45, 10, MACH_MKRUNNABLE, 30)).unwrap();
-        graph.event(event(50, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(45, 10, 30)).unwrap();
+        graph.event(event(50, 10, EventKind::Block)).unwrap();
         graph.event(switch(51, 10, 30)).unwrap();
-        graph.event(event(55, 30, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(56, 30, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(55, 30, 10)).unwrap();
+        graph.event(event(56, 30, EventKind::Block)).unwrap();
         graph.event(switch(57, 30, 10)).unwrap();
-        graph.event(event(60, 10, MACH_MKRUNNABLE, 20)).unwrap();
+        graph.event(wake(60, 10, 20)).unwrap();
         graph.event(switch(61, 10, 20)).unwrap();
         graph.finalize();
 
@@ -1757,14 +1560,14 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(15, 10, MACH_MKRUNNABLE, 30)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(15, 10, 30)).unwrap();
+        graph.event(event(20, 10, EventKind::Block)).unwrap();
         graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(event(50, 30, MACH_BLOCK, 0)).unwrap();
+        graph.event(event(50, 30, EventKind::Block)).unwrap();
         graph.event(switch(51, 30, 20)).unwrap();
-        graph.event(event(60, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(wake(60, 20, 10)).unwrap();
         graph.finalize();
 
         assert!(graph.round_trips.is_empty());
@@ -1811,17 +1614,17 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(15, 10, MACH_MKRUNNABLE, 30)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(15, 10, 30)).unwrap();
+        graph.event(event(20, 10, EventKind::Block)).unwrap();
         graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(event(30, 30, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(31, 30, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(30, 30, 10)).unwrap();
+        graph.event(event(31, 30, EventKind::Block)).unwrap();
         graph.event(switch(32, 30, 10)).unwrap();
-        graph.event(event(40, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(event(40, 10, EventKind::Block)).unwrap();
         graph.event(switch(41, 10, 20)).unwrap();
-        graph.event(event(60, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(wake(60, 20, 10)).unwrap();
         graph.finalize();
 
         assert_eq!(graph.fallback_bursts.len(), 1);
@@ -1856,9 +1659,9 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(event(20, 10, EventKind::Block)).unwrap();
         graph.event(switch(21, 10, 20)).unwrap();
         graph.finalize();
 
@@ -1907,16 +1710,16 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(11, 20, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
+        graph.event(event(11, 20, EventKind::Block)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(13, 21, MACH_MKRUNNABLE, 11)).unwrap();
-        graph.event(event(14, 21, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(13, 21, 11)).unwrap();
+        graph.event(event(14, 21, EventKind::Block)).unwrap();
         graph.event(switch(15, 21, 11)).unwrap();
-        graph.event(event(16, 11, MACH_MKRUNNABLE, 12)).unwrap();
-        graph.event(event(17, 11, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(16, 11, 12)).unwrap();
+        graph.event(event(17, 11, EventKind::Block)).unwrap();
         graph.event(switch(18, 11, 12)).unwrap();
-        graph.event(event(19, 10, MACH_MKRUNNABLE, 11)).unwrap();
+        graph.event(wake(19, 10, 11)).unwrap();
 
         assert_eq!(graph.client_roots, 2);
         assert_eq!(graph.ambiguous_root_count(), 2);
@@ -1964,26 +1767,26 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(11, 20, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
+        graph.event(event(11, 20, EventKind::Block)).unwrap();
         graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(15, 10, MACH_MKRUNNABLE, 12)).unwrap();
-        graph.event(event(16, 10, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(15, 10, 12)).unwrap();
+        graph.event(event(16, 10, EventKind::Block)).unwrap();
         graph.event(switch(17, 10, 12)).unwrap();
-        graph.event(event(18, 12, MACH_BLOCK, 0)).unwrap();
+        graph.event(event(18, 12, EventKind::Block)).unwrap();
         graph.event(switch(19, 12, 21)).unwrap();
 
-        graph.event(event(20, 21, MACH_MKRUNNABLE, 11)).unwrap();
-        graph.event(event(21, 21, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(20, 21, 11)).unwrap();
+        graph.event(event(21, 21, EventKind::Block)).unwrap();
         graph.event(switch(22, 21, 11)).unwrap();
-        graph.event(event(25, 11, MACH_MKRUNNABLE, 12)).unwrap();
-        graph.event(event(26, 11, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(25, 11, 12)).unwrap();
+        graph.event(event(26, 11, EventKind::Block)).unwrap();
         graph.event(switch(27, 11, 12)).unwrap();
-        graph.event(event(30, 12, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(31, 12, MACH_BLOCK, 0)).unwrap();
+        graph.event(wake(30, 12, 10)).unwrap();
+        graph.event(event(31, 12, EventKind::Block)).unwrap();
         graph.event(switch(32, 12, 10)).unwrap();
-        graph.event(event(35, 10, MACH_MKRUNNABLE, 20)).unwrap();
-        graph.event(event(36, 10, MACH_MKRUNNABLE, 21)).unwrap();
+        graph.event(wake(35, 10, 20)).unwrap();
+        graph.event(wake(36, 10, 21)).unwrap();
         graph.finalize();
 
         assert_eq!(graph.round_trips.len(), 2);

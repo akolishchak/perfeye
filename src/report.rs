@@ -355,7 +355,7 @@ fn ranked_cpu_threads(runs: &[&crate::graph::Node]) -> Vec<CpuThreadWork> {
         }
     }
     let mut threads: Vec<_> = threads.into_values().collect();
-    threads.sort_by_key(|thread| std::cmp::Reverse(thread.cpu_ns));
+    threads.sort_by_key(|thread| (std::cmp::Reverse(thread.cpu_ns), thread.thread_id));
     threads
 }
 
@@ -364,7 +364,11 @@ fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSite> {
         .sites
         .values()
         .filter(|site| site.observations >= 2)
-        .max_by_key(|site| site.observations)
+        .max_by(|a, b| {
+            a.observations
+                .cmp(&b.observations)
+                .then_with(|| b.frames.cmp(&a.frames))
+        })
 }
 
 fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
@@ -1117,7 +1121,12 @@ fn preemption_assessment(
         .iter()
         .filter(|((pid, tid, _), _)| *pid == process_id && *tid == thread_id)
         .map(|(_, evidence)| evidence)
-        .max_by_key(|evidence| evidence.snapshots);
+        .max_by_key(|evidence| {
+            (
+                evidence.snapshots,
+                std::cmp::Reverse(evidence.representative_node),
+            )
+        });
     PreemptionAssessment {
         site,
         preemptions: pattern
@@ -1701,8 +1710,11 @@ fn ranked_direct_threads(analysis: &SchedulingAnalysis) -> Vec<(&u64, &Schedulin
         .iter()
         .filter(|(_, evidence)| evidence.direct_ns > 0)
         .collect();
-    threads.sort_by_key(|(_, evidence)| {
-        std::cmp::Reverse((evidence.direct_ns, evidence.direct_preemptions))
+    threads.sort_by_key(|(tid, evidence)| {
+        (
+            std::cmp::Reverse((evidence.direct_ns, evidence.direct_preemptions)),
+            **tid,
+        )
     });
     threads
 }
@@ -1713,7 +1725,7 @@ fn ranked_saturated_threads(analysis: &SchedulingAnalysis) -> Vec<(&u64, &Schedu
         .iter()
         .filter(|(_, evidence)| evidence.saturated_cpu_ns > 0)
         .collect();
-    threads.sort_by_key(|(_, evidence)| std::cmp::Reverse(evidence.saturated_cpu_ns));
+    threads.sort_by_key(|(tid, evidence)| (std::cmp::Reverse(evidence.saturated_cpu_ns), **tid));
     threads
 }
 
@@ -1733,7 +1745,7 @@ fn material_saturated_processes(analysis: &SchedulingAnalysis) -> Vec<(i32, u64,
         .into_iter()
         .map(|(process_id, (cpu_ns, threads))| (process_id, cpu_ns, threads))
         .collect();
-    processes.sort_by_key(|(_, cpu_ns, _)| std::cmp::Reverse(*cpu_ns));
+    processes.sort_by_key(|(pid, cpu_ns, _)| (std::cmp::Reverse(*cpu_ns), *pid));
     processes
         .into_iter()
         .enumerate()
@@ -1748,7 +1760,11 @@ fn material_saturated_processes(analysis: &SchedulingAnalysis) -> Vec<(i32, u64,
 }
 
 fn top_stack(stacks: &HashMap<u64, CompetitorStack>) -> Option<&CompetitorStack> {
-    stacks.values().max_by_key(|site| site.snapshots)
+    stacks.values().max_by(|a, b| {
+        a.snapshots
+            .cmp(&b.snapshots)
+            .then_with(|| b.frames.cmp(&a.frames))
+    })
 }
 
 fn top_saturated_site_for_process(
@@ -1759,7 +1775,7 @@ fn top_saturated_site_for_process(
         .saturated_sites
         .iter()
         .filter(|((pid, _), _)| *pid == process_id)
-        .max_by_key(|(_, site)| site.snapshots)
+        .max_by_key(|(key, site)| (site.snapshots, std::cmp::Reverse(**key)))
 }
 
 fn scheduling_analysis(inventory: &Inventory, ready_inputs: &[ReadyInput]) -> SchedulingAnalysis {
@@ -2046,28 +2062,65 @@ fn percentile(values: &[u64], quantile: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{AST_PREEMPTION, Event, MACH_BLOCK, MACH_MKRUNNABLE, MACH_SCHED};
+    use crate::event::test_events::{event, wake};
+    use crate::event::{Event, EventConsumer, EventKind};
     use crate::graph::{GraphBuilder, WakeSite};
     use crate::inventory::{CpuInterval, RunSlice, ThreadInfo};
-    use crate::reader::EventConsumer;
 
-    fn event(timestamp_ns: u64, thread_id: u64, debug_id: u32, arg1: u64) -> Event {
-        Event {
+    fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: RunEnd) -> Event {
+        event(
             timestamp_ns,
-            args: [arg1, 0, 0, 0],
-            thread_id,
-            debug_id,
-            cpu_id: 0,
-            process_id: 0,
-            process_name: String::new(),
-            thread_name: String::new(),
-        }
+            outgoing,
+            EventKind::Switch {
+                incoming,
+                reason,
+                handoff: false,
+            },
+        )
     }
 
-    fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: u64) -> Event {
-        let mut event = event(timestamp_ns, outgoing, MACH_SCHED, reason);
-        event.args[1] = incoming;
-        event
+    #[test]
+    fn equal_cpu_competitors_have_stable_order() {
+        for ids in [[30, 10, 20], [20, 10, 30]] {
+            let mut analysis = SchedulingAnalysis::default();
+            for tid in ids {
+                analysis.threads.insert(
+                    tid,
+                    SchedulingThread {
+                        process_id: 1,
+                        direct_ns: 100,
+                        direct_preemptions: 1,
+                        saturated_cpu_ns: 100,
+                        ..SchedulingThread::default()
+                    },
+                );
+            }
+            for ranked in [
+                ranked_direct_threads(&analysis),
+                ranked_saturated_threads(&analysis),
+            ] {
+                assert_eq!(
+                    ranked.iter().map(|(tid, _)| **tid).collect::<Vec<_>>(),
+                    [10, 20, 30]
+                );
+            }
+        }
+        let mut thread = CpuThreadWork::default();
+        thread.sites.insert(
+            9,
+            CpuSite {
+                observations: 2,
+                frames: vec![0x9999],
+            },
+        );
+        thread.sites.insert(
+            1,
+            CpuSite {
+                observations: 2,
+                frames: vec![0x1111],
+            },
+        );
+        assert_eq!(strongest_repeated_site(&thread).unwrap().frames, [0x1111]);
     }
 
     #[test]
@@ -2140,6 +2193,7 @@ mod tests {
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
                 user_stack: vec![1, 2, 3],
+                user_stack_timing: None,
             },
             WakeSite {
                 thread_id: 11,
@@ -2148,6 +2202,7 @@ mod tests {
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
                 user_stack: vec![1, 2, 3],
+                user_stack_timing: None,
             },
         ];
         let first = BoundaryEvidence::Wake {
@@ -2210,6 +2265,7 @@ mod tests {
                 wakee_process_id: 1,
                 kernel_stack: Vec::new(),
                 user_stack: vec![1],
+                user_stack_timing: None,
             },
             WakeSite {
                 thread_id: 10,
@@ -2218,6 +2274,7 @@ mod tests {
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
                 user_stack: vec![2],
+                user_stack_timing: None,
             },
             WakeSite {
                 thread_id: 20,
@@ -2226,6 +2283,7 @@ mod tests {
                 wakee_process_id: 1,
                 kernel_stack: Vec::new(),
                 user_stack: vec![3],
+                user_stack_timing: None,
             },
             WakeSite {
                 thread_id: 10,
@@ -2234,6 +2292,7 @@ mod tests {
                 wakee_process_id: 3,
                 kernel_stack: Vec::new(),
                 user_stack: vec![4],
+                user_stack_timing: None,
             },
         ];
         let boundaries = [
@@ -2288,19 +2347,27 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(event(10, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(11, 20, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(12, 20, 10, 0)).unwrap();
-        graph.event(event(20, 10, MACH_MKRUNNABLE, 20)).unwrap();
-        graph.event(event(20, 10, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(21, 10, 20, 0)).unwrap();
+        graph.event(wake(10, 20, 10)).unwrap();
+        graph.event(event(11, 20, EventKind::Block)).unwrap();
+        graph
+            .event(switch(12, 20, 10, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(wake(20, 10, 20)).unwrap();
+        graph.event(event(20, 10, EventKind::Block)).unwrap();
+        graph
+            .event(switch(21, 10, 20, RunEnd::RunnableOther))
+            .unwrap();
 
-        graph.event(event(30, 20, MACH_MKRUNNABLE, 10)).unwrap();
-        graph.event(event(31, 20, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(32, 20, 10, 0)).unwrap();
-        graph.event(switch(35, 10, 30, AST_PREEMPTION)).unwrap();
-        graph.event(switch(37, 30, 10, 0)).unwrap();
-        graph.event(event(40, 10, MACH_MKRUNNABLE, 20)).unwrap();
+        graph.event(wake(30, 20, 10)).unwrap();
+        graph.event(event(31, 20, EventKind::Block)).unwrap();
+        graph
+            .event(switch(32, 20, 10, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(switch(35, 10, 30, RunEnd::Preempted)).unwrap();
+        graph
+            .event(switch(37, 30, 10, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(wake(40, 10, 20)).unwrap();
 
         for site in &mut graph.wake_sites {
             site.user_stack = vec![0xaaaa, 0xbbbb];
@@ -2346,19 +2413,19 @@ mod tests {
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
         for (offset, worker) in [(0, 30), (100, 31)] {
             for e in [
-                event(offset + 10, 20, MACH_MKRUNNABLE, 10),
-                event(offset + 11, 20, MACH_BLOCK, 0),
-                switch(offset + 12, 20, 10, 0),
-                event(offset + 15, 10, MACH_MKRUNNABLE, worker),
-                event(offset + 16, 10, MACH_BLOCK, 0),
-                switch(offset + 17, 10, worker, 0),
-                switch(offset + 20, worker, 99, AST_PREEMPTION),
-                switch(offset + 22, 99, worker, 0),
-                event(offset + 27, worker, MACH_MKRUNNABLE, 10),
-                switch(offset + 28, worker, 10, AST_PREEMPTION),
-                event(offset + 33, 10, MACH_MKRUNNABLE, 20),
-                event(offset + 34, 10, MACH_BLOCK, 0),
-                switch(offset + 35, 10, 20, 0),
+                wake(offset + 10, 20, 10),
+                event(offset + 11, 20, EventKind::Block),
+                switch(offset + 12, 20, 10, RunEnd::RunnableOther),
+                wake(offset + 15, 10, worker),
+                event(offset + 16, 10, EventKind::Block),
+                switch(offset + 17, 10, worker, RunEnd::RunnableOther),
+                switch(offset + 20, worker, 99, RunEnd::Preempted),
+                switch(offset + 22, 99, worker, RunEnd::RunnableOther),
+                wake(offset + 27, worker, 10),
+                switch(offset + 28, worker, 10, RunEnd::Preempted),
+                wake(offset + 33, 10, 20),
+                event(offset + 34, 10, EventKind::Block),
+                switch(offset + 35, 10, 20, RunEnd::RunnableOther),
             ] {
                 graph.event(e).unwrap();
             }
@@ -2428,20 +2495,20 @@ mod tests {
             .collect();
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
         for e in [
-            event(10, 20, MACH_MKRUNNABLE, 10),
-            event(11, 20, MACH_BLOCK, 0),
-            switch(12, 20, 10, 0),
-            event(15, 10, MACH_BLOCK, 0),
-            switch(16, 10, 99, 0),
-            event(21, 70, MACH_MKRUNNABLE, 10),
-            switch(22, 99, 10, 0),
-            event(25, 10, MACH_BLOCK, 0),
-            switch(26, 10, 99, 0),
-            event(31, 70, MACH_MKRUNNABLE, 10),
-            switch(32, 99, 10, 0),
-            event(35, 10, MACH_MKRUNNABLE, 20),
-            event(36, 10, MACH_BLOCK, 0),
-            switch(37, 10, 20, 0),
+            wake(10, 20, 10),
+            event(11, 20, EventKind::Block),
+            switch(12, 20, 10, RunEnd::RunnableOther),
+            event(15, 10, EventKind::Block),
+            switch(16, 10, 99, RunEnd::RunnableOther),
+            wake(21, 70, 10),
+            switch(22, 99, 10, RunEnd::RunnableOther),
+            event(25, 10, EventKind::Block),
+            switch(26, 10, 99, RunEnd::RunnableOther),
+            wake(31, 70, 10),
+            switch(32, 99, 10, RunEnd::RunnableOther),
+            wake(35, 10, 20),
+            event(36, 10, EventKind::Block),
+            switch(37, 10, 20, RunEnd::RunnableOther),
         ] {
             graph.event(e).unwrap();
         }
@@ -2491,12 +2558,20 @@ mod tests {
         ]);
         let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
 
-        graph.event(switch(10, 20, 10, 0)).unwrap();
-        graph.event(event(15, 10, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(16, 10, 20, 0)).unwrap();
-        graph.event(switch(20, 20, 11, 0)).unwrap();
-        graph.event(event(25, 11, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(26, 11, 20, 0)).unwrap();
+        graph
+            .event(switch(10, 20, 10, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(event(15, 10, EventKind::Block)).unwrap();
+        graph
+            .event(switch(16, 10, 20, RunEnd::RunnableOther))
+            .unwrap();
+        graph
+            .event(switch(20, 20, 11, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(event(25, 11, EventKind::Block)).unwrap();
+        graph
+            .event(switch(26, 11, 20, RunEnd::RunnableOther))
+            .unwrap();
 
         let run_10 = graph
             .nodes
@@ -2517,6 +2592,7 @@ mod tests {
             wakee_process_id: 1,
             kernel_stack: Vec::new(),
             user_stack: vec![9, 10],
+            user_stack_timing: None,
         });
 
         let wait_10 = graph
@@ -2682,6 +2758,7 @@ mod tests {
             preempted: true,
             kernel_stack: Vec::new(),
             user_stack: vec![0xaaaa, 0xbbbb],
+            user_stack_timing: None,
         });
         inventory.run_slices.push(RunSlice {
             thread_id: 20,
@@ -2691,6 +2768,7 @@ mod tests {
             preempted: true,
             kernel_stack: Vec::new(),
             user_stack: vec![0xcccc, 0xdddd],
+            user_stack_timing: None,
         });
         let inputs = [ReadyInput {
             thread_id: 10,
@@ -2744,10 +2822,16 @@ mod tests {
             },
         )]);
         let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-        graph.event(switch(0, 20, 10, 0)).unwrap();
-        graph.event(event(4, 10, MACH_BLOCK, 0)).unwrap();
-        graph.event(switch(5, 10, 20, 0)).unwrap();
-        graph.event(switch(10, 20, 10, 0)).unwrap();
+        graph
+            .event(switch(0, 20, 10, RunEnd::RunnableOther))
+            .unwrap();
+        graph.event(event(4, 10, EventKind::Block)).unwrap();
+        graph
+            .event(switch(5, 10, 20, RunEnd::RunnableOther))
+            .unwrap();
+        graph
+            .event(switch(10, 20, 10, RunEnd::RunnableOther))
+            .unwrap();
         let wait = graph.complete_nodes(StateKind::Wait).next().unwrap().id;
         let segment = PathSegment {
             node: wait,

@@ -4,9 +4,8 @@
 #include <stdlib.h>
 
 /*
- * The reader surface of Apple's private ktrace framework is deliberately
- * kept behind this tiny adapter.  The graph core never depends on it, so a
- * Linux perf/eBPF or Windows ETW adapter can emit the same atr_event records.
+ * Native reader and symbolication ABI. These raw kdebug records are decoded
+ * by the macOS Rust module before they reach the shared analysis.
  */
 typedef void *ktrace_session_t;
 typedef void *ktrace_file_t;
