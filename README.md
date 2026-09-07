@@ -26,6 +26,8 @@ The trace reader is selected by the build. An exact process name or an unambiguo
 
 Linux builds read `perf.data` recordings. See [Linux capture](docs/linux.md) for requirements, recording commands, and the event-to-state mapping.
 
+The lab can also [capture on Windows](docs/windows.md). Windows trace analysis is not implemented yet.
+
 Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe.
 
 ## Scheduler information used by perfscan

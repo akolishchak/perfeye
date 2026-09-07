@@ -33,7 +33,53 @@ pub fn thread_cpu_time() -> Option<Duration> {
     Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub fn thread_cpu_time() -> Option<Duration> {
+    use std::ffi::c_void;
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(
+            thread: *mut c_void,
+            created: *mut FileTime,
+            exited: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    let mut times = [FileTime::default(); 4];
+    // SAFETY: the pseudo-handle refers to this thread; all FILETIME outputs
+    // are valid, disjoint and writable for the duration of the call.
+    let success = unsafe {
+        let output = times.as_mut_ptr();
+        GetThreadTimes(
+            GetCurrentThread(),
+            output,
+            output.add(1),
+            output.add(2),
+            output.add(3),
+        )
+    };
+    (success != 0).then(|| {
+        let ticks = |time: FileTime| (u64::from(time.high) << 32) | u64::from(time.low);
+        Duration::from_nanos(
+            ticks(times[2])
+                .saturating_add(ticks(times[3]))
+                .saturating_mul(100),
+        )
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn thread_cpu_time() -> Option<Duration> {
     None
 }

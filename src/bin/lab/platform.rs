@@ -1,13 +1,21 @@
 mod clock;
 pub use clock::thread_cpu_time;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::set_priority;
+
 #[cfg(target_os = "macos")]
 #[path = "transport_macos.rs"]
 pub mod transport;
 #[cfg(all(unix, not(target_os = "macos")))]
 #[path = "transport_unix.rs"]
 pub mod transport;
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "transport_windows.rs"]
+pub mod transport;
+#[cfg(not(any(unix, windows)))]
 #[path = "transport_tcp.rs"]
 pub mod transport;
 
@@ -47,5 +55,5 @@ pub fn set_priority(priority: Priority) {
 }
 
 // Priority control still needs a native implementation on other platforms.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn set_priority(_priority: Priority) {}
