@@ -41,8 +41,10 @@ pub struct Edge {
 
 #[derive(Clone, Debug)]
 pub struct WakeSite {
+    /// Identity of the recorded context, also used for symbol lookup.
     pub thread_id: u64,
     pub process_id: i32,
+    pub has_waker: bool,
     pub wakee_thread_id: u64,
     pub wakee_process_id: i32,
     pub kernel_stack: Vec<u64>,
@@ -130,7 +132,7 @@ struct ClientRoot {
     start_ns: u64,
     client_thread_id: u64,
     client_process_id: i32,
-    client_waited: bool,
+    client_waiting: bool,
     ambiguous: bool,
     completed: bool,
     fallback_completed: bool,
@@ -478,7 +480,7 @@ impl GraphBuilder {
             start_ns: at_ns,
             client_thread_id,
             client_process_id,
-            client_waited: waited,
+            client_waiting: waited,
             ambiguous: false,
             completed: false,
             fallback_completed: false,
@@ -499,7 +501,7 @@ impl GraphBuilder {
 
     fn note_client_block(&mut self, thread_id: u64) {
         if let Some(&root) = self.open_root_by_client.get(&thread_id) {
-            self.roots[root].client_waited = true;
+            self.roots[root].client_waiting = true;
         }
     }
 
@@ -540,7 +542,7 @@ impl GraphBuilder {
         completion_wake_site: usize,
     ) -> bool {
         let root = &self.roots[candidate.root];
-        if !root.open || !root.client_waited {
+        if !root.open || !root.client_waiting {
             self.integrity.unconfirmed_client_returns += 1;
             return false;
         }
@@ -644,6 +646,10 @@ impl GraphBuilder {
     }
 
     fn note_client_resume(&mut self, thread_id: u64, at_ns: u64) {
+        if let Some(&root) = self.open_root_by_client.get(&thread_id) {
+            // A wake racing with its next block cannot complete the old wait.
+            self.roots[root].client_waiting = false;
+        }
         if let Some(trip) = self.pending_client_resumes.remove(&thread_id) {
             self.round_trips[trip].client_run_ns = Some(at_ns);
         }
@@ -663,12 +669,14 @@ impl GraphBuilder {
         });
     }
 
-    fn begin_wake_stack(&mut self, wakee: u64, waker: u64, relevant: bool) -> Option<usize> {
+    fn begin_wake_stack(&mut self, wakee: u64, waker: u64, has_waker: bool) -> Option<usize> {
+        let relevant = self.is_tracked(wakee) || (has_waker && self.is_tracked(waker));
         relevant.then(|| {
             let site = self.wake_sites.len();
             self.wake_sites.push(WakeSite {
                 thread_id: waker,
                 process_id: self.process_id_for_thread(waker),
+                has_waker,
                 wakee_thread_id: wakee,
                 wakee_process_id: self.process_id_for_thread(wakee),
                 kernel_stack: Vec::new(),
@@ -758,18 +766,15 @@ impl GraphBuilder {
                 self.integrity.target_timer_expirations += 1;
             }
         }
-        let wake_site = self.begin_wake_stack(
-            wakee,
-            waker,
-            normal_wake && (self.is_tracked(waker) || self.is_tracked(wakee)),
-        );
+        let wake_site = self.begin_wake_stack(wakee, waker, normal_wake);
         let waker_node = normal_wake
             .then(|| self.active_by_thread.get(&waker).copied())
             .flatten();
         let mut wake_candidates = waker_node
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let return_candidates: Vec<_> = if self.is_target(waker) {
+        let episode_boundary = reason != Some(WakeReason::ConditionRecheck);
+        let return_candidates: Vec<_> = if self.is_target(waker) && episode_boundary {
             wake_candidates
                 .iter()
                 .filter(|candidate| self.roots[candidate.root].client_thread_id == wakee)
@@ -794,6 +799,11 @@ impl GraphBuilder {
             }
         }
 
+        // The initiating caller bounds this request; it is not its descendant.
+        // A recheck (or an unconfirmed return) must not carry the root through
+        // the caller's between-request work into a later request.
+        wake_candidates.retain(|candidate| self.roots[candidate.root].client_thread_id != wakee);
+
         let old = self.active_by_thread.get(&wakee).copied();
         if let Some(node) = old {
             match self.nodes[node].kind {
@@ -811,7 +821,8 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let external_target_wake = normal_wake && self.is_target(wakee) && !self.is_target(waker);
+        let external_target_wake =
+            normal_wake && episode_boundary && self.is_target(wakee) && !self.is_target(waker);
         let next_request_from_same_client = external_target_wake
             && wake_candidates.is_empty()
             && continuation.iter().any(|candidate| {
@@ -955,6 +966,12 @@ impl GraphBuilder {
 
     pub fn wake_site_for_ready(&self, node: usize) -> Option<usize> {
         self.wake_site_by_ready.get(&node).copied()
+    }
+
+    /// Only thread-caused wakes participate in the causal thread route.
+    pub fn thread_wake_site_for_ready(&self, node: usize) -> Option<usize> {
+        self.wake_site_for_ready(node)
+            .filter(|&site| self.wake_sites[site].has_waker)
     }
 
     fn path_to(&self, terminal: Option<&PathEnd>) -> Vec<PathSegment> {
@@ -1127,6 +1144,10 @@ impl EventConsumer for GraphBuilder {
                     &mut self.wake_sites[site].kernel_stack
                 }
                 (StackTarget::Wake(site), StackKind::User) => {
+                    // An interrupted thread's user code did not perform the wake.
+                    if !self.wake_sites[site].has_waker {
+                        continue;
+                    }
                     self.wake_sites[site].user_stack_timing = Some(timing);
                     &mut self.wake_sites[site].user_stack
                 }
@@ -1287,12 +1308,124 @@ mod tests {
     }
 
     #[test]
+    fn read_recheck_does_not_carry_a_request_into_its_callers_next_request() {
+        let threads = [(10, 1), (20, 2)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: "test".into(),
+                    },
+                )
+            })
+            .collect();
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        for event in [
+            wake(10, 20, 10),
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            event(
+                20,
+                10,
+                EventKind::Wake {
+                    wakee: 20,
+                    waker: Some(10),
+                    reason: Some(WakeReason::ConditionRecheck),
+                },
+            ),
+            // The reply arrives while the caller is READY: no second wake.
+            switch_with_reason(30, 10, 20, RunEnd::Blocked),
+            // Caller receives the reply and sleeps between requests.
+            switch_with_reason(34, 20, 0, RunEnd::Blocked),
+            event(
+                100,
+                0,
+                EventKind::Wake {
+                    wakee: 20,
+                    waker: None,
+                    reason: Some(WakeReason::InterruptContext),
+                },
+            ),
+            switch(102, 0, 20),
+            wake(110, 20, 10),
+            switch_with_reason(112, 20, 10, RunEnd::Blocked),
+            wake(120, 10, 20),
+            switch_with_reason(122, 10, 20, RunEnd::Blocked),
+        ] {
+            graph.event(event).unwrap();
+        }
+        graph.finalize();
+        assert_eq!(graph.client_roots, 2);
+        assert_eq!(graph.fallback_bursts.len(), 1);
+        let fallback = &graph.fallback_bursts[0];
+        assert_eq!((fallback.start_ns, fallback.end_ns), (10, 30));
+        assert_eq!(graph.round_trips.len(), 1);
+        let trip = &graph.round_trips[0];
+        assert_eq!(trip.start_ns, 110);
+        assert_eq!(trip.response_wake_ns(), 10);
+        for path in [
+            graph.fallback_critical_path(fallback),
+            graph.critical_path(trip),
+        ] {
+            assert!(
+                path.iter()
+                    .all(|segment| graph.nodes[segment.node].thread_id == 10)
+            );
+        }
+    }
+
+    #[test]
+    fn a_wake_while_the_client_is_running_cannot_complete_its_old_wait() {
+        let threads = [(10, 1), (20, 2)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: "test".into(),
+                    },
+                )
+            })
+            .collect();
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        for event in [
+            wake(10, 20, 10),
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            event(
+                20,
+                10,
+                EventKind::Wake {
+                    wakee: 20,
+                    waker: Some(10),
+                    reason: Some(WakeReason::ConditionRecheck),
+                },
+            ),
+            switch(22, 0, 20),
+            // Another notification races with the caller's next switch-out.
+            // The reader has no completed blocking stack for this new wait.
+            wake(24, 10, 20),
+        ] {
+            graph.event(event).unwrap();
+        }
+        assert!(graph.round_trips.is_empty());
+        graph
+            .event(switch_with_reason(26, 20, 0, RunEnd::Blocked))
+            .unwrap();
+        graph.event(wake(40, 10, 20)).unwrap();
+        assert_eq!(graph.round_trips.len(), 1);
+        assert_eq!(graph.round_trips[0].response_wake_ns(), 30);
+    }
+
+    #[test]
     fn wait_end_retains_recorded_reason_without_inventing_wake_edges() {
         for result in [
             None,
             Some(WakeReason::Awakened),
             Some(WakeReason::TimedOut),
             Some(WakeReason::Interrupted),
+            Some(WakeReason::InterruptContext),
             Some(WakeReason::Restart),
             Some(WakeReason::Other(99)),
         ] {
@@ -1326,7 +1459,7 @@ mod tests {
             assert_eq!(wait.wake_reason, expected);
             assert_eq!(wait.duration_ns(), Some(5));
             if result != Some(WakeReason::Awakened) {
-                assert!(graph.wake_sites.is_empty());
+                assert!(graph.wake_sites.iter().all(|site| !site.has_waker));
                 assert!(
                     graph
                         .edges

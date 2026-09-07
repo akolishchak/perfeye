@@ -53,6 +53,11 @@ pub enum RunEnd {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeReason {
     Awakened,
+    /// A notification for a different condition than the observed wait.
+    /// It schedules the thread but does not establish an episode boundary.
+    ConditionRecheck,
+    /// The wake ran in interrupt context, not on behalf of a causal thread.
+    InterruptContext,
     TimedOut,
     Interrupted,
     Restart,

@@ -61,6 +61,8 @@ struct CpuThreadWork {
 struct CpuSite {
     observations: usize,
     frames: Vec<u64>,
+    kernel: bool,
+    has_code: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -152,12 +154,14 @@ struct CompetitorStack {
     thread_id: u64,
     thread_ids: HashSet<u64>,
     frames: Vec<u64>,
+    kernel: bool,
 }
 
 #[derive(Default)]
 struct PreemptionEvidence {
     snapshots: usize,
     representative_node: usize,
+    has_code: bool,
 }
 
 #[derive(Default)]
@@ -334,7 +338,10 @@ pub fn print_analysis(
     );
 }
 
-fn ranked_cpu_threads(runs: &[&crate::graph::Node]) -> Vec<CpuThreadWork> {
+fn ranked_cpu_threads(
+    runs: &[&crate::graph::Node],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> Vec<CpuThreadWork> {
     let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
     for run in runs {
         let thread = threads.entry(run.thread_id).or_default();
@@ -345,12 +352,20 @@ fn ranked_cpu_threads(runs: &[&crate::graph::Node]) -> Vec<CpuThreadWork> {
             continue;
         }
         thread.preemptions += 1;
-        let frames = preferred_stack(run).1;
-        if let Some(signature) = short_stack_signature(frames, 2) {
+        let (user, frames) = preferred_stack(run);
+        if let Some(signature) = normalized_stack_hash(
+            run.thread_id,
+            run.process_id,
+            user,
+            &frames[..frames.len().min(2)],
+            resolved,
+        ) {
             let site = thread.sites.entry(signature).or_default();
             site.observations += 1;
             if site.frames.is_empty() {
                 site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+                site.kernel = !user;
+                site.has_code = has_resolved_frame(run.thread_id, run.process_id, frames, resolved);
             }
         }
     }
@@ -363,7 +378,7 @@ fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSite> {
     thread
         .sites
         .values()
-        .filter(|site| site.observations >= 2)
+        .filter(|site| site.observations >= 2 && site.has_code)
         .max_by(|a, b| {
             a.observations
                 .cmp(&b.observations)
@@ -380,8 +395,9 @@ fn cpu_usage_candidates(
     runs: &[&crate::graph::Node],
     trace_ns: u64,
     limit: usize,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> (u64, Vec<CpuThreadWork>) {
-    let threads = ranked_cpu_threads(runs);
+    let threads = ranked_cpu_threads(runs, resolved);
     let total_cpu_ns = threads.iter().map(|thread| thread.cpu_ns).sum::<u64>();
     if !sustained_target_cpu_usage(total_cpu_ns, trace_ns) {
         return (total_cpu_ns, Vec::new());
@@ -479,14 +495,17 @@ pub fn reported_stack_requests(
         .zip(grouping_symbols)
         .collect();
     let candidates = latency_candidates(graph, &resolved);
-    let (_, cpu_candidates) = cpu_usage_candidates(&runs, inventory.duration_ns(), limit);
+    let (_, cpu_candidates) =
+        cpu_usage_candidates(&runs, inventory.duration_ns(), limit, &resolved);
     let mut requests: Vec<_> = cpu_candidates
         .into_iter()
         .flat_map(|thread| {
-            strongest_repeated_site(&thread)
-                .map(|site| site.frames.clone())
-                .unwrap_or_default()
-                .into_iter()
+            // Resolve candidate sites before testing repetition: two different
+            // instruction addresses may name the same function.
+            thread
+                .sites
+                .into_values()
+                .flat_map(|site| site.frames)
                 .map(move |address| SymbolRequest {
                     thread_id: thread.thread_id,
                     address,
@@ -540,12 +559,30 @@ fn append_diagnosis_stack_requests(
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
                 let node = &graph.nodes[stack_node];
-                for &address in preferred_stack(node).1.iter().take(REPORTED_FRAME_COUNT) {
+                for &address in preferred_stack(node).1 {
                     requests.push(SymbolRequest {
                         thread_id: node.thread_id,
                         address,
                         process_id: node.process_id,
                     });
+                }
+            }
+            if material_states(pattern).contains(&StateKind::Wait) {
+                for (_, contributor) in material_contributors(pattern, StateKind::Wait) {
+                    if let Some(site) = contributor.wake_site {
+                        let site = &graph.wake_sites[site];
+                        if !site.has_waker {
+                            requests.extend(
+                                site.kernel_stack.iter().take(REPORTED_FRAME_COUNT).map(
+                                    |&address| SymbolRequest {
+                                        thread_id: site.thread_id,
+                                        process_id: site.process_id,
+                                        address,
+                                    },
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             if material_states(pattern).contains(&StateKind::Ready) {
@@ -651,8 +688,8 @@ fn print_target_cpu_usage(
     symbols: &[Option<String>],
 ) {
     let trace_ns = inventory.duration_ns();
-    let (total_cpu_ns, candidates) = cpu_usage_candidates(runs, trace_ns, limit);
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
+    let (total_cpu_ns, candidates) = cpu_usage_candidates(runs, trace_ns, limit, &resolved);
     let average_cores = if trace_ns == 0 {
         0.0
     } else {
@@ -663,7 +700,7 @@ fn print_target_cpu_usage(
     } else {
         format!("{average_cores:.2} CPU cores")
     };
-    println!("{}", color("TARGET CPU USAGE", BOLD));
+    println!("{}", color("TOP CPU USAGE", BOLD));
     println!(
         "  {} CPU during the {} trace ({average_cpu} on average)",
         color(format_duration(total_cpu_ns), CPU),
@@ -704,11 +741,12 @@ fn print_target_cpu_usage(
                 thread.thread_id,
                 thread.process_id,
                 &site.frames,
+                site.kernel,
                 &resolved,
                 "      ",
             );
         } else {
-            println!("      code not localized: no stack repeated at preemption");
+            println!("      code not localized: no resolved stack repeated at preemption");
         }
     }
     println!();
@@ -730,7 +768,7 @@ fn path_boundaries(
     for segment in path {
         let node = &graph.nodes[segment.node];
         if node.kind == StateKind::Ready
-            && let Some(site) = graph.wake_site_for_ready(node.id)
+            && let Some(site) = graph.thread_wake_site_for_ready(node.id)
             && site != activation_wake_site
         {
             evidence.push(BoundaryEvidence::Wake {
@@ -872,7 +910,7 @@ fn latency_patterns(
             let node = &graph.nodes[segment.node];
             if node.kind == StateKind::Ready
                 && graph
-                    .wake_site_for_ready(node.id)
+                    .thread_wake_site_for_ready(node.id)
                     .is_some_and(|site| site != activation)
             {
                 wake_index += 1;
@@ -1016,13 +1054,18 @@ fn add_contributor(
             .preemptions_by_thread
             .entry((node.process_id, node.thread_id))
             .or_default() += 1;
-        if let Some(signature) = node.stack_signature() {
+        let (user, frames) = preferred_stack(node);
+        if let Some(signature) =
+            normalized_stack_hash(node.thread_id, node.process_id, user, frames, resolved)
+        {
             let evidence = pattern
                 .preemption_stacks
                 .entry((node.process_id, node.thread_id, signature))
                 .or_default();
             evidence.snapshots += 1;
             evidence.representative_node = node.id;
+            evidence.has_code =
+                has_resolved_frame(node.thread_id, node.process_id, frames, resolved);
         }
     }
 }
@@ -1119,7 +1162,9 @@ fn preemption_assessment(
     let site = pattern
         .preemption_stacks
         .iter()
-        .filter(|((pid, tid, _), _)| *pid == process_id && *tid == thread_id)
+        .filter(|((pid, tid, _), evidence)| {
+            *pid == process_id && *tid == thread_id && evidence.has_code
+        })
         .map(|(_, evidence)| evidence)
         .max_by_key(|evidence| {
             (
@@ -1140,16 +1185,21 @@ fn preemption_assessment(
 fn diagnosis_stack_nodes(pattern: &LatencyWork) -> Vec<usize> {
     let mut nodes = Vec::new();
     for kind in material_states(pattern) {
-        nodes.extend(material_contributors(pattern, kind).into_iter().filter_map(
-            |(key, contributor)| {
-                if key.kind == StateKind::Run {
-                    let assessment = preemption_assessment(pattern, key.process_id, key.thread_id?);
-                    assessment.site.map(|site| site.representative_node)
-                } else {
-                    contributor.stack_node
-                }
-            },
-        ));
+        if kind == StateKind::Run {
+            // Symbolize all candidate sites before choosing the strongest.
+            nodes.extend(
+                pattern
+                    .preemption_stacks
+                    .values()
+                    .map(|site| site.representative_node),
+            );
+        } else {
+            nodes.extend(
+                material_contributors(pattern, kind)
+                    .into_iter()
+                    .filter_map(|(_, contributor)| contributor.stack_node),
+            );
+        }
     }
     nodes
 }
@@ -1219,7 +1269,7 @@ fn grouping_frame(symbol: &str) -> String {
     format!("{function} (in {image})")
 }
 
-fn compact_frame_indices(symbols: &[Option<&str>]) -> Vec<usize> {
+fn compact_frame_indices(symbols: &[Option<&str>], kernel: bool) -> Vec<usize> {
     if symbols.is_empty() {
         return Vec::new();
     }
@@ -1246,7 +1296,12 @@ fn compact_frame_indices(symbols: &[Option<&str>]) -> Vec<usize> {
         }
     }
     if source_frames.is_empty() {
+        // Kernel waits need deeper callers beyond scheduler entry points.
+        // Source-less user stacks keep their original leaf-first selection.
         for index in 0..symbols.len() {
+            if kernel && index >= 2 && index + 2 < symbols.len() {
+                continue;
+            }
             if selected.len() == COMPACT_FRAME_COUNT {
                 break;
             }
@@ -1263,6 +1318,7 @@ fn print_compact_stack(
     thread_id: u64,
     process_id: i32,
     frames: &[u64],
+    kernel: bool,
     resolved: &HashMap<SymbolRequest, &Option<String>>,
     indent: &str,
 ) {
@@ -1283,7 +1339,7 @@ fn print_compact_stack(
         })
         .collect();
     println!("{indent}{}", color("code (leaf first):", DIM));
-    for index in compact_frame_indices(&descriptions) {
+    for index in compact_frame_indices(&descriptions, kernel) {
         match descriptions[index] {
             Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
             None => println!(
@@ -1557,18 +1613,38 @@ fn print_visit_evidence(
                 } else {
                     println!("          blocking stack not captured");
                 }
-                if let Some(reason) = wait_resume_reason(contributor) {
+                let reason = wait_resume_reason(contributor);
+                if let Some(reason) = reason {
                     println!("          {reason}");
-                } else if let Some(site) = contributor.wake_site {
+                }
+                if let Some(site) = contributor.wake_site {
                     let waker = &graph.wake_sites[site];
-                    println!(
-                        "          woken by {}",
-                        color(
-                            thread_label(inventory, graph, waker.process_id, waker.thread_id),
-                            THREAD
-                        )
-                    );
-                } else {
+                    if !waker.has_waker {
+                        if !waker.kernel_stack.is_empty() {
+                            println!(
+                                "          wake stack for the longest observed wait (no waking thread):"
+                            );
+                            print_compact_stack(
+                                waker.thread_id,
+                                waker.process_id,
+                                &waker.kernel_stack,
+                                true,
+                                resolved,
+                                "            ",
+                            );
+                        } else if reason.is_none() {
+                            println!("          wake observed; causal source unavailable");
+                        }
+                    } else if reason.is_none() {
+                        println!(
+                            "          woken by {}",
+                            color(
+                                thread_label(inventory, graph, waker.process_id, waker.thread_id),
+                                THREAD
+                            )
+                        );
+                    }
+                } else if reason.is_none() {
                     println!("          wake source not observed");
                 }
             }
@@ -1584,6 +1660,8 @@ fn wait_resume_reason(contributor: &Contributor) -> Option<&'static str> {
         WakeReason::TimedOut => Some("resumed when timeout expired"),
         WakeReason::Interrupted => Some("wait interrupted"),
         WakeReason::Restart => Some("resumed to restart the operation"),
+        WakeReason::ConditionRecheck => Some("woken to recheck the wait condition"),
+        WakeReason::InterruptContext => Some("wake ran in interrupt context"),
         WakeReason::Other(_) => Some("resumed for another scheduler-reported reason"),
         WakeReason::Awakened => None,
     }
@@ -1626,6 +1704,7 @@ fn print_scheduling_competition(
                         thread_id,
                         evidence.process_id,
                         &site.frames,
+                        site.kernel,
                         resolved,
                         "            ",
                     );
@@ -1683,6 +1762,7 @@ fn print_scheduling_competition(
                     site.thread_id,
                     process_id,
                     &site.frames,
+                    site.kernel,
                     resolved,
                     "              ",
                 );
@@ -1889,6 +1969,7 @@ fn add_stack_site(stacks: &mut HashMap<u64, CompetitorStack>, slice: &RunSlice) 
     site.thread_ids.insert(slice.thread_id);
     if site.frames.is_empty() {
         site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+        site.kernel = slice.user_stack.is_empty();
     }
 }
 
@@ -1907,6 +1988,7 @@ fn add_saturated_stack_site(
     site.thread_ids.insert(slice.thread_id);
     if site.frames.is_empty() {
         site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+        site.kernel = slice.user_stack.is_empty();
     }
 }
 
@@ -1970,6 +2052,24 @@ fn interval_duration(intervals: &[(u64, u64)]) -> u64 {
         .sum()
 }
 
+fn has_resolved_frame(
+    thread_id: u64,
+    process_id: i32,
+    frames: &[u64],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> bool {
+    frames.iter().take(REPORTED_FRAME_COUNT).any(|&address| {
+        resolved
+            .get(&SymbolRequest {
+                thread_id,
+                process_id,
+                address,
+            })
+            .and_then(|symbol| symbol.as_deref())
+            .is_some()
+    })
+}
+
 fn print_action_stack(
     graph: &GraphBuilder,
     stack_node: usize,
@@ -1977,18 +2077,7 @@ fn print_action_stack(
 ) {
     let node = &graph.nodes[stack_node];
     let (user, frames) = preferred_stack(node);
-    if !user
-        && !frames.iter().take(REPORTED_FRAME_COUNT).any(|&address| {
-            resolved
-                .get(&SymbolRequest {
-                    thread_id: node.thread_id,
-                    address,
-                    process_id: node.process_id,
-                })
-                .and_then(|symbol| symbol.as_deref())
-                .is_some()
-        })
-    {
+    if !user && !has_resolved_frame(node.thread_id, node.process_id, frames, resolved) {
         println!("          code not localized: captured kernel stack has no resolved frame");
         return;
     }
@@ -1996,6 +2085,7 @@ fn print_action_stack(
         node.thread_id,
         node.process_id,
         frames,
+        !user,
         resolved,
         "          ",
     );
@@ -2025,6 +2115,7 @@ fn print_preemption_action_stack(
         node.thread_id,
         node.process_id,
         preferred_stack(node).1,
+        node.user_stack.is_empty(),
         resolved,
         "          ",
     );
@@ -2036,7 +2127,7 @@ fn print_insufficient_preemption_evidence(assessment: &PreemptionAssessment<'_>)
         return;
     }
     println!(
-        "        CPU code not localized: no stack was captured at {} observed preemption(s)",
+        "        CPU code not localized: no resolved stack at {} observed preemption(s)",
         assessment.preemptions,
     );
 }
@@ -2111,6 +2202,8 @@ mod tests {
             CpuSite {
                 observations: 2,
                 frames: vec![0x9999],
+                kernel: false,
+                has_code: true,
             },
         );
         thread.sites.insert(
@@ -2118,6 +2211,8 @@ mod tests {
             CpuSite {
                 observations: 2,
                 frames: vec![0x1111],
+                kernel: false,
+                has_code: true,
             },
         );
         assert_eq!(strongest_repeated_site(&thread).unwrap().frames, [0x1111]);
@@ -2131,6 +2226,7 @@ mod tests {
             PreemptionEvidence {
                 snapshots: 2,
                 representative_node: 10,
+                has_code: true,
             },
         );
         pattern.preemption_stacks.insert(
@@ -2138,14 +2234,24 @@ mod tests {
             PreemptionEvidence {
                 snapshots: 50,
                 representative_node: 20,
+                has_code: true,
             },
         );
         pattern.preemptions_by_thread.insert((10, 100), 2);
         pattern.preemptions_by_thread.insert((20, 200), 50);
+        pattern.preemption_stacks.insert(
+            (10, 100, 3),
+            PreemptionEvidence {
+                snapshots: 10,
+                representative_node: 30,
+                has_code: false,
+            },
+        );
+        pattern.preemptions_by_thread.insert((10, 100), 12);
 
         let sparse = preemption_assessment(&pattern, 10, 100);
         assert_eq!(sparse.site.unwrap().representative_node, 10);
-        assert_eq!(sparse.preemptions, 2);
+        assert_eq!(sparse.preemptions, 12);
     }
 
     #[test]
@@ -2189,6 +2295,7 @@ mod tests {
             WakeSite {
                 thread_id: 10,
                 process_id: 1,
+                has_waker: true,
                 wakee_thread_id: 20,
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
@@ -2198,6 +2305,7 @@ mod tests {
             WakeSite {
                 thread_id: 11,
                 process_id: 1,
+                has_waker: true,
                 wakee_thread_id: 20,
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
@@ -2261,6 +2369,7 @@ mod tests {
             WakeSite {
                 thread_id: 30,
                 process_id: 3,
+                has_waker: true,
                 wakee_thread_id: 10,
                 wakee_process_id: 1,
                 kernel_stack: Vec::new(),
@@ -2274,11 +2383,13 @@ mod tests {
                 wakee_process_id: 2,
                 kernel_stack: Vec::new(),
                 user_stack: vec![2],
+                has_waker: true,
                 user_stack_timing: None,
             },
             WakeSite {
                 thread_id: 20,
                 process_id: 2,
+                has_waker: true,
                 wakee_thread_id: 10,
                 wakee_process_id: 1,
                 kernel_stack: Vec::new(),
@@ -2289,6 +2400,7 @@ mod tests {
                 thread_id: 10,
                 process_id: 1,
                 wakee_thread_id: 30,
+                has_waker: true,
                 wakee_process_id: 3,
                 kernel_stack: Vec::new(),
                 user_stack: vec![4],
@@ -2588,6 +2700,7 @@ mod tests {
         graph.wake_sites.push(WakeSite {
             thread_id: 30,
             process_id: 3,
+            has_waker: true,
             wakee_thread_id: 10,
             wakee_process_id: 1,
             kernel_stack: Vec::new(),
@@ -2703,7 +2816,114 @@ mod tests {
             Some("app::handle_request (in app) (app.rs:42)"),
         ];
 
-        assert_eq!(compact_frame_indices(&frames), [0, 1, 2, 4]);
+        for kernel in [false, true] {
+            assert_eq!(compact_frame_indices(&frames, kernel), [0, 1, 2, 4]);
+        }
+    }
+
+    #[test]
+    fn only_kernel_stacks_without_source_lines_skip_to_deeper_callers() {
+        let frames = [
+            "__schedule",
+            "schedule",
+            "io_schedule",
+            "bit_wait_io",
+            "__wait_on_bit",
+            "out_of_line_wait_on_bit",
+            "__wait_on_buffer",
+            "jbd2_journal_commit_transaction",
+        ]
+        .map(Some);
+        assert_eq!(compact_frame_indices(&frames, true), [0, 1, 6, 7]);
+        assert_eq!(compact_frame_indices(&frames, false), [0, 1, 2, 3]);
+        for kernel in [false, true] {
+            assert!(compact_frame_indices(&[], kernel).is_empty());
+            for count in 1..=4 {
+                assert_eq!(
+                    compact_frame_indices(&frames[..count], kernel),
+                    (0..count).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
+        let threads = [(10, 1), (20, 2), (30, 3)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: "test".into(),
+                    },
+                )
+            })
+            .collect();
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        let mut inventory = Inventory::default();
+        for (base, context) in [(0, 20), (100, 30)] {
+            for event in [
+                wake(base + 10, 20, 10),
+                switch(base + 12, 20, 10, RunEnd::Blocked),
+                switch(base + 20, 10, context, RunEnd::Blocked),
+                event(
+                    base + 60,
+                    context,
+                    EventKind::Wake {
+                        wakee: 10,
+                        waker: None,
+                        reason: Some(WakeReason::InterruptContext),
+                    },
+                ),
+                switch(base + 62, context, 10, RunEnd::Blocked),
+                wake(base + 70, 10, 20),
+                switch(base + 72, 10, 20, RunEnd::Blocked),
+            ] {
+                inventory.event(event.clone()).unwrap();
+                if let Some(target) = graph.event(event).unwrap() {
+                    graph.stack(
+                        &[target],
+                        crate::event::StackKind::User,
+                        vec![1000],
+                        crate::event::StackTiming::AtEvent,
+                    );
+                    graph.stack(
+                        &[target],
+                        crate::event::StackKind::Kernel,
+                        vec![base + 2000],
+                        crate::event::StackTiming::AtEvent,
+                    );
+                }
+            }
+        }
+        let candidates = latency_candidates(&graph, &HashMap::new());
+        assert_eq!(candidates.patterns.len(), 1);
+        let group = &candidates.patterns[0];
+        assert_eq!(group.count, 2);
+        assert_eq!(group.spans, [60, 60]);
+        assert_eq!(group.visits.len(), 1);
+        assert_eq!(group.visits[0].times.wait_ns, 80);
+        assert_eq!(group.routes.len(), 1);
+        assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
+        let requests = reported_stack_requests(&inventory, &graph, 3, &[], &[]);
+        // Equal-duration representative is the last wait, interrupted context 30.
+        assert!(requests.contains(&SymbolRequest {
+            thread_id: 30,
+            process_id: 3,
+            address: 2100
+        }));
+        assert!(!requests.contains(&SymbolRequest {
+            thread_id: 30,
+            process_id: 3,
+            address: 1000
+        }));
+        let waits = material_contributors(&group.visits[0], StateKind::Wait);
+        assert_eq!(
+            wait_resume_reason(waits[0].1),
+            Some("wake ran in interrupt context")
+        );
     }
 
     #[test]
@@ -2716,6 +2936,116 @@ mod tests {
             short_stack_signature(&[10, 20, 30], 2),
             short_stack_signature(&[10, 21, 30], 2)
         );
+    }
+
+    #[test]
+    fn cpu_sites_resolve_before_ranking_and_skip_unresolved_sites() {
+        let threads = HashMap::from([
+            (
+                10,
+                ThreadInfo {
+                    process_id: 1,
+                    process_name: "target".into(),
+                },
+            ),
+            (
+                20,
+                ThreadInfo {
+                    process_id: 2,
+                    process_name: "caller".into(),
+                },
+            ),
+        ]);
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        let mut inventory = Inventory::default();
+        for event in [
+            wake(10, 20, 10),
+            switch(12, 20, 10, RunEnd::Blocked),
+            switch(20, 10, 20, RunEnd::Preempted),
+            switch(22, 20, 10, RunEnd::Blocked),
+            switch(30, 10, 20, RunEnd::Preempted),
+            switch(32, 20, 10, RunEnd::Blocked),
+            switch(33, 10, 20, RunEnd::Preempted),
+            switch(34, 20, 10, RunEnd::Blocked),
+            switch(35, 10, 20, RunEnd::Preempted),
+            switch(36, 20, 10, RunEnd::Blocked),
+            switch(37, 10, 20, RunEnd::Preempted),
+            switch(38, 20, 10, RunEnd::Blocked),
+            wake(40, 10, 20),
+            switch(42, 10, 20, RunEnd::Blocked),
+        ] {
+            inventory.event(event.clone()).unwrap();
+            graph.event(event).unwrap();
+        }
+        for (index, node) in graph
+            .nodes
+            .iter_mut()
+            .filter(|node| node.run_end == Some(RunEnd::Preempted))
+            .enumerate()
+        {
+            node.user_stack = if index < 2 {
+                vec![100 + index as u64, 200]
+            } else {
+                vec![999]
+            };
+        }
+        for site in &mut graph.wake_sites {
+            site.user_stack = vec![300];
+        }
+        let requests = reported_stack_requests(&inventory, &graph, 3, &[], &[]);
+        for address in [100, 101, 200, 999] {
+            assert!(requests.iter().any(|request| request.address == address));
+        }
+        let symbols = [
+            Some("app::burn (in app) (work.rs:10)".into()),
+            Some("app::burn (in app) (work.rs:12)".into()),
+            Some("app::handle (in app) (work.rs:30)".into()),
+        ];
+        let resolved: HashMap<_, _> = [100, 101, 200]
+            .into_iter()
+            .zip(&symbols)
+            .map(|(address, symbol)| {
+                (
+                    SymbolRequest {
+                        thread_id: 10,
+                        process_id: 1,
+                        address,
+                    },
+                    symbol,
+                )
+            })
+            .collect();
+        let runs: Vec<_> = graph
+            .complete_nodes(StateKind::Run)
+            .filter(|node| graph.is_target_node(node))
+            .collect();
+        let raw = ranked_cpu_threads(&runs, &HashMap::new());
+        assert!(strongest_repeated_site(&raw[0]).is_none());
+        let threads = ranked_cpu_threads(&runs, &resolved);
+        assert_eq!(threads[0].preemptions, 5);
+        assert_eq!(
+            strongest_repeated_site(&threads[0]).unwrap().observations,
+            2
+        );
+        assert_eq!(threads[0].cpu_ns, raw[0].cpu_ns);
+        let candidates = latency_candidates(&graph, &resolved);
+        assert_eq!(candidates.patterns.len(), 1);
+        let assessment = preemption_assessment(&candidates.patterns[0].visits[0], 1, 10);
+        assert_eq!(assessment.preemptions, 5);
+        assert_eq!(assessment.site.unwrap().snapshots, 2);
+        // Distinct functions must remain distinct even if their callers match.
+        let other = Some("app::other_work (in app) (work.rs:12)".into());
+        let mut resolved = resolved;
+        resolved.insert(
+            SymbolRequest {
+                thread_id: 10,
+                process_id: 1,
+                address: 101,
+            },
+            &other,
+        );
+        let threads = ranked_cpu_threads(&runs, &resolved);
+        assert!(strongest_repeated_site(&threads[0]).is_none());
     }
 
     #[test]
@@ -2732,6 +3062,8 @@ mod tests {
             CpuSite {
                 observations: 1,
                 frames: vec![1, 2],
+                kernel: false,
+                has_code: true,
             },
         );
         assert!(strongest_repeated_site(&thread).is_none());

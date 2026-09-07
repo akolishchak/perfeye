@@ -24,6 +24,8 @@ cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --dot graph.dot
 
 The trace reader is selected by the build. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the non-system process with the most reconstructed CPU time.
 
+Linux builds read `perf.data` recordings. See [Linux capture](docs/linux.md) for requirements, recording commands, and the event-to-state mapping.
+
 Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe.
 
 ## Scheduler information used by perfscan
@@ -141,7 +143,7 @@ An ordinary wake from an external thread to the target can start a client root. 
 
 Reachability controls which external states are tracked. Critical-path calculation, described below, separately determines which of those states contributed to completion latency.
 
-The client thread that starts a root does not need a graph node. Its process ID, thread ID, and wake time come from the activation event. Block events are observed for all threads, allowing the root to remember whether that client later blocked.
+The initiating client defines the boundary of its request. Its process ID, thread ID, and wake time come from the activation event. Block events are observed for all threads, allowing the root to remember whether that client later blocked. A wake back to this client can complete the request, but cannot carry the same root into the client's subsequent work. If the client is already runnable when the reply arrives, the scheduler may record no reply wake; target quiescence supplies the fallback boundary when a later request confirms it.
 
 ### Concrete client round trip
 
@@ -179,12 +181,14 @@ The target does not need to be idle as a process. Independent roots can begin on
 
 A root completes as a confident round trip when:
 
-1. the initiating client thread is observed blocking after the activation;
+1. the initiating client thread is observed blocking after the activation and has not resumed since that block;
 2. a target thread carrying that root later makes the exact same client thread runnable through an ordinary wake.
 
 The activation-to-response-wake interval is retained as response latency. If the client is subsequently scheduled, the activation-to-client-`RUN` interval is retained as resume latency.
 
-A target wake of the client without an observed client block is counted as an unconfirmed return. The root stays open because the required request/response sequence was not established.
+A target wake of the client without a current observed client block is counted as an unconfirmed return. Resuming clears that waiting state; a later block establishes it again. The root stays open for an unconfirmed return because the required request/response sequence was not established.
+
+A reader can also identify a notification for a different condition than the recipient was waiting for. Such a wake makes the thread runnable so it can check its condition again. The graph keeps that scheduling transition and wake edge, but the notification cannot start a client root or complete a round trip. This distinction requires evidence about both the wait and the notification.
 
 #### Dormant roots and fallback completion
 
@@ -304,11 +308,15 @@ A trace source can defer user-stack collection until the thread is about to retu
 
 Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames identify application code. Kernel frames identify the operating-system path executing for that thread and remain valid boundary evidence when no user stack is available. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
 
+A wake can also run in interrupt context, for example when I/O finishes. Its kernel stack describes the operation that resumed the waiting thread. Perfscan retains that stack as wait evidence, separately from the causal thread route. The interrupted thread's user stack describes unrelated code and is excluded from this wake evidence.
+
 ### Blocking stacks
 
 For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Equivalent waits can aggregate across worker threads because thread identity is outside the signature. A user stack identifies application code; when it is absent, an available kernel stack still identifies the boundary. The episode is unclassified only when neither stack was captured. The wake into the following state identifies the observed waker when a wake edge exists.
 
 The recorded wake reason distinguishes ordinary wakes, timeout expiry, interruption, and operation restart. A timeout ends the wait without adding a waking-thread dependency. The report displays the recorded reason; when waits at the same site ended for different reasons, it identifies that variation. A wait resumed without a recorded wake retains an unknown reason.
+
+When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. In compact kernel stacks without source locations, both leaf frames and deeper callers are retained, so scheduling entry points do not occupy the entire display. User stacks without source locations retain the first four frames.
 
 The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -318,7 +326,7 @@ For a `RUN` ending in involuntary preemption, the switch-out stack is a point ob
 
 Path-specific CPU evidence uses the stack only when the critical path includes that `RUN` through its actual switch-out timestamp. When a path follows a wake from the middle of the `RUN`, the later switch-out stack is outside the selected segment and is not used for that segment.
 
-The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by signature. The most frequent signature is reported as a preemption site: a point observation rather than attribution of the measured CPU duration. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
+The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by signature. Resolved frames match by function and binary image, allowing observations at different instructions within the same function to count together; unresolved frames match only by address. The most frequent signature with a resolved frame is reported as a preemption site: a point observation rather than attribution of the measured CPU duration. Unresolved-only samples remain in the observation count, but do not displace usable code evidence. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
 
 Perfscan also measures target CPU usage independently of latency paths. It sums every complete target `RUN` interval by exact thread. The summary reports total target CPU time and the average number of CPU cores used during the trace.
 
@@ -432,4 +440,4 @@ Stack attachment uses a small streaming interface. When an analysis pass receive
 
 Each pass reads incrementally. The decoder retains pending samples and recent per-thread/per-CPU associations; it does not buffer the full trace. Frame packets are assembled in place and their buffers are transferred to the consumer. Copying is needed only when several retained boundaries share a sample. A trace-loss marker discards unfinished sample associations so frames cannot be attached across a gap.
 
-The current native trace implementation is under `src/platform/macos/`. Linux and Windows readers can implement the same interface while retaining their own capture and symbol-resolution mechanisms. Their native trace support remains to be implemented. The lab's existing fallback transports and priority behavior are isolated separately for replacement during those ports.
+Native readers are under `src/platform/macos/` and `src/platform/linux/`. The Linux reader uses `perf` to decode recorded event formats, unwind stacks, and resolve symbols, then passes scheduler events through the same inventory and graph algorithms. Windows can implement this interface with its own capture and symbol-resolution mechanisms; its reader remains to be implemented.

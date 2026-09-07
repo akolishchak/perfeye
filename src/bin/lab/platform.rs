@@ -33,6 +33,19 @@ pub fn set_priority(priority: Priority) {
     assert_eq!(error, 0, "could not set lab thread priority: errno {error}");
 }
 
+#[cfg(target_os = "linux")]
+pub fn set_priority(priority: Priority) {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+    }
+    // On Linux, PRIO_PROCESS with who=0 changes the calling thread. Lower
+    // only the target workers; pressure stays at inherited normal priority.
+    // No real-time policy or privilege is needed.
+    if matches!(priority, Priority::Background) {
+        assert_eq!(unsafe { setpriority(0, 0, 10) }, 0, "setpriority failed");
+    }
+}
+
 // Priority control still needs a native implementation on other platforms.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn set_priority(_priority: Priority) {}

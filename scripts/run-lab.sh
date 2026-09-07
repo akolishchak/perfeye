@@ -6,11 +6,12 @@ repo_dir="$(cd "$script_dir/.." && pwd)"
 preset="${1:-mix}"
 seconds="${2:-4}"
 case "$(uname -s)" in
-    Darwin) source "$script_dir/platform/macos.sh" ;;
+    Darwin) trace_extension=atrc; source "$script_dir/platform/macos.sh" ;;
+    Linux) trace_extension=data; source "$script_dir/platform/linux.sh" ;;
     *) echo "run-lab: recording is not implemented for this platform yet" >&2; exit 2 ;;
 esac
 output_dir="$repo_dir/lab-output"
-trace_file="$output_dir/$preset.atrc"
+trace_file="$output_dir/$preset.$trace_extension"
 record_log="$output_dir/$preset.record.txt"
 lab_log="$output_dir/$preset.lab.txt"
 pid_file="$output_dir/$preset.pids.txt"
@@ -38,6 +39,9 @@ lab_pid=""
 trace_pid=""
 cleanup() {
     /bin/rm -f "$start_file"
+    if declare -F cleanup_recording >/dev/null; then
+        cleanup_recording
+    fi
     if [[ -n "$lab_pid" ]]; then
         kill "$lab_pid" 2>/dev/null || true
     fi
@@ -96,6 +100,9 @@ wait "$lab_pid"
 lab_pid=""
 wait "$trace_pid"
 trace_pid=""
+if declare -F finish_recording >/dev/null; then
+    finish_recording
+fi
 
 cat "$lab_log"
 cat "$record_log"
@@ -109,7 +116,8 @@ CLICOLOR_FORCE="$report_color" \
 "$repo_dir/target/release/perfscan" analyze "$trace_file" --pid "$target_pid" \
     | tee "$report_file"
 # Keep the saved report plain even when the terminal received colored output.
-sed -i '' $'s/\033\\[[0-9;]*m//g' "$report_file"
+sed -i.bak $'s/\033\\[[0-9;]*m//g' "$report_file"
+/bin/rm -f "$report_file.bak"
 
 echo "Trace:  $trace_file"
 echo "Report: $report_file"
