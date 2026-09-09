@@ -14,11 +14,12 @@ struct Options {
     pid: Option<i32>,
     process: Option<String>,
     top: usize,
+    from_ns: u64,
     dot: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--dot FILE]\n  perfscan TRACE [analysis options]\n\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
+    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--from SECONDS] [--dot FILE]\n  perfscan TRACE [analysis options]\n\n--from starts analysis that many seconds after the beginning of the trace.\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -59,6 +60,7 @@ fn parse_args() -> Result<Options, String> {
                     .parse()
                     .map_err(|error| format!("invalid --top value: {error}"))?;
             }
+            "--from" => options.from_ns = parse_seconds(&parse_value(&mut args, "--from")?)?,
             "--dot" => options.dot = Some(PathBuf::from(parse_value_os(&mut args, "--dot")?)),
             "--help" | "-h" => return Err(usage().to_owned()),
             unknown => return Err(format!("unknown option {unknown}\n\n{}", usage())),
@@ -71,6 +73,13 @@ fn parse_args() -> Result<Options, String> {
         return Err("--pid and --process are mutually exclusive".to_owned());
     }
     Ok(options)
+}
+
+fn parse_seconds(value: &str) -> Result<u64, String> {
+    let invalid = || "--from requires a finite, nonnegative number of seconds".to_owned();
+    let seconds = value.parse::<f64>().map_err(|_| invalid())?;
+    let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+    duration.as_nanos().try_into().map_err(|_| invalid())
 }
 
 fn parse_value(
@@ -144,6 +153,20 @@ fn run() -> Result<(), String> {
 
     let mut inventory = Inventory::default();
     reader::read_trace(trace, &mut inventory)?;
+    let start_ns = if options.from_ns == 0 {
+        0
+    } else {
+        if options.from_ns >= inventory.duration_ns() {
+            return Err("--from is at or beyond the end of this trace".to_owned());
+        }
+        let start = inventory.first_timestamp_ns.unwrap() + options.from_ns;
+        inventory.retain_from(start);
+        println!(
+            "Analysis window starts {} into the recording.",
+            graph::format_duration(options.from_ns)
+        );
+        start
+    };
     let processes = inventory.process_summaries();
     if options.list_only {
         report::print_processes(&inventory, &processes, options.top);
@@ -162,7 +185,11 @@ fn run() -> Result<(), String> {
         target.process_name.clone(),
         &inventory.threads,
     );
-    reader::read_trace(trace, &mut graph)?;
+    if start_ns == 0 {
+        reader::read_trace(trace, &mut graph)?;
+    } else {
+        reader::read_trace_from(trace, &mut graph, start_ns)?;
+    }
     graph.finalize();
     let mut symbol_requests = report::grouping_stack_requests(&graph);
     let mut symbols = resolve_symbols(trace, &symbol_requests);
@@ -225,5 +252,19 @@ fn main() {
             std::process::exit(0);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysis_start_seconds_are_checked() {
+        assert_eq!(parse_seconds("0").unwrap(), 0);
+        assert_eq!(parse_seconds("0.125").unwrap(), 125_000_000);
+        for value in ["-1", "NaN", "inf", "1e100", "later"] {
+            assert!(parse_seconds(value).is_err(), "{value}");
+        }
     }
 }

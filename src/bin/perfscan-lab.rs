@@ -580,9 +580,6 @@ fn run_target(selection: &str, seconds: u64) -> io::Result<()> {
         println!("  caller pid={} stream={scenario}", child.id());
         callers.push((scenario.to_string(), child));
     }
-    println!("PERFSCAN_LAB READY target_pid={}", std::process::id());
-    io::stdout().flush()?;
-
     let mut handlers = Vec::with_capacity(scenarios.len());
     for index in 0..scenarios.len() {
         let stream = listener.accept()?;
@@ -594,6 +591,10 @@ fn run_target(selection: &str, seconds: u64) -> io::Result<()> {
                 .unwrap(),
         );
     }
+    // Clients connect before waiting for the launcher's start signal. Publish
+    // READY only once those connections and their entry threads exist.
+    println!("PERFSCAN_LAB READY target_pid={}", std::process::id());
+    io::stdout().flush()?;
     for (role, mut child) in callers {
         let status = child.wait()?;
         if !status.success() {

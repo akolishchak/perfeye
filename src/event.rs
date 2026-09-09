@@ -38,6 +38,8 @@ pub enum EventKind {
     OutOfOrder,
     Past,
     StackError,
+    /// Confirmed process termination, after its final running thread stops.
+    ProcessExit,
     /// Retains timing and thread metadata from otherwise unused records.
     Other,
 }
@@ -56,6 +58,8 @@ pub enum WakeReason {
     /// A notification for a different condition than the observed wait.
     /// It schedules the thread but does not establish an episode boundary.
     ConditionRecheck,
+    /// A terminating thread can release a join, but does not start a request.
+    ThreadExit,
     /// The wake ran in interrupt context, not on behalf of a causal thread.
     InterruptContext,
     TimedOut,

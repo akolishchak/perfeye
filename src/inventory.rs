@@ -75,6 +75,31 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Clip measured CPU and idle intervals to a selected analysis window.
+    /// Keep full-file metadata and integrity findings, including earlier loss.
+    pub fn retain_from(&mut self, start_ns: u64) {
+        self.first_timestamp_ns = Some(start_ns);
+        self.cpu_work_by_thread.clear();
+        self.slices_by_thread.clear();
+        self.run_slices.retain_mut(|slice| {
+            slice.start_ns = slice.start_ns.max(start_ns);
+            if slice.start_ns >= slice.end_ns {
+                return false;
+            }
+            *self.cpu_work_by_thread.entry(slice.thread_id).or_default() +=
+                slice.end_ns - slice.start_ns;
+            *self.slices_by_thread.entry(slice.thread_id).or_default() += 1;
+            true
+        });
+        self.idle_intervals.retain_mut(|interval| {
+            interval.start_ns = interval.start_ns.max(start_ns);
+            interval.start_ns < interval.end_ns
+        });
+        for start in self.idle_by_cpu.values_mut() {
+            *start = (*start).max(start_ns);
+        }
+    }
+
     pub fn process_summaries(&self) -> Vec<ProcessSummary> {
         #[derive(Default)]
         struct Aggregate {
@@ -150,14 +175,15 @@ impl EventConsumer for Inventory {
         }
         self.last_timestamp_ns = self.last_timestamp_ns.max(event.timestamp_ns);
 
-        if event.process_id >= 0 {
+        // Process lifetime records need not have a thread execution context.
+        if event.process_id >= 0 && event.kind != EventKind::ProcessExit {
             let info = self.threads.entry(event.thread_id).or_default();
             info.process_id = event.process_id;
             if !event.process_name.is_empty() {
                 info.process_name = event.process_name.clone();
             }
         }
-        if !event.thread_name.is_empty() {
+        if !event.thread_name.is_empty() && event.kind != EventKind::ProcessExit {
             self.thread_names
                 .insert(event.thread_id, event.thread_name.clone());
         }
@@ -299,6 +325,50 @@ mod tests {
         event.process_id = pid;
         event.process_name = format!("p{pid}");
         event
+    }
+
+    #[test]
+    fn window_clips_cpu_and_idle_without_dropping_metadata_or_loss() {
+        let mut inventory = Inventory::default();
+        for e in [
+            event(0, 20, EventKind::Lost),
+            switch(10, 20, 10, 2),
+            switch(20, 10, 20, 1),
+            switch(30, 20, 10, 2),
+            switch(40, 10, 20, 1),
+        ] {
+            inventory.event(e).unwrap();
+        }
+        inventory.idle_intervals = vec![
+            CpuInterval {
+                cpu_id: 1,
+                start_ns: 0,
+                end_ns: 10,
+            },
+            CpuInterval {
+                cpu_id: 1,
+                start_ns: 12,
+                end_ns: 35,
+            },
+        ];
+        inventory.idle_by_cpu.insert(2, 5);
+        inventory.retain_from(25);
+        assert_eq!(inventory.duration_ns(), 15);
+        assert_eq!(inventory.loss_markers, 1);
+        assert!(inventory.threads.contains_key(&10));
+        let summaries = inventory.process_summaries();
+        assert_eq!(
+            summaries.iter().find(|p| p.process_id == 1).unwrap().cpu_ns,
+            10
+        );
+        assert_eq!(
+            summaries.iter().find(|p| p.process_id == 2).unwrap().cpu_ns,
+            5
+        );
+        let idle = inventory.complete_idle_intervals();
+        assert_eq!(idle.len(), 2);
+        assert!(idle.iter().all(|s| s.start_ns == 25));
+        assert_eq!(inventory.run_slices.len(), 2);
     }
 
     #[test]

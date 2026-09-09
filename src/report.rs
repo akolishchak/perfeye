@@ -171,6 +171,9 @@ struct LatencyPattern {
     spans: Vec<u64>,
     routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
     visits: Vec<LatencyWork>,
+    /// Long paths retain their full grouping key, but aggregate displayed work
+    /// by thread so repeated handoffs do not bury the dominant contributor.
+    summary_threads: Vec<(i32, u64)>,
 }
 
 #[derive(Default)]
@@ -894,6 +897,14 @@ fn latency_patterns(
             incomplete_paths += 1;
             continue;
         };
+        let summarize = key
+            .boundaries
+            .iter()
+            .filter(|boundary| {
+                matches!(boundary.kind, BoundaryKind::Activation | BoundaryKind::Wake)
+            })
+            .count()
+            > 32;
         let pattern = patterns.entry(key).or_default();
         let route = pattern.routes.entry(thread_path).or_default();
         route.count += 1;
@@ -908,6 +919,20 @@ fn latency_patterns(
         let mut previous_thread = None;
         for segment in &path {
             let node = &graph.nodes[segment.node];
+            if summarize {
+                let thread = (node.process_id, node.thread_id);
+                let index = pattern
+                    .summary_threads
+                    .iter()
+                    .position(|&t| t == thread)
+                    .unwrap_or_else(|| {
+                        pattern.summary_threads.push(thread);
+                        pattern.visits.push(LatencyWork::default());
+                        pattern.visits.len() - 1
+                    });
+                add_contributor(graph, &links, &mut pattern.visits[index], segment, resolved);
+                continue;
+            }
             if node.kind == StateKind::Ready
                 && graph
                     .thread_wake_site_for_ready(node.id)
@@ -1441,6 +1466,49 @@ fn print_latency_diagnoses(
         let Some(route) = representative_route(pattern) else {
             continue;
         };
+        if !pattern.summary_threads.is_empty() {
+            if let Some(BoundaryEvidence::Wake { site, .. }) = route.boundaries.first() {
+                let source = &graph.wake_sites[*site];
+                let mode = if route.boundaries.iter().any(|boundary| {
+                    matches!(
+                        boundary,
+                        BoundaryEvidence::Wake {
+                            kind: BoundaryKind::Completion,
+                            ..
+                        }
+                    )
+                }) {
+                    "round trip"
+                } else {
+                    "fallback activity burst"
+                };
+                println!(
+                    "      {mode}; caller {}",
+                    thread_label(inventory, graph, source.process_id, source.thread_id)
+                );
+            }
+            println!(
+                "      Long path: repeated visits are summed by thread; times are averages per occurrence."
+            );
+            let mut ranked = expanded_visits(pattern);
+            ranked.sort_by_key(|&i| std::cmp::Reverse(pattern.visits[i].times.total_ns()));
+            for index in ranked {
+                let thread = pattern.summary_threads[index];
+                let work = &pattern.visits[index];
+                println!(
+                    "      {}{} — {}",
+                    if thread.0 == graph.target_pid {
+                        "target "
+                    } else {
+                        ""
+                    },
+                    color(thread_label(inventory, graph, thread.0, thread.1), THREAD),
+                    visit_summary(work, pattern.count, pattern.total_span_ns)
+                );
+                print_visit_evidence(inventory, graph, work, thread, pattern.count, &resolved);
+            }
+            continue;
+        }
         println!(
             "      {}",
             color("Step contributions are averages per occurrence.", DIM)
@@ -1661,6 +1729,7 @@ fn wait_resume_reason(contributor: &Contributor) -> Option<&'static str> {
         WakeReason::Interrupted => Some("wait interrupted"),
         WakeReason::Restart => Some("resumed to restart the operation"),
         WakeReason::ConditionRecheck => Some("woken to recheck the wait condition"),
+        WakeReason::ThreadExit => Some("woken by thread exit"),
         WakeReason::InterruptContext => Some("wake ran in interrupt context"),
         WakeReason::Other(_) => Some("resumed for another scheduler-reported reason"),
         WakeReason::Awakened => None,
@@ -2506,6 +2575,60 @@ mod tests {
                 .iter()
                 .any(|work| work.times.ready_ns > 0)
         );
+    }
+
+    #[test]
+    fn long_path_sums_repeated_thread_visits_without_changing_latency() {
+        let threads = [(10, 1), (11, 1), (20, 2)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: format!("p{pid}"),
+                    },
+                )
+            })
+            .collect();
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        graph.event(wake(1, 20, 10)).unwrap();
+        graph.event(switch(2, 20, 10, RunEnd::Blocked)).unwrap();
+        let mut current = 10;
+        for index in 1..=40 {
+            let next = if current == 10 { 11 } else { 10 };
+            let at = index * 5;
+            graph.event(wake(at, current, next)).unwrap();
+            graph
+                .event(switch(at + 1, current, next, RunEnd::Blocked))
+                .unwrap();
+            current = next;
+        }
+        graph.event(wake(205, current, 20)).unwrap();
+        for site in &mut graph.wake_sites {
+            site.user_stack = vec![1];
+        }
+        for node in &mut graph.nodes {
+            node.user_stack = vec![2];
+        }
+        let result = latency_candidates(&graph, &HashMap::new());
+        assert_eq!(result.incomplete_paths, 0);
+        assert_eq!(result.patterns.len(), 1);
+        let pattern = &result.patterns[0];
+        assert_eq!(pattern.count, 1);
+        assert_eq!(pattern.total_span_ns, 204);
+        assert_eq!(pattern.summary_threads, [(1, 10), (1, 11)]);
+        assert_eq!(pattern.visits.len(), 2);
+        assert_eq!(
+            pattern
+                .visits
+                .iter()
+                .map(|v| v.times.total_ns())
+                .sum::<u64>(),
+            204
+        );
+        assert!(representative_route(pattern).unwrap().boundaries.len() > 40);
+        assert_eq!(expanded_visits(pattern).len(), 2);
     }
 
     #[test]

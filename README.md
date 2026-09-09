@@ -18,15 +18,20 @@ cargo run --release --bin perfscan -- processes TRACE
 cargo run --release --bin perfscan -- analyze TRACE --pid 1234
 cargo run --release --bin perfscan -- analyze TRACE --process application
 
+# Start at a known request boundary after initialization (seconds into TRACE).
+cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --from 0.5
+
 # Export the detailed graph.
 cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --dot graph.dot
 ```
 
-The trace reader is selected by the build. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the non-system process with the most reconstructed CPU time.
+Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the positive-PID process with the most reconstructed CPU time; specify `--pid` on Windows to avoid selecting the System process.
 
 Linux builds read `perf.data` recordings. See [Linux capture](docs/linux.md) for requirements, recording commands, and the event-to-state mapping.
 
-The lab can also [capture on Windows](docs/windows.md). Windows trace analysis is not implemented yet.
+The [Windows reader and capture instructions](docs/windows.md) describe the experimental ETL support and its current validation limits.
+
+`--from` selects an explicit analysis start time. CPU totals and idle intervals are clipped to that window; full-file metadata and integrity checks are retained. Choose a boundary before the activity you want to follow: starting in the middle of a dependency can make its return look like a new activation. This option controls the analysis window; it does not automatically recognize initialization or application requests.
 
 Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe.
 
@@ -52,6 +57,7 @@ To reconstruct those periods, a platform reader converts its native trace record
 | Wake stack | Stack frames captured from the waker when it made another thread runnable. |
 | CPU idle | Timestamp and CPU entering or leaving idle. |
 | Integrity marker | Loss, ordering, or stack-capture failure reported by the trace source. |
+| Process exit | Optional confirmation that a process has finished, after its last running thread stops. |
 
 The thread that causes a runnable event is the **waker**. The thread made runnable is the **wakee**. Timer expiry and similar events may have a wakee without a meaningful waker.
 
@@ -202,11 +208,13 @@ External states keep carrying the dormant root. If one later wakes the target, t
 
 When the same client thread later starts a new independent activation, the new activation confirms the preceding dormant point as a **fallback completion**. The earlier episode ends at its latest target-dormancy timestamp, and the new activation starts a new root.
 
-This rule uses repeated activity to establish boundaries instead of an inactivity timeout. A dormant root still open at the end of the trace is **censored**: the available events do not establish whether more work would have returned later, so no fallback latency is assigned.
+Recorded target-process exit also confirms a final fallback completion. The boundary is the last observed target contribution, so an external branch cannot extend it through later cleanup. A wake issued by a thread already exiting can release a join and continue an existing path, but cannot initiate a new client request.
+
+A dormant root still open at the end of the trace, without either confirmation, is **censored**: the available events do not establish whether more work would have returned later, so no fallback latency is assigned. Ending a recording and observing process exit are different events.
 
 #### Conflicts and merged roots
 
-Each state retains a separate path for every root that reaches it. When different roots meet on one state, the graph keeps all of them and marks the roots **ambiguous**, meaning the scheduler cannot identify which request owns the shared work. Later exact returns can still close their matching roots. Ambiguous completions are excluded from confident latency distributions.
+Each state retains a separate path for every root that reaches it. When different roots meet on one state, their histories through that state become **ambiguous**: the scheduler cannot identify which request owns the shared work. This uncertainty follows those histories forward. At completion, the graph checks the history selected to explain its timing and excludes the result if that history contains a conflict. An independent return can still be measured when the conflict occurred only on a side branch. Later exact returns can still close their matching roots.
 
 If an untracked external thread wakes a target `WAIT` already carrying a root, the existing root continues through the target. The waker has no state node to attach as a predecessor, so its contribution and relationship to the application request remain unknown.
 
@@ -262,6 +270,8 @@ Thread IDs and thread names are execution instances rather than code identity, s
 The diagnosis follows this route and places each thread's latency contribution beside its work. A **visit** is consecutive work on one thread along the critical path. It ends when the path moves to another thread. A return starts a new visit, so work before the handoff and after the return is accumulated separately. Preemptions, waits, and resumptions stay together while the selected path remains on the same thread. The waker responsible for ending a measured wait is retained with its blocking-stack evidence.
 
 Visits align across occurrences by their position in the ordered wake sequence used for grouping. This allows equivalent work to aggregate across different pool workers. Thread IDs illustrate the most common route; when other routes occur, the report states that the averages cover the whole group. Evidence from another worker identifies that worker explicitly. An incoming waker with no recorded preceding connection is identified separately. Round-trip completion and the fallback stopping point are labeled.
+
+For a long path with more than 32 activation/handoff boundaries, the diagnosis sums repeated visits by actual process and thread. This exposes contributors to a continuous backlog without printing hundreds of repeated steps. The complete ordered stack signature still determines grouping, and an occurrence still means one completed episode—not one visit or queued request.
 
 Before grouping, each captured address is resolved to its function and loaded image. Instruction offsets and source-line positions are removed, so two samples in the same call chain match even when they stopped at different instructions. If a frame cannot be resolved, its address is retained as the conservative identity for that frame.
 
@@ -440,6 +450,6 @@ A reader can leave a field unavailable when its source cannot provide it. The gr
 
 Stack attachment uses a small streaming interface. When an analysis pass receives a switch or wake, it returns a handle for the location where an associated stack should be stored. The reader keeps that handle while assembling and matching stack records, then delivers the frames to it. Several handles can receive a shared deferred sample. The reader also supplies capture-coverage expectations and whether a user stack was collected at the event, deferred, or has unknown timing. Raw packet formats and deferred-sampling rules are handled once in the platform decoder, shared by both passes.
 
-Each pass reads incrementally. The decoder retains pending samples and recent per-thread/per-CPU associations; it does not buffer the full trace. Frame packets are assembled in place and their buffers are transferred to the consumer. Copying is needed only when several retained boundaries share a sample. A trace-loss marker discards unfinished sample associations so frames cannot be attached across a gap.
+Readers deliver scheduler events in timestamp order and retain pending samples and per-thread/per-CPU associations. The ETL reader loads the file and sorts lightweight record offsets because its buffers are stored separately for each CPU. Other readers consume an ordered stream incrementally. Frames are transferred to the consumer, with copying when several retained boundaries share a deferred sample. A reader either rejects a recording with event loss or discards unfinished associations at the loss marker so stacks cannot cross a gap.
 
-Native readers are under `src/platform/macos/` and `src/platform/linux/`. The Linux reader uses `perf` to decode recorded event formats, unwind stacks, and resolve symbols, then passes scheduler events through the same inventory and graph algorithms. Windows can implement this interface with its own capture and symbol-resolution mechanisms; its reader remains to be implemented.
+Readers are under `src/platform/macos/`, `src/platform/linux/`, and `src/platform/windows/`. The Linux reader uses `perf` for event decoding, unwinding, and symbol resolution. The portable Windows reader decodes uncompressed 64-bit ETL records and resolves addresses using matching local PDBs. All readers feed the same inventory and graph algorithms.

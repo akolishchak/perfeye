@@ -26,14 +26,18 @@ pub fn set_priority(priority: Priority) {
 mod tests {
     use super::super::thread_cpu_time;
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn cpu_clock_advances_and_priority_can_be_restored() {
-        let before = thread_cpu_time().expect("GetThreadTimes failed");
+    fn elapsed_work_limit_and_priority_can_be_restored() {
+        assert!(
+            thread_cpu_time().is_none(),
+            "do not use coarse CPU ticks for short lab work"
+        );
         set_priority(Priority::Background);
-        crate::burn_cpu(Duration::from_millis(20), 1);
+        let before = Instant::now();
+        crate::burn_cpu(Duration::from_micros(50), 1);
         set_priority(Priority::Interactive);
-        assert!(thread_cpu_time().unwrap() >= before + Duration::from_millis(20));
+        assert!(before.elapsed() >= Duration::from_micros(50));
     }
 }

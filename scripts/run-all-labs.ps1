@@ -15,7 +15,7 @@ $failed = [System.Collections.Generic.List[string]]::new()
 $null = Start-Transcript -Path $logFile
 Push-Location $repoDir
 try {
-    & cargo build --release --target x86_64-pc-windows-msvc --target-dir (Join-Path $repoDir 'target') --bin perfscan-lab
+    & cargo build --release --target x86_64-pc-windows-msvc --target-dir (Join-Path $repoDir 'target') --bin perfscan --bin perfscan-lab
     if ($LASTEXITCODE -ne 0) { throw 'Windows lab build failed; no recordings started.' }
     $labExe = Join-Path $repoDir 'target/x86_64-pc-windows-msvc/release/perfscan-lab.exe'
     $listing = & $labExe list
@@ -28,7 +28,7 @@ try {
     foreach ($scenario in $scenarios + @('mix')) {
         try {
             & (Join-Path $PSScriptRoot 'run-lab.ps1') $scenario $Seconds
-            Write-Host "RECORDED: $scenario"
+            Write-Host "RECORDED AND ANALYZED: $scenario"
         } catch [System.Management.Automation.PipelineStoppedException] {
             throw
         } catch {
@@ -38,7 +38,7 @@ try {
     }
     Write-Host "Combined log: $logFile"
     if ($failed.Count) { throw "Failed scenarios: $($failed -join ', ')" }
-    Write-Host "Recorded all $($scenarios.Count + 1) runs."
+    Write-Host "Recorded and analyzed all $($scenarios.Count + 1) runs. Reports still need scenario-by-scenario review."
 } finally {
     Pop-Location
     $null = Stop-Transcript

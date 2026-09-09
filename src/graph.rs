@@ -74,6 +74,7 @@ struct Predecessor {
 struct PathInfo {
     score_before_ns: u64,
     root: usize,
+    ambiguous: bool,
     predecessor: Option<Predecessor>,
 }
 
@@ -115,6 +116,7 @@ impl Node {
 struct Candidate {
     score_ns: u64,
     root: usize,
+    ambiguous: bool,
     predecessor: Predecessor,
 }
 
@@ -133,6 +135,7 @@ struct ClientRoot {
     client_thread_id: u64,
     client_process_id: i32,
     client_waiting: bool,
+    // Conflicts seen while open. Completed results use their selected path.
     ambiguous: bool,
     completed: bool,
     fallback_completed: bool,
@@ -245,6 +248,7 @@ pub struct GraphBuilder {
     total_cpu_work_ns: u64,
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
+    target_exited: bool,
     pub target_wait_events: u64,
     pub target_block_events: u64,
     pub target_runnable_events: u64,
@@ -294,6 +298,7 @@ impl GraphBuilder {
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
             dependency_cpu_work_ns: 0,
+            target_exited: false,
             target_wait_events: 0,
             target_block_events: 0,
             target_runnable_events: 0,
@@ -336,6 +341,7 @@ impl GraphBuilder {
                     .score_before_ns
                     .saturating_add(until_ns.saturating_sub(node.start_ns)),
                 root: path.root,
+                ambiguous: path.ambiguous,
                 predecessor: Predecessor {
                     node: node_id,
                     until_ns,
@@ -495,6 +501,7 @@ impl GraphBuilder {
         Some(PathInfo {
             score_before_ns: 0,
             root,
+            ambiguous: false,
             predecessor: None,
         })
     }
@@ -505,7 +512,12 @@ impl GraphBuilder {
         }
     }
 
-    fn choose_candidates(&mut self, left: Vec<Candidate>, right: Vec<Candidate>) -> Vec<Candidate> {
+    fn choose_candidates(
+        &mut self,
+        left: Vec<Candidate>,
+        right: Vec<Candidate>,
+        reaches_target: bool,
+    ) -> Vec<Candidate> {
         let mut by_root: HashMap<usize, Candidate> = HashMap::new();
         for candidate in left.into_iter().chain(right) {
             let entry = by_root
@@ -516,8 +528,14 @@ impl GraphBuilder {
             }
         }
         if by_root.len() > 1 {
-            for &root in by_root.keys() {
-                self.roots[root].ambiguous = true;
+            // An external side branch cannot invalidate target latency unless
+            // its merged history returns to the target. Retain both paths so
+            // that return still exposes the conflict when it actually happens.
+            for candidate in by_root.values_mut() {
+                candidate.ambiguous = true;
+                if reaches_target {
+                    self.roots[candidate.root].ambiguous = true;
+                }
             }
             self.integrity.root_merges += 1;
         }
@@ -530,6 +548,7 @@ impl GraphBuilder {
         PathInfo {
             score_before_ns: candidate.score_ns,
             root: candidate.root,
+            ambiguous: candidate.ambiguous,
             predecessor: Some(candidate.predecessor),
         }
     }
@@ -554,7 +573,7 @@ impl GraphBuilder {
             client_run_ns: resumed.then_some(at_ns),
             client_thread_id,
             client_process_id: root.client_process_id,
-            ambiguous: root.ambiguous,
+            ambiguous: candidate.ambiguous,
             activation_wake_site: root.activation_wake_site,
             completion_wake_site,
             terminal: Some(PathEnd {
@@ -589,7 +608,10 @@ impl GraphBuilder {
                 end_ns: at_ns,
                 client_thread_id: state.client_thread_id,
                 client_process_id: state.client_process_id,
-                ambiguous: state.ambiguous,
+                ambiguous: state
+                    .target_terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.ambiguous),
                 activation_wake_site: state.activation_wake_site,
                 terminal: state.target_terminal.as_ref().map(|candidate| PathEnd {
                     score_ns: candidate.score_ns,
@@ -821,8 +843,11 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let external_target_wake =
-            normal_wake && episode_boundary && self.is_target(wakee) && !self.is_target(waker);
+        let external_target_wake = normal_wake
+            && episode_boundary
+            && reason != Some(WakeReason::ThreadExit)
+            && self.is_target(wakee)
+            && !self.is_target(waker);
         let next_request_from_same_client = external_target_wake
             && wake_candidates.is_empty()
             && continuation.iter().any(|candidate| {
@@ -848,7 +873,7 @@ impl GraphBuilder {
             && wake_candidates.is_empty()
             && (continuation.is_empty() || next_request_from_same_client);
         let mut chosen: Vec<_> = self
-            .choose_candidates(continuation, wake_candidates)
+            .choose_candidates(continuation, wake_candidates, self.is_target(wakee))
             .into_iter()
             .map(Self::path_from)
             .collect();
@@ -864,7 +889,8 @@ impl GraphBuilder {
             chosen.push(path);
         }
         if inherited_roots > 0 && chosen.len() > inherited_roots {
-            for path in &chosen {
+            for path in &mut chosen {
+                path.ambiguous = true;
                 self.roots[path.root].ambiguous = true;
             }
             self.integrity.root_merges += 1;
@@ -953,7 +979,20 @@ impl GraphBuilder {
     }
 
     pub fn ambiguous_root_count(&self) -> usize {
-        self.roots.iter().filter(|root| root.ambiguous).count()
+        self.round_trips
+            .iter()
+            .filter(|trip| trip.ambiguous)
+            .count()
+            + self
+                .fallback_bursts
+                .iter()
+                .filter(|burst| burst.ambiguous)
+                .count()
+            + self
+                .roots
+                .iter()
+                .filter(|root| root.ambiguous && !root.completed && !root.fallback_completed)
+                .count()
     }
 
     pub fn critical_path(&self, trip: &RoundTrip) -> Vec<PathSegment> {
@@ -1077,8 +1116,24 @@ impl EventConsumer for GraphBuilder {
     type StackTarget = StackTarget;
 
     fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
+        if self.target_exited {
+            return Ok(None);
+        }
         self.last_timestamp_ns = self.last_timestamp_ns.max(event.timestamp_ns);
         let target = match event.kind {
+            EventKind::ProcessExit if event.process_id == self.target_pid => {
+                for root in 0..self.roots.len() {
+                    if let Some(end_ns) = self.roots[root]
+                        .target_terminal
+                        .as_ref()
+                        .map(|terminal| terminal.predecessor.until_ns)
+                    {
+                        self.close_root(root, end_ns, true);
+                    }
+                }
+                self.target_exited = true;
+                None
+            }
             EventKind::Lost => {
                 self.integrity.loss_markers += 1;
                 None
@@ -1860,6 +1915,59 @@ mod tests {
     }
 
     #[test]
+    fn external_merge_only_invalidates_roots_if_it_returns_to_target() {
+        let threads = [(10, 1), (11, 1), (20, 2), (21, 3), (30, 4)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: format!("p{pid}"),
+                    },
+                )
+            })
+            .collect();
+        for returns in [false, true] {
+            let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+            for e in [
+                wake(1, 20, 10),
+                switch_with_reason(2, 20, 10, RunEnd::Blocked),
+                wake(3, 10, 30),
+                switch_with_reason(4, 10, 30, RunEnd::Blocked),
+                switch_with_reason(5, 30, 21, RunEnd::Blocked),
+                wake(6, 21, 11),
+                switch_with_reason(7, 21, 11, RunEnd::Blocked),
+                wake(8, 11, 30),
+            ] {
+                graph.event(e).unwrap();
+            }
+            assert_eq!(graph.ambiguous_root_count(), 0);
+            if returns {
+                graph
+                    .event(switch_with_reason(9, 11, 30, RunEnd::Blocked))
+                    .unwrap();
+                graph.event(wake(10, 30, 10)).unwrap();
+                assert_eq!(graph.ambiguous_root_count(), 2);
+            } else {
+                // Target A resumes independently, then returns to its caller.
+                graph.event(wake(9, 40, 10)).unwrap();
+                graph
+                    .event(switch_with_reason(10, 11, 10, RunEnd::Blocked))
+                    .unwrap();
+                graph.event(wake(11, 10, 20)).unwrap();
+                graph.event(wake(12, 40, 11)).unwrap();
+                graph
+                    .event(switch_with_reason(13, 10, 11, RunEnd::Blocked))
+                    .unwrap();
+                graph.event(wake(14, 11, 21)).unwrap();
+                assert_eq!(graph.confident_round_trips().count(), 2);
+                assert_eq!(graph.ambiguous_root_count(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn preserves_both_roots_after_a_shared_worker_merge() {
         let threads = HashMap::from([
             (
@@ -1931,5 +2039,39 @@ mod tests {
                 .iter()
                 .all(|trip| !graph.critical_path(trip).is_empty())
         );
+    }
+
+    #[test]
+    fn waking_another_request_does_not_taint_the_senders_separate_return() {
+        let threads = [(10, 1), (11, 1), (20, 2), (21, 3)]
+            .into_iter()
+            .map(|(tid, pid)| {
+                (
+                    tid,
+                    ThreadInfo {
+                        process_id: pid,
+                        process_name: format!("p{pid}"),
+                    },
+                )
+            })
+            .collect();
+        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+        for e in [
+            wake(1, 20, 10),
+            switch_with_reason(2, 20, 10, RunEnd::Blocked),
+            wake(3, 21, 11),
+            switch_with_reason(4, 21, 11, RunEnd::Blocked),
+            switch_with_reason(5, 11, 30, RunEnd::Blocked),
+            wake(6, 10, 11), // A releases a lock awaited by B.
+            wake(7, 10, 20), // A's own return did not pass through the conflict.
+            switch_with_reason(8, 10, 11, RunEnd::Blocked),
+            wake(9, 11, 21),
+        ] {
+            graph.event(e).unwrap();
+        }
+        assert_eq!(graph.round_trips.len(), 2);
+        assert!(!graph.round_trips[0].ambiguous);
+        assert!(graph.round_trips[1].ambiguous);
+        assert_eq!(graph.ambiguous_root_count(), 1);
     }
 }
