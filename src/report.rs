@@ -1406,6 +1406,14 @@ fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
         .map(|(_, route)| route)
 }
 
+fn total_and_average(total_ns: u64, count: usize) -> String {
+    format!(
+        "{} total ({} per occurrence)",
+        format_duration(total_ns),
+        format_duration(total_ns / count.max(1) as u64),
+    )
+}
+
 fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
     let parts: Vec<_> = [StateKind::Run, StateKind::Ready, StateKind::Wait]
         .into_iter()
@@ -1419,7 +1427,7 @@ fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
                     } else {
                         kind.label()
                     },
-                    format_duration(work.times.get(kind) / count.max(1) as u64)
+                    total_and_average(work.times.get(kind), count)
                 ),
                 state_color(kind),
             )
@@ -1488,7 +1496,7 @@ fn print_latency_diagnoses(
                 );
             }
             println!(
-                "      Long path: repeated visits are summed by thread; times are averages per occurrence."
+                "      Long path: repeated visits are summed by thread; times show totals and per-occurrence averages."
             );
             let mut ranked = expanded_visits(pattern);
             ranked.sort_by_key(|&i| std::cmp::Reverse(pattern.visits[i].times.total_ns()));
@@ -1511,7 +1519,10 @@ fn print_latency_diagnoses(
         }
         println!(
             "      {}",
-            color("Step contributions are averages per occurrence.", DIM)
+            color(
+                "Step contributions show totals and per-occurrence averages.",
+                DIM
+            )
         );
         if route.count != pattern.count {
             println!(
@@ -1669,12 +1680,9 @@ fn print_visit_evidence(
                 }
             } else {
                 println!(
-                    "        {} at this site: {} per occurrence",
+                    "        {} at this site: {}",
                     color("WAIT", WAIT),
-                    color(
-                        format_duration(contributor.total_ns / count.max(1) as u64),
-                        WAIT
-                    )
+                    color(total_and_average(contributor.total_ns, count), WAIT)
                 );
                 if let Some(stack) = contributor.stack_node {
                     print_action_stack(graph, stack, resolved);
@@ -1743,7 +1751,7 @@ fn print_scheduling_competition(
     count: usize,
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
-    let average = |ns| format_duration(ns / count.max(1) as u64);
+    let both = |ns| total_and_average(ns, count);
     let analysis = scheduling_analysis(inventory, &ready_inputs(pattern));
     let direct = ranked_direct_threads(&analysis);
     if !direct.is_empty() {
@@ -1754,18 +1762,18 @@ fn print_scheduling_competition(
             .sum();
         if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
             println!(
-                "        {} direct displacement {} per occurrence; {} observed preemption(s)",
+                "        {} direct displacement {}; {} observed preemption(s)",
                 color("READY:", READY),
-                color(average(direct_ns), READY),
+                color(both(direct_ns), READY),
                 direct_preemptions,
             );
             for (&thread_id, evidence) in direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT) {
                 println!(
-                    "          thread: {} (pid {}), tid {} — {} per occurrence immediately after displacement; {} preemption(s)",
+                    "          thread: {} (pid {}), tid {} — {} immediately after displacement; {} preemption(s)",
                     graph.process_name(evidence.process_id),
                     evidence.process_id,
                     thread_id,
-                    average(evidence.direct_ns),
+                    both(evidence.direct_ns),
                     evidence.direct_preemptions,
                 );
                 if let Some(site) = top_stack(&evidence.direct_stacks) {
@@ -1789,10 +1797,10 @@ fn print_scheduling_competition(
         return;
     }
     println!(
-        "        {} all observed CPUs busy during {} of {} per occurrence",
+        "        {} all observed CPUs busy during {} of {}",
         color("READY:", READY),
-        color(average(analysis.saturated_ready_ns), READY),
-        average(pattern.times.ready_ns),
+        color(both(analysis.saturated_ready_ns), READY),
+        both(pattern.times.ready_ns),
     );
     if analysis.saturated_ready_ns > 0 {
         for (process_id, _, thread_count) in material_saturated_processes(&analysis) {
@@ -1811,9 +1819,9 @@ fn print_scheduling_competition(
                 .collect();
             for (thread_id, evidence) in threads {
                 println!(
-                    "            tid {} — {} CPU per occurrence during saturation",
+                    "            tid {} — {} CPU during saturation",
                     thread_id,
-                    average(evidence.saturated_cpu_ns),
+                    both(evidence.saturated_cpu_ns),
                 );
             }
             if let Some((_, site)) = top_saturated_site_for_process(&analysis, process_id) {
@@ -1846,9 +1854,9 @@ fn print_scheduling_competition(
         .saturating_sub(analysis.saturated_ready_ns);
     if unexplained_ns > 0 {
         println!(
-            "        {} {} per occurrence with at least one observed CPU idle; cause not established",
+            "        {} {} with at least one observed CPU idle; cause not established",
             color("READY:", READY),
-            color(average(unexplained_ns), READY),
+            color(both(unexplained_ns), READY),
         );
     }
 }
@@ -2707,8 +2715,8 @@ mod tests {
             visit_summary(&group.visits[1], group.count, group.total_span_ns).starts_with(
                 &format!(
                     "{} + {}",
-                    color("CPU 8 ns", CPU),
-                    color("READY 4 ns", READY)
+                    color("CPU 16 ns total (8 ns per occurrence)", CPU),
+                    color("READY 8 ns total (4 ns per occurrence)", READY)
                 )
             )
         );

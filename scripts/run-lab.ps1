@@ -28,6 +28,7 @@ $labErrors = Join-Path $runDir "$Preset.stderr.txt"
 $recordLog = Join-Path $runDir "$Preset.record.txt"
 $traceFile = Join-Path $runDir "$Preset.etl"
 $reportFile = Join-Path $runDir "$Preset.report.txt"
+$renderedReport = Join-Path $runDir ".$Preset.report.ansi.txt"
 $analysisErrors = Join-Path $runDir "$Preset.analysis-errors.txt"
 $previousStart = $env:PERFSCAN_LAB_START_FILE
 
@@ -111,14 +112,25 @@ try {
     Get-Content -LiteralPath $labErrors | ForEach-Object { Write-Host $_ }
     if ($lab.ExitCode -ne 0) { throw "Lab failed (exit $($lab.ExitCode)); the recording was saved for inspection." }
     Write-Host "Analyzing target pid $($lab.Id)..."
-    $analysis = Start-Process -FilePath $analyzer -ArgumentList @('analyze', "`"$traceFile`"", '--pid', "$($lab.Id)") `
-        -PassThru -NoNewWindow -RedirectStandardOutput $reportFile -RedirectStandardError $analysisErrors
+    $previousColor = $env:CLICOLOR_FORCE
+    $env:CLICOLOR_FORCE = '1'
+    try {
+        $analysis = Start-Process -FilePath $analyzer -ArgumentList @('analyze', "`"$traceFile`"", '--pid', "$($lab.Id)") `
+            -PassThru -NoNewWindow -RedirectStandardOutput $renderedReport -RedirectStandardError $analysisErrors
+    } finally {
+        $env:CLICOLOR_FORCE = $previousColor
+    }
     $null = $analysis.Handle
     $analysis.WaitForExit()
     $analysisStatus = $analysis.ExitCode
     $analysis.Dispose()
     $analysis = $null
-    Get-Content -LiteralPath $reportFile -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+    $rendered = [string](Get-Content -LiteralPath $renderedReport -Raw -Encoding UTF8)
+    Write-Host -NoNewline $rendered
+    $ansi = ([regex]::Escape([string][char]27)) + '\[[0-9;]*m'
+    [regex]::Replace($rendered, $ansi, '') |
+        Set-Content -LiteralPath $reportFile -Encoding UTF8 -NoNewline
+    Remove-Item -LiteralPath $renderedReport -Force
     Get-Content -LiteralPath $analysisErrors -Encoding UTF8 | ForEach-Object { Write-Host $_ }
     if ($analysisStatus -ne 0) { throw "Analysis failed (exit $analysisStatus); see $analysisErrors" }
     Write-Host "Capture saved: $runDir"
@@ -142,6 +154,7 @@ try {
         $lab.Dispose()
     }
     if (Test-Path -LiteralPath $startFile) { Remove-Item -LiteralPath $startFile -Force }
+    if (Test-Path -LiteralPath $renderedReport) { Remove-Item -LiteralPath $renderedReport -Force }
     $env:PERFSCAN_LAB_START_FILE = $previousStart
     Pop-Location
 }

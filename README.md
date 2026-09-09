@@ -33,7 +33,7 @@ The [Windows reader and capture instructions](docs/windows.md) describe the expe
 
 `--from` selects an explicit analysis start time. CPU totals and idle intervals are clipped to that window; full-file metadata and integrity checks are retained. Choose a boundary before the activity you want to follow: starting in the middle of a dependency can make its return look like a new activation. This option controls the analysis window; it does not automatically recognize initialization or application requests.
 
-Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe.
+Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe. The Windows launcher keeps its saved report plain and colorizes the copy displayed in PowerShell.
 
 ## Scheduler information used by perfscan
 
@@ -298,7 +298,7 @@ Confident round trips and confident fallback completions enter one ranking. Sele
 
 Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected by default; a different `--top` value changes that limit.
 
-Each critical-path segment contributes once to its visit's CPU, scheduling, or wait time. A segment ending at a wake remains clipped at that timestamp. Visit times sum to the group's critical duration; dividing each by the group's occurrence count produces the average contribution shown beside each step. Percentages use the whole path's latency as their denominator. Display rounding can produce a small difference between the sum of printed values and the printed average.
+Each critical-path segment contributes once to its visit's CPU, scheduling, or wait time. A segment ending at a wake remains clipped at that timestamp. Each contribution shows its total across the group and its average per occurrence. Visit totals sum to the group's total critical duration; per-occurrence averages sum to its average latency. Percentages use the whole path's latency as their denominator. Display rounding can produce small differences in the printed sums.
 
 Stack and scheduling evidence appears directly beneath the visits responsible for most of the latency. The largest visit is expanded, along with visits contributing at least 20% of the group's latency. The remaining visits retain their timing breakdown. Within an expanded visit, the largest state contribution and other states contributing at least 20% of that visit are examined. Their contributors are aggregated as follows:
 
