@@ -9,10 +9,29 @@ use crate::event::{
 };
 use raw::{Trace, bytes, u32_at, u64_at, utf8, utf16};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
-pub use symbols::symbolicate_trace;
+#[derive(PartialEq)]
+struct TraceKey(PathBuf, u64, SystemTime);
+
+impl TraceKey {
+    fn read(path: &Path) -> Result<Self, String> {
+        let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
+        Ok(Self(
+            fs::canonicalize(path).map_err(|e| e.to_string())?,
+            metadata.len(),
+            metadata.modified().map_err(|e| e.to_string())?,
+        ))
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<Option<(TraceKey, Trace)>> = const { RefCell::new(None) };
+}
 
 #[derive(Default)]
 struct Metadata {
@@ -115,7 +134,40 @@ fn run_end(state: u8, wait_reason: u8) -> RunEnd {
 }
 
 pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(), String> {
-    read(&Trace::open(path)?, consumer)
+    let key = TraceKey::read(path)?;
+    if let Some(result) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, trace)| read(trace, consumer))
+    }) {
+        return result;
+    }
+    let trace = Trace::open(path)?;
+    read(&trace, consumer)?;
+    CACHE.with(|cache| *cache.borrow_mut() = Some((key, trace)));
+    Ok(())
+}
+
+pub fn symbolicate_trace(
+    path: &Path,
+    requests: &[crate::reader::SymbolRequest],
+) -> Result<Vec<Option<String>>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = TraceKey::read(path)?;
+    if let Some(result) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, trace)| symbols::symbolicate_trace(path, trace, requests))
+    }) {
+        return result;
+    }
+    symbols::symbolicate_trace(path, &Trace::open(path)?, requests)
 }
 
 fn read<C: EventConsumer>(trace: &Trace, consumer: &mut C) -> Result<(), String> {

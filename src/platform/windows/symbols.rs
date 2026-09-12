@@ -224,14 +224,15 @@ fn images(trace: &Trace) -> Result<Vec<Image>, String> {
     Ok(images)
 }
 
-pub fn symbolicate_trace(
+pub(super) fn symbolicate_trace(
     path: &Path,
+    trace: &Trace,
     requests: &[SymbolRequest],
 ) -> Result<Vec<Option<String>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
-    let images = images(&Trace::open(path)?)?;
+    let images = images(trace)?;
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut roots = vec![directory.to_owned(), directory.join("symbols")];
     if let Some(value) = std::env::var_os("PERFSCAN_SYMBOL_PATH") {
