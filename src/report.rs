@@ -11,7 +11,7 @@ const REPORTED_FRAME_COUNT: usize = 8;
 const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
 const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
-const COMPACT_FRAME_COUNT: usize = 4;
+const COMPACT_FRAME_COUNT: usize = 7;
 
 const BOLD: &str = "1";
 const DIM: &str = "2";
@@ -725,12 +725,7 @@ fn print_target_cpu_usage(
             "  {} {} — {} total CPU",
             color(format_args!("#{:<2}", rank + 1), BOLD),
             color(
-                format_args!(
-                    "{} (pid {}), tid {}",
-                    graph.process_name(thread.process_id),
-                    thread.process_id,
-                    thread.thread_id
-                ),
+                thread_label(inventory, graph, thread.process_id, thread.thread_id),
                 THREAD,
             ),
             color(format_duration(thread.cpu_ns), CPU),
@@ -2994,7 +2989,7 @@ mod tests {
         ]
         .map(Some);
         assert_eq!(compact_frame_indices(&frames, true), [0, 1, 6, 7]);
-        assert_eq!(compact_frame_indices(&frames, false), [0, 1, 2, 3]);
+        assert_eq!(compact_frame_indices(&frames, false), [0, 1, 2, 3, 4, 5, 6]);
         for kernel in [false, true] {
             assert!(compact_frame_indices(&[], kernel).is_empty());
             for count in 1..=4 {

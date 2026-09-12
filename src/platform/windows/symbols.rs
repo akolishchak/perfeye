@@ -13,7 +13,7 @@ use std::{
     ffi::{OsStr, c_void},
     os::windows::ffi::OsStrExt,
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -29,6 +29,10 @@ struct PdbId {
     age: u32,
     name: String,
 }
+
+#[cfg(windows)]
+static UNAVAILABLE_PDBS: LazyLock<Mutex<HashSet<PdbId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl PdbId {
     fn key(&self) -> String {
@@ -75,7 +79,10 @@ fn basename(value: &str) -> &str {
 }
 
 fn is_etw_capture_frame(name: &str) -> bool {
-    matches!(name, "EtwpTraceStackWalk" | "EtwpLogKernelEvent")
+    matches!(
+        name,
+        "EtwpTraceStackWalk" | "EtwpLogKernelEvent" | "EtwTraceReadyThread"
+    )
 }
 
 #[cfg(windows)]
@@ -94,6 +101,13 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
     let _guard = DOWNLOADS
         .lock()
         .map_err(|_| "symbol download lock was poisoned".to_owned())?;
+    if UNAVAILABLE_PDBS
+        .lock()
+        .map_err(|_| "unavailable-symbol cache lock was poisoned".to_owned())?
+        .contains(id)
+    {
+        return Ok(None);
+    }
     let key = id.key();
     let target = cache.join(&id.name).join(&key).join(&id.name);
     if target.is_file() {
@@ -144,6 +158,10 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
     }
     let _ = std::fs::remove_file(&temporary);
     eprintln!("perfscan: Microsoft symbols unavailable for {}", id.name);
+    UNAVAILABLE_PDBS
+        .lock()
+        .map_err(|_| "unavailable-symbol cache lock was poisoned".to_owned())?
+        .insert(id.clone());
     Ok(None)
 }
 
@@ -444,14 +462,20 @@ mod tests {
 
     #[test]
     fn etw_capture_frames_are_hidden() {
-        let symbols = Symbols {
-            functions: vec![Function {
-                start: 100,
-                end: 200,
-                name: "EtwpTraceStackWalk".into(),
-            }],
-            lines: Vec::new(),
-        };
-        assert_eq!(symbols.resolve(115, "ntoskrnl.exe").as_deref(), Some(""));
+        for name in [
+            "EtwpTraceStackWalk",
+            "EtwpLogKernelEvent",
+            "EtwTraceReadyThread",
+        ] {
+            let symbols = Symbols {
+                functions: vec![Function {
+                    start: 100,
+                    end: 200,
+                    name: name.into(),
+                }],
+                lines: Vec::new(),
+            };
+            assert_eq!(symbols.resolve(115, "ntoskrnl.exe").as_deref(), Some(""));
+        }
     }
 }
