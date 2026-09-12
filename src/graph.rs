@@ -1,6 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 pub use crate::event::RunEnd;
 use crate::event::{
@@ -52,18 +50,6 @@ pub struct WakeSite {
     pub user_stack_timing: Option<StackTiming>,
 }
 
-impl WakeSite {
-    pub fn stack_signature(&self) -> Option<u64> {
-        if !self.user_stack.is_empty() {
-            Some(stack_hash(b'U', &self.user_stack))
-        } else if !self.kernel_stack.is_empty() {
-            Some(stack_hash(b'K', &self.kernel_stack))
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Predecessor {
     node: usize,
@@ -72,6 +58,7 @@ struct Predecessor {
 
 #[derive(Clone, Debug)]
 struct PathInfo {
+    // Longest path for this request up to the start of the containing node.
     score_before_ns: u64,
     root: usize,
     ambiguous: bool,
@@ -100,20 +87,11 @@ impl Node {
     pub fn duration_ns(&self) -> Option<u64> {
         self.end_ns.map(|end| end.saturating_sub(self.start_ns))
     }
-
-    pub fn stack_signature(&self) -> Option<u64> {
-        if !self.user_stack.is_empty() {
-            Some(stack_hash(b'U', &self.user_stack))
-        } else if !self.kernel_stack.is_empty() {
-            Some(stack_hash(b'K', &self.kernel_stack))
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 struct Candidate {
+    // A PathInfo advanced through its node up to the current event.
     score_ns: u64,
     root: usize,
     ambiguous: bool,
@@ -140,6 +118,7 @@ struct ClientRoot {
     completed: bool,
     fallback_completed: bool,
     open: bool,
+    // Target RUN/READY nodes currently carrying this request.
     target_active_count: usize,
     target_dormant_since_ns: Option<u64>,
     target_terminal: Option<Candidate>,
@@ -416,12 +395,20 @@ impl GraphBuilder {
         at_ns: u64,
         cpu_id: Option<u32>,
         explicit_paths: Option<Vec<PathInfo>>,
-    ) -> (Option<usize>, usize, Vec<Candidate>) {
+    ) -> (Option<usize>, usize) {
+        // Close the thread's current state and carry its live request paths
+        // into the new state unless a wake supplied explicit paths.
         let previous = self.active_by_thread.remove(&thread_id);
-        let candidates = previous
-            .map(|id| self.candidates(id, at_ns))
-            .unwrap_or_default();
-        if previous.is_some_and(|id| self.nodes[id].process_id == self.target_pid) {
+        let previous_is_target =
+            previous.is_some_and(|id| self.nodes[id].process_id == self.target_pid);
+        let candidates = if explicit_paths.is_none() || previous_is_target {
+            previous
+                .map(|id| self.candidates(id, at_ns))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if previous_is_target {
             for candidate in &candidates {
                 let terminal = &mut self.roots[candidate.root].target_terminal;
                 if terminal
@@ -437,8 +424,14 @@ impl GraphBuilder {
                 && matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready)
             {
                 for path in &self.nodes[id].paths {
-                    self.roots[path.root].target_active_count =
-                        self.roots[path.root].target_active_count.saturating_sub(1);
+                    let root = &mut self.roots[path.root];
+                    root.target_active_count = root.target_active_count.saturating_sub(1);
+                    if root.open
+                        && root.target_active_count == 0
+                        && root.target_dormant_since_ns.is_none()
+                    {
+                        root.target_dormant_since_ns = Some(at_ns);
+                    }
                 }
             }
             self.finish_node(id, at_ns);
@@ -446,7 +439,7 @@ impl GraphBuilder {
 
         let paths = match explicit_paths {
             Some(paths) => paths,
-            None => candidates.iter().cloned().map(Self::path_from).collect(),
+            None => candidates.into_iter().map(Self::path_from).collect(),
         };
         let node = self.new_node(thread_id, kind, at_ns, cpu_id, paths);
         if let Some(previous) = previous {
@@ -457,7 +450,7 @@ impl GraphBuilder {
                 kind: EdgeKind::Continuation,
             });
         }
-        (previous, node, candidates)
+        (previous, node)
     }
 
     fn start_root(
@@ -514,17 +507,24 @@ impl GraphBuilder {
 
     fn choose_candidates(
         &mut self,
-        left: Vec<Candidate>,
+        mut left: Vec<Candidate>,
         right: Vec<Candidate>,
         reaches_target: bool,
     ) -> Vec<Candidate> {
+        if left.len() + right.len() <= 1 {
+            left.extend(right);
+            return left;
+        }
         let mut by_root: HashMap<usize, Candidate> = HashMap::new();
         for candidate in left.into_iter().chain(right) {
-            let entry = by_root
-                .entry(candidate.root)
-                .or_insert_with(|| candidate.clone());
-            if candidate.score_ns >= entry.score_ns {
-                *entry = candidate;
+            match by_root.entry(candidate.root) {
+                Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                Entry::Occupied(mut entry) if candidate.score_ns >= entry.get().score_ns => {
+                    entry.insert(candidate);
+                }
+                Entry::Occupied(_) => {}
             }
         }
         if by_root.len() > 1 {
@@ -677,6 +677,56 @@ impl GraphBuilder {
         }
     }
 
+    fn complete_client_returns(
+        &mut self,
+        wakee: u64,
+        waker: u64,
+        at_ns: u64,
+        episode_boundary: bool,
+        wake_site: Option<usize>,
+        candidates: &mut Vec<Candidate>,
+    ) -> bool {
+        if !self.is_target(waker) || !episode_boundary {
+            return false;
+        }
+        let returns: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| self.roots[candidate.root].client_thread_id == wakee)
+            .cloned()
+            .collect();
+        if returns.is_empty() {
+            return false;
+        }
+        let wake_site = wake_site.expect("a tracked ordinary wake has a stack site");
+        for candidate in returns {
+            self.complete_round_trip(candidate, at_ns, false, wake_site);
+        }
+        candidates.retain(|candidate| self.roots[candidate.root].open);
+        true
+    }
+
+    fn close_dormant_request(
+        &mut self,
+        client_thread_id: u64,
+        candidates: &mut Vec<Candidate>,
+    ) -> bool {
+        let roots: Vec<_> = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let root = &self.roots[candidate.root];
+                (root.client_thread_id == client_thread_id)
+                    .then_some((candidate.root, root.target_dormant_since_ns?))
+            })
+            .collect();
+        for &(root, end_ns) in &roots {
+            self.close_root(root, end_ns, true);
+        }
+        if !roots.is_empty() {
+            candidates.retain(|candidate| self.roots[candidate.root].open);
+        }
+        !roots.is_empty()
+    }
+
     fn add_wake_edge(&mut self, from: usize, to: usize, at_ns: u64, wake_site: usize) {
         if self.nodes[from].process_id == self.nodes[to].process_id {
             self.internal_wakes += 1;
@@ -745,7 +795,7 @@ impl GraphBuilder {
             } else {
                 StateKind::Ready
             };
-            let (previous, _, _) = self.transition(outgoing, next_kind, at_ns, None, None);
+            let (previous, _) = self.transition(outgoing, next_kind, at_ns, None, None);
             if let Some(previous) = previous {
                 if self.nodes[previous].kind != StateKind::Run {
                     self.integrity.unexpected_state_transitions += 1;
@@ -759,16 +809,14 @@ impl GraphBuilder {
         }
 
         if self.is_tracked(incoming) {
-            let (previous, incoming_run, _) =
+            let (previous, _) =
                 self.transition(incoming, StateKind::Run, at_ns, Some(event.cpu_id), None);
             if let Some(previous) = previous
                 && self.nodes[previous].kind != StateKind::Ready
             {
                 self.integrity.implicit_ready_switches += 1;
             }
-            let _ = incoming_run;
         }
-        self.update_dormant_roots(at_ns);
         stack_target
     }
 
@@ -780,7 +828,7 @@ impl GraphBuilder {
         reason: Option<WakeReason>,
     ) -> Option<StackTarget> {
         let at_ns = event.timestamp_ns;
-        let normal_wake = waker.is_some();
+        let has_waker = waker.is_some();
         let waker = waker.unwrap_or(event.thread_id);
         if self.is_target(wakee) {
             self.target_runnable_events += 1;
@@ -788,37 +836,28 @@ impl GraphBuilder {
                 self.integrity.target_timer_expirations += 1;
             }
         }
-        let wake_site = self.begin_wake_stack(wakee, waker, normal_wake);
-        let waker_node = normal_wake
-            .then(|| self.active_by_thread.get(&waker).copied())
-            .flatten();
+        let wake_site = self.begin_wake_stack(wakee, waker, has_waker);
+        let waker_node = if has_waker {
+            self.active_by_thread.get(&waker).copied()
+        } else {
+            None
+        };
         let mut wake_candidates = waker_node
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
         let episode_boundary = reason != Some(WakeReason::ConditionRecheck);
-        let return_candidates: Vec<_> = if self.is_target(waker) && episode_boundary {
-            wake_candidates
-                .iter()
-                .filter(|candidate| self.roots[candidate.root].client_thread_id == wakee)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !return_candidates.is_empty() {
-            for candidate in return_candidates {
-                self.complete_round_trip(
-                    candidate,
-                    at_ns,
-                    false,
-                    wake_site.expect("a tracked ordinary wake has a stack site"),
-                );
-            }
-            wake_candidates.retain(|candidate| self.roots[candidate.root].open);
-            if wake_candidates.is_empty() && !self.is_tracked(wakee) {
-                self.integrity.cross_process_wakes += 1;
-                return wake_site.map(StackTarget::Wake);
-            }
+        if self.complete_client_returns(
+            wakee,
+            waker,
+            at_ns,
+            episode_boundary,
+            wake_site,
+            &mut wake_candidates,
+        ) && wake_candidates.is_empty()
+            && !self.is_tracked(wakee)
+        {
+            self.integrity.cross_process_wakes += 1;
+            return wake_site.map(StackTarget::Wake);
         }
 
         // The initiating caller bounds this request; it is not its descendant.
@@ -843,31 +882,14 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
-        let external_target_wake = normal_wake
+        let external_target_wake = has_waker
             && episode_boundary
             && reason != Some(WakeReason::ThreadExit)
             && self.is_target(wakee)
             && !self.is_target(waker);
         let next_request_from_same_client = external_target_wake
             && wake_candidates.is_empty()
-            && continuation.iter().any(|candidate| {
-                let root = &self.roots[candidate.root];
-                root.client_thread_id == waker && root.target_dormant_since_ns.is_some()
-            });
-        if next_request_from_same_client {
-            let previous_roots: Vec<_> = continuation
-                .iter()
-                .filter_map(|candidate| {
-                    let root = &self.roots[candidate.root];
-                    (root.client_thread_id == waker)
-                        .then_some((candidate.root, root.target_dormant_since_ns?))
-                })
-                .collect();
-            for (root, end_ns) in previous_roots {
-                self.close_root(root, end_ns, true);
-            }
-            continuation.retain(|candidate| self.roots[candidate.root].open);
-        }
+            && self.close_dormant_request(waker, &mut continuation);
 
         let start_client_root = external_target_wake
             && wake_candidates.is_empty()
@@ -902,8 +924,7 @@ impl GraphBuilder {
             self.dependency_threads.insert(wakee);
         }
 
-        let (previous, ready, _) =
-            self.transition(wakee, StateKind::Ready, at_ns, None, Some(chosen));
+        let (previous, ready) = self.transition(wakee, StateKind::Ready, at_ns, None, Some(chosen));
         if let Some(site) = wake_site {
             self.wake_site_by_ready.insert(ready, site);
         }
@@ -922,7 +943,6 @@ impl GraphBuilder {
                 wake_site.expect("a tracked ordinary wake has a stack site"),
             );
         }
-        self.update_dormant_roots(at_ns);
         wake_site.map(StackTarget::Wake)
     }
 
@@ -1047,68 +1067,6 @@ impl GraphBuilder {
 
     pub fn fallback_critical_path_ns(&self, burst: &FallbackBurst) -> Option<u64> {
         burst.terminal.as_ref().map(|end| end.score_ns)
-    }
-
-    pub fn write_dot(&self, path: &Path) -> Result<(), String> {
-        let mut dot = String::from(
-            "digraph scheduler {\n  rankdir=LR;\n  node [shape=box,fontname=Menlo,fontsize=9];\n",
-        );
-        for node in &self.nodes {
-            let end = node.end_ns.unwrap_or(self.last_timestamp_ns);
-            let duration = end.saturating_sub(node.start_ns);
-            let color = match node.kind {
-                StateKind::Run => "#b8e6b8",
-                StateKind::Ready => "#ffe29a",
-                StateKind::Wait => "#c8d8f0",
-            };
-            let stack = node
-                .stack_signature()
-                .map(|signature| format!("\\nstack={signature:016x}"))
-                .unwrap_or_default();
-            let cpu = node
-                .cpu_id
-                .map(|cpu| format!(" cpu={cpu}"))
-                .unwrap_or_default();
-            let process = self.process_name(node.process_id).replace('"', "\\\"");
-            let _ = writeln!(
-                dot,
-                "  n{} [label=\"{} pid={} {} tid={}{}\\n{}{}\",style=filled,fillcolor=\"{}\"];",
-                node.id,
-                node.kind.label(),
-                node.process_id,
-                process,
-                node.thread_id,
-                cpu,
-                format_duration(duration),
-                stack,
-                color
-            );
-        }
-        for edge in &self.edges {
-            let (color, style, label) = match edge.kind {
-                EdgeKind::Continuation => ("#666666", "solid", String::new()),
-                EdgeKind::Wake(site) => {
-                    let stack = self.wake_sites[site]
-                        .stack_signature()
-                        .map(|signature| format!("\\nstack={signature:016x}"))
-                        .unwrap_or_default();
-                    ("#2369bd", "dashed", format!("wake{stack}"))
-                }
-            };
-            let _ = writeln!(
-                dot,
-                "  n{} -> n{} [color=\"{}\",style={},label=\"{}\",tooltip=\"+{}\"];",
-                edge.from,
-                edge.to,
-                color,
-                style,
-                label,
-                format_duration(edge.at_ns)
-            );
-        }
-        dot.push_str("}\n");
-        std::fs::write(path, dot)
-            .map_err(|error| format!("could not write {}: {error}", path.display()))
     }
 }
 
@@ -1259,19 +1217,6 @@ impl PathSegment {
     }
 }
 
-pub fn stack_hash(kind: u8, frames: &[u64]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    hash ^= u64::from(kind);
-    hash = hash.wrapping_mul(0x100_0000_01b3);
-    for &frame in frames {
-        for byte in frame.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    hash
-}
-
 pub fn format_duration(ns: u64) -> String {
     if ns >= 1_000_000_000 {
         format!("{:.3} s", ns as f64 / 1_000_000_000.0)
@@ -1285,793 +1230,4 @@ pub fn format_duration(ns: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::event::test_events::{event, wake};
-
-    fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64) -> Event {
-        switch_with_reason(timestamp_ns, outgoing, incoming, RunEnd::RunnableOther)
-    }
-    fn switch_with_reason(
-        timestamp_ns: u64,
-        outgoing: u64,
-        incoming: u64,
-        reason: RunEnd,
-    ) -> Event {
-        event(
-            timestamp_ns,
-            outgoing,
-            EventKind::Switch {
-                incoming,
-                reason,
-                handoff: false,
-            },
-        )
-    }
-
-    #[test]
-    fn direct_blocking_switch_and_explicit_waker_need_no_platform_markers() {
-        let mut threads = HashMap::from([(
-            10,
-            ThreadInfo {
-                process_id: 1,
-                process_name: "target".into(),
-            },
-        )]);
-        threads.insert(
-            20,
-            ThreadInfo {
-                process_id: 2,
-                process_name: "caller".into(),
-            },
-        );
-        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-        // Recording context differs from the causal waker, and no wake reason is available.
-        graph
-            .event(event(
-                10,
-                99,
-                EventKind::Wake {
-                    wakee: 10,
-                    waker: Some(20),
-                    reason: None,
-                },
-            ))
-            .unwrap();
-        graph
-            .event(switch_with_reason(12, 20, 10, RunEnd::Blocked))
-            .unwrap();
-        graph.event(wake(20, 10, 20)).unwrap();
-        let handle = graph
-            .event(switch_with_reason(21, 10, 20, RunEnd::Blocked))
-            .unwrap()
-            .unwrap();
-        graph.stack(
-            &[handle],
-            StackKind::User,
-            vec![0x1234],
-            StackTiming::AtEvent,
-        );
-        assert_eq!(graph.round_trips.len(), 1);
-        assert_eq!(graph.round_trips[0].client_thread_id, 20);
-        assert_eq!(graph.round_trips[0].response_wake_ns(), 10);
-        let run = graph.complete_nodes(StateKind::Run).next().unwrap();
-        assert_eq!(run.run_end, Some(RunEnd::Blocked));
-        assert_eq!(run.user_stack, [0x1234]);
-        assert_eq!(run.user_stack_timing, Some(StackTiming::AtEvent));
-        assert!(!run.user_stack_expected); // Only the reader knows capture coverage.
-    }
-
-    #[test]
-    fn read_recheck_does_not_carry_a_request_into_its_callers_next_request() {
-        let threads = [(10, 1), (20, 2)]
-            .into_iter()
-            .map(|(tid, pid)| {
-                (
-                    tid,
-                    ThreadInfo {
-                        process_id: pid,
-                        process_name: "test".into(),
-                    },
-                )
-            })
-            .collect();
-        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-        for event in [
-            wake(10, 20, 10),
-            switch_with_reason(12, 20, 10, RunEnd::Blocked),
-            event(
-                20,
-                10,
-                EventKind::Wake {
-                    wakee: 20,
-                    waker: Some(10),
-                    reason: Some(WakeReason::ConditionRecheck),
-                },
-            ),
-            // The reply arrives while the caller is READY: no second wake.
-            switch_with_reason(30, 10, 20, RunEnd::Blocked),
-            // Caller receives the reply and sleeps between requests.
-            switch_with_reason(34, 20, 0, RunEnd::Blocked),
-            event(
-                100,
-                0,
-                EventKind::Wake {
-                    wakee: 20,
-                    waker: None,
-                    reason: Some(WakeReason::InterruptContext),
-                },
-            ),
-            switch(102, 0, 20),
-            wake(110, 20, 10),
-            switch_with_reason(112, 20, 10, RunEnd::Blocked),
-            wake(120, 10, 20),
-            switch_with_reason(122, 10, 20, RunEnd::Blocked),
-        ] {
-            graph.event(event).unwrap();
-        }
-        graph.finalize();
-        assert_eq!(graph.client_roots, 2);
-        assert_eq!(graph.fallback_bursts.len(), 1);
-        let fallback = &graph.fallback_bursts[0];
-        assert_eq!((fallback.start_ns, fallback.end_ns), (10, 30));
-        assert_eq!(graph.round_trips.len(), 1);
-        let trip = &graph.round_trips[0];
-        assert_eq!(trip.start_ns, 110);
-        assert_eq!(trip.response_wake_ns(), 10);
-        for path in [
-            graph.fallback_critical_path(fallback),
-            graph.critical_path(trip),
-        ] {
-            assert!(
-                path.iter()
-                    .all(|segment| graph.nodes[segment.node].thread_id == 10)
-            );
-        }
-    }
-
-    #[test]
-    fn a_wake_while_the_client_is_running_cannot_complete_its_old_wait() {
-        let threads = [(10, 1), (20, 2)]
-            .into_iter()
-            .map(|(tid, pid)| {
-                (
-                    tid,
-                    ThreadInfo {
-                        process_id: pid,
-                        process_name: "test".into(),
-                    },
-                )
-            })
-            .collect();
-        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-        for event in [
-            wake(10, 20, 10),
-            switch_with_reason(12, 20, 10, RunEnd::Blocked),
-            event(
-                20,
-                10,
-                EventKind::Wake {
-                    wakee: 20,
-                    waker: Some(10),
-                    reason: Some(WakeReason::ConditionRecheck),
-                },
-            ),
-            switch(22, 0, 20),
-            // Another notification races with the caller's next switch-out.
-            // The reader has no completed blocking stack for this new wait.
-            wake(24, 10, 20),
-        ] {
-            graph.event(event).unwrap();
-        }
-        assert!(graph.round_trips.is_empty());
-        graph
-            .event(switch_with_reason(26, 20, 0, RunEnd::Blocked))
-            .unwrap();
-        graph.event(wake(40, 10, 20)).unwrap();
-        assert_eq!(graph.round_trips.len(), 1);
-        assert_eq!(graph.round_trips[0].response_wake_ns(), 30);
-    }
-
-    #[test]
-    fn wait_end_retains_recorded_reason_without_inventing_wake_edges() {
-        for result in [
-            None,
-            Some(WakeReason::Awakened),
-            Some(WakeReason::TimedOut),
-            Some(WakeReason::Interrupted),
-            Some(WakeReason::InterruptContext),
-            Some(WakeReason::Restart),
-            Some(WakeReason::Other(99)),
-        ] {
-            let threads = HashMap::from([(
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".into(),
-                },
-            )]);
-            let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-            graph.event(switch(1, 20, 10)).unwrap();
-            graph.event(event(4, 10, EventKind::Block)).unwrap();
-            graph.event(switch(5, 10, 20)).unwrap();
-            let expected = result.inspect(|&result| {
-                let waker = (result == WakeReason::Awakened).then_some(20);
-                graph
-                    .event(event(
-                        10,
-                        20,
-                        EventKind::Wake {
-                            wakee: 10,
-                            waker,
-                            reason: Some(result),
-                        },
-                    ))
-                    .unwrap();
-            });
-            graph.event(switch(10, 20, 10)).unwrap();
-            let wait = graph.complete_nodes(StateKind::Wait).next().unwrap();
-            assert_eq!(wait.wake_reason, expected);
-            assert_eq!(wait.duration_ns(), Some(5));
-            if result != Some(WakeReason::Awakened) {
-                assert!(graph.wake_sites.iter().all(|site| !site.has_waker));
-                assert!(
-                    graph
-                        .edges
-                        .iter()
-                        .all(|e| matches!(e.kind, EdgeKind::Continuation))
-                );
-                assert_eq!(graph.client_roots, 0);
-            }
-        }
-    }
-
-    #[test]
-    fn stack_handoff_switch_is_not_a_wake_or_client_root() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-        let handoff = event(
-            10,
-            20,
-            EventKind::Switch {
-                incoming: 10,
-                reason: RunEnd::RunnableOther,
-                handoff: true,
-            },
-        );
-
-        graph.event(handoff).unwrap();
-
-        assert_eq!(graph.client_roots, 0);
-        assert_eq!(graph.integrity.cross_process_wakes, 0);
-        assert_eq!(graph.integrity.target_stack_handoff_switches, 1);
-        assert!(graph.edges.is_empty());
-        assert_eq!(graph.nodes.len(), 1);
-        assert_eq!(graph.nodes[0].kind, StateKind::Run);
-        assert!(graph.nodes[0].paths.is_empty());
-    }
-
-    #[test]
-    fn timer_expiration_does_not_attribute_interrupted_thread_as_waker() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-        let timeout = event(
-            10,
-            20,
-            EventKind::Wake {
-                wakee: 10,
-                waker: None,
-                reason: Some(WakeReason::TimedOut),
-            },
-        );
-
-        graph.event(timeout).unwrap();
-
-        assert_eq!(graph.client_roots, 0);
-        assert_eq!(graph.integrity.cross_process_wakes, 0);
-        assert_eq!(graph.integrity.target_timer_expirations, 1);
-        assert!(graph.edges.is_empty());
-        assert_eq!(graph.nodes.len(), 1);
-        assert_eq!(graph.nodes[0].kind, StateKind::Ready);
-        assert!(graph.nodes[0].paths.is_empty());
-    }
-
-    #[test]
-    fn classifies_preemption_and_gives_blocking_precedence() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(switch(0, 20, 10)).unwrap();
-        graph
-            .event(switch_with_reason(10, 10, 20, RunEnd::Preempted))
-            .unwrap();
-        graph.event(switch(20, 20, 10)).unwrap();
-        graph.event(event(25, 10, EventKind::Block)).unwrap();
-        graph
-            .event(switch_with_reason(30, 10, 20, RunEnd::Preempted))
-            .unwrap();
-
-        let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].run_end, Some(RunEnd::Preempted));
-        assert_eq!(runs[1].run_end, Some(RunEnd::Blocked));
-    }
-
-    #[test]
-    fn follows_nested_service_work_and_returns_to_exact_client() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-            (
-                30,
-                ThreadInfo {
-                    process_id: 3,
-                    process_name: "service".to_owned(),
-                },
-            ),
-            (
-                40,
-                ThreadInfo {
-                    process_id: 4,
-                    process_name: "other-service".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(event(11, 20, EventKind::Block)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(wake(15, 10, 30)).unwrap();
-        graph.event(event(20, 10, EventKind::Block)).unwrap();
-        graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(wake(25, 30, 10)).unwrap();
-        graph.event(event(26, 30, EventKind::Block)).unwrap();
-        graph.event(switch(27, 30, 10)).unwrap();
-        graph.event(wake(30, 10, 40)).unwrap();
-        graph.event(event(35, 10, EventKind::Block)).unwrap();
-        graph.event(switch(36, 10, 40)).unwrap();
-        graph.event(wake(40, 40, 10)).unwrap();
-        graph.event(event(41, 40, EventKind::Block)).unwrap();
-        graph.event(switch(42, 40, 10)).unwrap();
-        graph.event(wake(45, 10, 30)).unwrap();
-        graph.event(event(50, 10, EventKind::Block)).unwrap();
-        graph.event(switch(51, 10, 30)).unwrap();
-        graph.event(wake(55, 30, 10)).unwrap();
-        graph.event(event(56, 30, EventKind::Block)).unwrap();
-        graph.event(switch(57, 30, 10)).unwrap();
-        graph.event(wake(60, 10, 20)).unwrap();
-        graph.event(switch(61, 10, 20)).unwrap();
-        graph.finalize();
-
-        let trip = graph.confident_round_trips().next().unwrap();
-        assert_eq!(graph.round_trips.len(), 1);
-        assert_eq!(trip.start_ns, 10);
-        assert_eq!(trip.response_wake_ns(), 50);
-        assert_eq!(trip.client_resume_ns(), Some(51));
-        assert_eq!(trip.client_thread_id, 20);
-        assert_eq!(graph.target_cpu_work_ns(), 31);
-        assert_eq!(graph.dependency_cpu_work_ns(), 18);
-        assert_eq!(graph.integrity.cross_process_wakes, 7);
-        assert_eq!(graph.client_roots, 1);
-        assert!(graph.fallback_bursts.is_empty());
-        let processes: HashSet<_> = graph
-            .critical_path(trip)
-            .iter()
-            .map(|segment| graph.nodes[segment.node].process_id)
-            .collect();
-        assert!(processes.contains(&3));
-        assert!(processes.contains(&4));
-    }
-
-    #[test]
-    fn one_way_descendant_does_not_extend_target_fallback() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "external".to_owned(),
-                },
-            ),
-            (
-                30,
-                ThreadInfo {
-                    process_id: 3,
-                    process_name: "service".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(wake(15, 10, 30)).unwrap();
-        graph.event(event(20, 10, EventKind::Block)).unwrap();
-        graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(event(50, 30, EventKind::Block)).unwrap();
-        graph.event(switch(51, 30, 20)).unwrap();
-        graph.event(wake(60, 20, 10)).unwrap();
-        graph.finalize();
-
-        assert!(graph.round_trips.is_empty());
-        assert_eq!(graph.fallback_bursts.len(), 1);
-        let burst = &graph.fallback_bursts[0];
-        assert_eq!(burst.start_ns, 10);
-        assert_eq!(burst.end_ns, 21);
-        assert!(
-            graph
-                .fallback_critical_path(burst)
-                .iter()
-                .all(|segment| graph.nodes[segment.node].process_id != 3)
-        );
-        assert_eq!(graph.client_roots, 2);
-        assert_eq!(graph.unmatched_root_count(), 1);
-        assert_eq!(graph.censored_root_count(), 1);
-        assert!(!graph.roots[0].open);
-    }
-
-    #[test]
-    fn returning_descendant_extends_fallback_to_later_target_quiescence() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client".to_owned(),
-                },
-            ),
-            (
-                30,
-                ThreadInfo {
-                    process_id: 3,
-                    process_name: "service".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(wake(15, 10, 30)).unwrap();
-        graph.event(event(20, 10, EventKind::Block)).unwrap();
-        graph.event(switch(21, 10, 30)).unwrap();
-        graph.event(wake(30, 30, 10)).unwrap();
-        graph.event(event(31, 30, EventKind::Block)).unwrap();
-        graph.event(switch(32, 30, 10)).unwrap();
-        graph.event(event(40, 10, EventKind::Block)).unwrap();
-        graph.event(switch(41, 10, 20)).unwrap();
-        graph.event(wake(60, 20, 10)).unwrap();
-        graph.finalize();
-
-        assert_eq!(graph.fallback_bursts.len(), 1);
-        let burst = &graph.fallback_bursts[0];
-        assert_eq!(burst.start_ns, 10);
-        assert_eq!(burst.end_ns, 41);
-        assert!(
-            graph
-                .fallback_critical_path(burst)
-                .iter()
-                .any(|segment| graph.nodes[segment.node].process_id == 3)
-        );
-    }
-
-    #[test]
-    fn trace_end_does_not_turn_a_dormant_root_into_a_fallback() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(event(20, 10, EventKind::Block)).unwrap();
-        graph.event(switch(21, 10, 20)).unwrap();
-        graph.finalize();
-
-        assert!(graph.fallback_bursts.is_empty());
-        assert_eq!(graph.censored_root_count(), 1);
-    }
-
-    #[test]
-    fn marks_concurrent_roots_ambiguous_when_their_paths_merge() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                11,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                12,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client".to_owned(),
-                },
-            ),
-            (
-                21,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(event(11, 20, EventKind::Block)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(wake(13, 21, 11)).unwrap();
-        graph.event(event(14, 21, EventKind::Block)).unwrap();
-        graph.event(switch(15, 21, 11)).unwrap();
-        graph.event(wake(16, 11, 12)).unwrap();
-        graph.event(event(17, 11, EventKind::Block)).unwrap();
-        graph.event(switch(18, 11, 12)).unwrap();
-        graph.event(wake(19, 10, 11)).unwrap();
-
-        assert_eq!(graph.client_roots, 2);
-        assert_eq!(graph.ambiguous_root_count(), 2);
-        assert_eq!(graph.integrity.root_merges, 1);
-    }
-
-    #[test]
-    fn external_merge_only_invalidates_roots_if_it_returns_to_target() {
-        let threads = [(10, 1), (11, 1), (20, 2), (21, 3), (30, 4)]
-            .into_iter()
-            .map(|(tid, pid)| {
-                (
-                    tid,
-                    ThreadInfo {
-                        process_id: pid,
-                        process_name: format!("p{pid}"),
-                    },
-                )
-            })
-            .collect();
-        for returns in [false, true] {
-            let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-            for e in [
-                wake(1, 20, 10),
-                switch_with_reason(2, 20, 10, RunEnd::Blocked),
-                wake(3, 10, 30),
-                switch_with_reason(4, 10, 30, RunEnd::Blocked),
-                switch_with_reason(5, 30, 21, RunEnd::Blocked),
-                wake(6, 21, 11),
-                switch_with_reason(7, 21, 11, RunEnd::Blocked),
-                wake(8, 11, 30),
-            ] {
-                graph.event(e).unwrap();
-            }
-            assert_eq!(graph.ambiguous_root_count(), 0);
-            if returns {
-                graph
-                    .event(switch_with_reason(9, 11, 30, RunEnd::Blocked))
-                    .unwrap();
-                graph.event(wake(10, 30, 10)).unwrap();
-                assert_eq!(graph.ambiguous_root_count(), 2);
-            } else {
-                // Target A resumes independently, then returns to its caller.
-                graph.event(wake(9, 40, 10)).unwrap();
-                graph
-                    .event(switch_with_reason(10, 11, 10, RunEnd::Blocked))
-                    .unwrap();
-                graph.event(wake(11, 10, 20)).unwrap();
-                graph.event(wake(12, 40, 11)).unwrap();
-                graph
-                    .event(switch_with_reason(13, 10, 11, RunEnd::Blocked))
-                    .unwrap();
-                graph.event(wake(14, 11, 21)).unwrap();
-                assert_eq!(graph.confident_round_trips().count(), 2);
-                assert_eq!(graph.ambiguous_root_count(), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn preserves_both_roots_after_a_shared_worker_merge() {
-        let threads = HashMap::from([
-            (
-                10,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                11,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                12,
-                ThreadInfo {
-                    process_id: 1,
-                    process_name: "target".to_owned(),
-                },
-            ),
-            (
-                20,
-                ThreadInfo {
-                    process_id: 2,
-                    process_name: "client-a".to_owned(),
-                },
-            ),
-            (
-                21,
-                ThreadInfo {
-                    process_id: 3,
-                    process_name: "client-b".to_owned(),
-                },
-            ),
-        ]);
-        let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-
-        graph.event(wake(10, 20, 10)).unwrap();
-        graph.event(event(11, 20, EventKind::Block)).unwrap();
-        graph.event(switch(12, 20, 10)).unwrap();
-        graph.event(wake(15, 10, 12)).unwrap();
-        graph.event(event(16, 10, EventKind::Block)).unwrap();
-        graph.event(switch(17, 10, 12)).unwrap();
-        graph.event(event(18, 12, EventKind::Block)).unwrap();
-        graph.event(switch(19, 12, 21)).unwrap();
-
-        graph.event(wake(20, 21, 11)).unwrap();
-        graph.event(event(21, 21, EventKind::Block)).unwrap();
-        graph.event(switch(22, 21, 11)).unwrap();
-        graph.event(wake(25, 11, 12)).unwrap();
-        graph.event(event(26, 11, EventKind::Block)).unwrap();
-        graph.event(switch(27, 11, 12)).unwrap();
-        graph.event(wake(30, 12, 10)).unwrap();
-        graph.event(event(31, 12, EventKind::Block)).unwrap();
-        graph.event(switch(32, 12, 10)).unwrap();
-        graph.event(wake(35, 10, 20)).unwrap();
-        graph.event(wake(36, 10, 21)).unwrap();
-        graph.finalize();
-
-        assert_eq!(graph.round_trips.len(), 2);
-        assert!(graph.round_trips.iter().all(|trip| trip.ambiguous));
-        assert_eq!(graph.ambiguous_root_count(), 2);
-        assert!(
-            graph
-                .round_trips
-                .iter()
-                .all(|trip| !graph.critical_path(trip).is_empty())
-        );
-    }
-
-    #[test]
-    fn waking_another_request_does_not_taint_the_senders_separate_return() {
-        let threads = [(10, 1), (11, 1), (20, 2), (21, 3)]
-            .into_iter()
-            .map(|(tid, pid)| {
-                (
-                    tid,
-                    ThreadInfo {
-                        process_id: pid,
-                        process_name: format!("p{pid}"),
-                    },
-                )
-            })
-            .collect();
-        let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-        for e in [
-            wake(1, 20, 10),
-            switch_with_reason(2, 20, 10, RunEnd::Blocked),
-            wake(3, 21, 11),
-            switch_with_reason(4, 21, 11, RunEnd::Blocked),
-            switch_with_reason(5, 11, 30, RunEnd::Blocked),
-            wake(6, 10, 11), // A releases a lock awaited by B.
-            wake(7, 10, 20), // A's own return did not pass through the conflict.
-            switch_with_reason(8, 10, 11, RunEnd::Blocked),
-            wake(9, 11, 21),
-        ] {
-            graph.event(e).unwrap();
-        }
-        assert_eq!(graph.round_trips.len(), 2);
-        assert!(!graph.round_trips[0].ambiguous);
-        assert!(graph.round_trips[1].ambiguous);
-        assert_eq!(graph.ambiguous_root_count(), 1);
-    }
-}
+mod tests;

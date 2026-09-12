@@ -15,11 +15,10 @@ struct Options {
     process: Option<String>,
     top: usize,
     from_ns: u64,
-    dot: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--from SECONDS] [--dot FILE]\n  perfscan TRACE [analysis options]\n\n--from starts analysis that many seconds after the beginning of the trace.\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
+    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\n--from starts analysis that many seconds after the beginning of the trace.\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -61,7 +60,6 @@ fn parse_args() -> Result<Options, String> {
                     .map_err(|error| format!("invalid --top value: {error}"))?;
             }
             "--from" => options.from_ns = parse_seconds(&parse_value(&mut args, "--from")?)?,
-            "--dot" => options.dot = Some(PathBuf::from(parse_value_os(&mut args, "--dot")?)),
             "--help" | "-h" => return Err(usage().to_owned()),
             unknown => return Err(format!("unknown option {unknown}\n\n{}", usage())),
         }
@@ -225,10 +223,6 @@ fn run() -> Result<(), String> {
     symbols.extend(diagnosis_symbols);
     report::print_analysis(&inventory, &graph, options.top, &symbol_requests, &symbols);
 
-    if let Some(dot) = &options.dot {
-        graph.write_dot(dot)?;
-        println!("Graphviz graph written to {}", dot.display());
-    }
     Ok(())
 }
 

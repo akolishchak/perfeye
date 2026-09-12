@@ -1,5 +1,5 @@
 use super::*;
-use crate::event::{Event, EventKind, RunEnd, StackKind, StackTiming};
+use crate::event::{Event, EventKind, RunEnd, StackKind, StackStatus, StackTiming};
 use crate::graph::{GraphBuilder, StateKind};
 use crate::inventory::Inventory;
 use serde_json::{Value, json};
@@ -265,7 +265,15 @@ fn linux_round_trip_replays_through_both_passes_with_exact_stack_owners() {
     let text = export(&samples);
     let mut inventory = Inventory::default();
     let mut symbols = Symbols::new();
-    decode::read(text.as_bytes(), &mut inventory, &mut symbols).unwrap();
+    let (temporary, file) = TemporaryFile::open(".bin").unwrap();
+    let mut writer = replay::Writer::new(file).unwrap();
+    decode::read(
+        text.as_bytes(),
+        &mut replay::Recording::new(&mut inventory, &mut writer),
+        &mut symbols,
+    )
+    .unwrap();
+    writer.finish().unwrap();
     assert_eq!(inventory.duration_ns(), 60);
     assert_eq!(inventory.switch_continuity_mismatches, 0);
     assert_eq!(inventory.threads[&10].process_name, "target");
@@ -281,7 +289,7 @@ fn linux_round_trip_replays_through_both_passes_with_exact_stack_owners() {
     assert!(symbols[&(3, 0x500)].contains("helper_cpu (in lab) (lab.rs:12)"));
     assert!(!helper.user_stack.contains(&0x300));
     let mut graph = GraphBuilder::new(1, "target".into(), &inventory.threads);
-    decode::read(text.as_bytes(), &mut graph, &mut symbols).unwrap();
+    replay::read(fs::File::open(&temporary.0).unwrap(), &mut graph).unwrap();
     graph.finalize();
     assert_eq!(graph.round_trips.len(), 1);
     assert_eq!(graph.round_trips[0].client_thread_id, 20);
@@ -309,6 +317,7 @@ fn linux_round_trip_replays_through_both_passes_with_exact_stack_owners() {
 struct Observations {
     events: Vec<Event>,
     stacks: Vec<(usize, StackKind, Vec<u64>)>,
+    statuses: Vec<(u64, Vec<usize>, String)>,
 }
 impl EventConsumer for Observations {
     type StackTarget = usize;
@@ -321,6 +330,44 @@ impl EventConsumer for Observations {
             self.stacks.push((target, kind, frames.clone()));
         }
     }
+    fn stack_status(&mut self, thread_id: u64, targets: &[usize], status: StackStatus) {
+        self.statuses
+            .push((thread_id, targets.to_vec(), format!("{status:?}")));
+    }
+}
+
+#[test]
+fn compact_replay_preserves_decoded_events_and_stacks() {
+    let mut samples = vec![
+        switch(10, 0, 0, 20, "runnable"),
+        wake(20, 2, 20, 10, Some(20)),
+        switch(30, 2, 20, 0, "blocked"),
+        wake(40, 1, 10, 20, None),
+    ];
+    stack(&mut samples[1], 0x200, "send");
+    stack(&mut samples[2], 0x300, "blocked");
+    stack(&mut samples[2], 0xffff_ffff_8100_0300, "schedule");
+    samples[3]["interrupt"] = json!(true);
+
+    let (temporary, file) = TemporaryFile::open(".bin").unwrap();
+    let mut writer = replay::Writer::new(file).unwrap();
+    let mut decoded = Observations::default();
+    decode::read(
+        export(&samples).as_bytes(),
+        &mut replay::Recording::new(&mut decoded, &mut writer),
+        &mut Symbols::new(),
+    )
+    .unwrap();
+    writer.finish().unwrap();
+
+    let mut replayed = Observations::default();
+    replay::read(fs::File::open(&temporary.0).unwrap(), &mut replayed).unwrap();
+    assert_eq!(
+        format!("{:?}", decoded.events),
+        format!("{:?}", replayed.events)
+    );
+    assert_eq!(decoded.stacks, replayed.stacks);
+    assert_eq!(decoded.statuses, replayed.statuses);
 }
 
 #[test]

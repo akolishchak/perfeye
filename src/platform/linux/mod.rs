@@ -3,6 +3,7 @@
 mod decode;
 #[cfg(test)]
 mod native_test;
+mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -35,20 +36,26 @@ impl TraceKey {
     }
 }
 
-// Both passes and symbol queries run on the analysis thread. Retain just the
-// unique symbols for its last trace, not a second copy of the scheduler stream.
+struct CachedTrace {
+    key: TraceKey,
+    symbols: Symbols,
+    replay: TemporaryFile,
+}
+
+// Both analysis passes and symbol queries run on the same thread. The first
+// pass retains a compact normalized stream so perf.data is decoded only once.
 thread_local! {
-    static SYMBOLS: RefCell<Option<(TraceKey, Symbols)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<CachedTrace>> = const { RefCell::new(None) };
 }
 
 struct TemporaryFile(PathBuf);
 
 impl TemporaryFile {
-    fn create(contents: &[u8]) -> Result<Self, String> {
+    fn open(suffix: &str) -> Result<(Self, fs::File), String> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         for _ in 0..100 {
             let path = std::env::temp_dir().join(format!(
-                "perfscan-export-{}-{}.py",
+                "perfscan-{}-{}{suffix}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
             ));
@@ -58,16 +65,18 @@ impl TemporaryFile {
                 .mode(0o600)
                 .open(&path)
             {
-                Ok(mut file) => {
-                    let script = Self(path);
-                    file.write_all(contents).map_err(|e| e.to_string())?;
-                    return Ok(script);
-                }
+                Ok(file) => return Ok((Self(path), file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.to_string()),
             }
         }
         Err("could not create the temporary perf adapter".into())
+    }
+
+    fn create(contents: &[u8]) -> Result<Self, String> {
+        let (temporary, mut file) = Self::open(".py")?;
+        file.write_all(contents).map_err(|e| e.to_string())?;
+        Ok(temporary)
     }
 }
 
@@ -128,14 +137,17 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
         return Err("the Linux reader currently supports x86-64 and arm64 traces".into());
     }
     let key = TraceKey::read(path)?;
-    if !SYMBOLS.with(|cache| {
+    let replay = CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
-            .is_some_and(|(cached, _)| *cached == key)
-    }) {
-        check_integrity(path)?;
+            .filter(|cached| cached.key == key)
+            .map(|cached| cached.replay.0.clone())
+    });
+    if let Some(replay) = replay {
+        return replay::read(fs::File::open(replay).map_err(|e| e.to_string())?, consumer);
     }
+    check_integrity(path)?;
     let script = TemporaryFile::create(include_bytes!("export.py"))?;
     // GNU addr2line can spend several seconds loading Rust's standard-library
     // DWARF. perf's 1s default kills it before initialization can finish.
@@ -190,11 +202,16 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
         String::from_utf8_lossy(&message).into_owned()
     });
     let mut symbols = Symbols::new();
-    let result = decode::read(
-        BufReader::new(child.stdout.take().unwrap()),
-        consumer,
-        &mut symbols,
-    );
+    let (replay_file, output) = TemporaryFile::open(".bin")?;
+    let mut replay = replay::Writer::new(output)?;
+    let result = {
+        let mut recording = replay::Recording::new(consumer, &mut replay);
+        decode::read(
+            BufReader::new(child.stdout.take().unwrap()),
+            &mut recording,
+            &mut symbols,
+        )
+    };
     if result.is_err() {
         let _ = child.kill();
     }
@@ -215,10 +232,17 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
             format!("{e}\n{}", diagnostics.trim())
         }
     })?;
+    replay.finish()?;
     if !diagnostics.trim().is_empty() {
         eprintln!("perfscan: perf: {}", diagnostics.trim());
     }
-    SYMBOLS.with(|cache| *cache.borrow_mut() = Some((key, symbols)));
+    CACHE.with(|cache| {
+        *cache.borrow_mut() = Some(CachedTrace {
+            key,
+            symbols,
+            replay: replay_file,
+        });
+    });
     Ok(())
 }
 
@@ -230,15 +254,20 @@ pub fn symbolicate_trace(
         return Ok(Vec::new());
     }
     let key = TraceKey::read(path)?;
-    SYMBOLS.with(|cache| {
+    CACHE.with(|cache| {
         let cache = cache.borrow();
-        let (_, symbols) = cache
+        let cached = cache
             .as_ref()
-            .filter(|(cached, _)| *cached == key)
+            .filter(|cached| cached.key == key)
             .ok_or("read this Linux trace before requesting its symbols")?;
         Ok(requests
             .iter()
-            .map(|request| symbols.get(&(request.process_id, request.address)).cloned())
+            .map(|request| {
+                cached
+                    .symbols
+                    .get(&(request.process_id, request.address))
+                    .cloned()
+            })
             .collect())
     })
 }
