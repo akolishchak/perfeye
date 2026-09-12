@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 #[derive(PartialEq)]
@@ -30,7 +31,30 @@ impl TraceKey {
 }
 
 thread_local! {
-    static CACHE: RefCell<Option<(TraceKey, Trace)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<(TraceKey, PreparedTrace)>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+pub struct PreparedTrace(Arc<PreparedData>);
+
+struct PreparedData {
+    trace: Trace,
+    metadata: Metadata,
+    owners: HashMap<(u64, u32), Option<u32>>,
+}
+
+impl PreparedTrace {
+    pub fn read<C: EventConsumer>(&self, consumer: &mut C) -> Result<(), String> {
+        read_prepared(&self.0.trace, &self.0.metadata, &self.0.owners, consumer)
+    }
+
+    pub fn symbolicate(
+        &self,
+        path: &Path,
+        requests: &[crate::reader::SymbolRequest],
+    ) -> Result<Vec<Option<String>>, String> {
+        symbols::symbolicate_trace(path, &self.0.trace, requests)
+    }
 }
 
 #[derive(Default)]
@@ -133,21 +157,36 @@ fn run_end(state: u8, wait_reason: u8) -> RunEnd {
     }
 }
 
-pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(), String> {
+pub fn prepare_trace<C: EventConsumer>(
+    path: &Path,
+    consumer: &mut C,
+) -> Result<PreparedTrace, String> {
     let key = TraceKey::read(path)?;
-    if let Some(result) = CACHE.with(|cache| {
+    if let Some(trace) = CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, trace)| read(trace, consumer))
+            .map(|(_, trace)| trace.clone())
     }) {
-        return result;
+        trace.read(consumer)?;
+        return Ok(trace);
     }
     let trace = Trace::open(path)?;
-    read(&trace, consumer)?;
-    CACHE.with(|cache| *cache.borrow_mut() = Some((key, trace)));
-    Ok(())
+    let metadata = Metadata::read(&trace)?;
+    let owners = stack_owners(&trace)?;
+    let trace = PreparedTrace(Arc::new(PreparedData {
+        trace,
+        metadata,
+        owners,
+    }));
+    trace.read(consumer)?;
+    CACHE.with(|cache| *cache.borrow_mut() = Some((key, trace.clone())));
+    Ok(trace)
+}
+
+pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(), String> {
+    prepare_trace(path, consumer).map(drop)
 }
 
 pub fn symbolicate_trace(
@@ -163,15 +202,50 @@ pub fn symbolicate_trace(
             .borrow()
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, trace)| symbols::symbolicate_trace(path, trace, requests))
+            .map(|(_, trace)| trace.symbolicate(path, requests))
     }) {
         return result;
     }
     symbols::symbolicate_trace(path, &Trace::open(path)?, requests)
 }
 
+fn stack_owners(trace: &Trace) -> Result<HashMap<(u64, u32), Option<u32>>, String> {
+    let mut owners = HashMap::new();
+    for &r in &trace.records {
+        if r.group != 24 {
+            continue;
+        }
+        if r.opcode != 32 || r.version != 2 {
+            return Err("ETL stack-key/compressed stack records are not supported; record with the supplied WPR profile".into());
+        }
+        let p = trace.payload(r);
+        if p.len() < 24 || !(p.len() - 16).is_multiple_of(8) {
+            return Err("invalid ETL stack length".into());
+        }
+        if u64_at(p, 16)? >> 63 != 0 {
+            let owner = u32_at(p, 12)?;
+            let entry = owners.entry((u64_at(p, 0)?, r.cpu)).or_insert(Some(owner));
+            if *entry != Some(owner) {
+                *entry = None;
+            }
+        }
+    }
+    Ok(owners)
+}
+
+#[cfg(test)]
 fn read<C: EventConsumer>(trace: &Trace, consumer: &mut C) -> Result<(), String> {
     let metadata = Metadata::read(trace)?;
+    let owners = stack_owners(trace)?;
+    read_prepared(trace, &metadata, &owners, consumer)
+}
+
+fn read_prepared<C: EventConsumer>(
+    trace: &Trace,
+    metadata: &Metadata,
+    owners: &HashMap<(u64, u32), Option<u32>>,
+    consumer: &mut C,
+) -> Result<(), String> {
     let first = trace
         .records
         .iter()
@@ -195,26 +269,6 @@ fn read<C: EventConsumer>(trace: &Trace, consumer: &mut C) -> Result<(), String>
     let mut wakes = 0;
     // Stack headers also identify the execution context of ReadyThread, whose
     // compact event header has no TID. Require agreement with the CPU history.
-    let mut owners = HashMap::new();
-    for &r in &trace.records {
-        if r.group != 24 {
-            continue;
-        }
-        if r.opcode != 32 || r.version != 2 {
-            return Err("ETL stack-key/compressed stack records are not supported; record with the supplied WPR profile".into());
-        }
-        let p = trace.payload(r);
-        if p.len() < 24 || !(p.len() - 16).is_multiple_of(8) {
-            return Err("invalid ETL stack length".into());
-        }
-        if u64_at(p, 16)? >> 63 != 0 {
-            let owner = u32_at(p, 12)?;
-            let entry = owners.entry((u64_at(p, 0)?, r.cpu)).or_insert(Some(owner));
-            if *entry != Some(owner) {
-                *entry = None;
-            }
-        }
-    }
     for &r in &trace.records {
         let p = trace.payload(r);
         match (r.group, r.opcode) {

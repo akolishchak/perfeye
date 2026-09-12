@@ -14,7 +14,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::SystemTime;
 
 use crate::event::EventConsumer;
@@ -38,12 +41,40 @@ impl TraceKey {
 
 struct CachedTrace {
     key: TraceKey,
+    trace: PreparedTrace,
+}
+
+#[derive(Clone)]
+pub struct PreparedTrace(Arc<PreparedData>);
+
+struct PreparedData {
     symbols: Symbols,
     replay: TemporaryFile,
 }
 
-// Both analysis passes and symbol queries run on the same thread. The first
-// pass retains a compact normalized stream so perf.data is decoded only once.
+impl PreparedTrace {
+    pub fn read<C: EventConsumer>(&self, consumer: &mut C) -> Result<(), String> {
+        replay::read(
+            fs::File::open(&self.0.replay.0).map_err(|e| e.to_string())?,
+            consumer,
+        )
+    }
+
+    pub fn symbolicate(&self, requests: &[SymbolRequest]) -> Result<Vec<Option<String>>, String> {
+        Ok(requests
+            .iter()
+            .map(|request| {
+                self.0
+                    .symbols
+                    .get(&(request.process_id, request.address))
+                    .cloned()
+            })
+            .collect())
+    }
+}
+
+// Legacy path-based calls retain the prepared trace on their current thread.
+// Multi-target analysis holds its own clone and shares the replay directly.
 thread_local! {
     static CACHE: RefCell<Option<CachedTrace>> = const { RefCell::new(None) };
 }
@@ -132,20 +163,24 @@ fn check_integrity(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(), String> {
+pub fn prepare_trace<C: EventConsumer>(
+    path: &Path,
+    consumer: &mut C,
+) -> Result<PreparedTrace, String> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return Err("the Linux reader currently supports x86-64 and arm64 traces".into());
     }
     let key = TraceKey::read(path)?;
-    let replay = CACHE.with(|cache| {
+    let cached = CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
             .filter(|cached| cached.key == key)
-            .map(|cached| cached.replay.0.clone())
+            .map(|cached| cached.trace.clone())
     });
-    if let Some(replay) = replay {
-        return replay::read(fs::File::open(replay).map_err(|e| e.to_string())?, consumer);
+    if let Some(trace) = cached {
+        trace.read(consumer)?;
+        return Ok(trace);
     }
     check_integrity(path)?;
     let script = TemporaryFile::create(include_bytes!("export.py"))?;
@@ -236,14 +271,21 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
     if !diagnostics.trim().is_empty() {
         eprintln!("perfscan: perf: {}", diagnostics.trim());
     }
+    let trace = PreparedTrace(Arc::new(PreparedData {
+        symbols,
+        replay: replay_file,
+    }));
     CACHE.with(|cache| {
         *cache.borrow_mut() = Some(CachedTrace {
             key,
-            symbols,
-            replay: replay_file,
+            trace: trace.clone(),
         });
     });
-    Ok(())
+    Ok(trace)
+}
+
+pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(), String> {
+    prepare_trace(path, consumer).map(drop)
 }
 
 pub fn symbolicate_trace(
@@ -260,14 +302,6 @@ pub fn symbolicate_trace(
             .as_ref()
             .filter(|cached| cached.key == key)
             .ok_or("read this Linux trace before requesting its symbols")?;
-        Ok(requests
-            .iter()
-            .map(|request| {
-                cached
-                    .symbols
-                    .get(&(request.process_id, request.address))
-                    .cloned()
-            })
-            .collect())
+        cached.trace.symbolicate(requests)
     })
 }

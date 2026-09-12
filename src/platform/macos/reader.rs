@@ -10,6 +10,27 @@ use crate::event::EventConsumer;
 use crate::reader::SymbolRequest;
 use std::path::Path;
 
+#[derive(Clone)]
+pub struct PreparedTrace(std::path::PathBuf);
+
+impl PreparedTrace {
+    pub fn read<C: EventConsumer>(&self, consumer: &mut C) -> Result<(), String> {
+        read_trace(&self.0, consumer)
+    }
+
+    pub fn symbolicate(&self, requests: &[SymbolRequest]) -> Result<Vec<Option<String>>, String> {
+        symbolicate_trace(&self.0, requests)
+    }
+}
+
+pub fn prepare_trace<C: EventConsumer>(
+    path: &Path,
+    consumer: &mut C,
+) -> Result<PreparedTrace, String> {
+    read_trace(path, consumer)?;
+    Ok(PreparedTrace(path.to_owned()))
+}
+
 #[repr(C)]
 struct RawEvent {
     timestamp_ns: u64,

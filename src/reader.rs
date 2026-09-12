@@ -1,4 +1,4 @@
-pub use crate::platform::{read_trace, symbolicate_trace};
+pub use crate::platform::{PreparedTrace, prepare_trace, read_trace, symbolicate_trace};
 
 use crate::event::{Event, EventConsumer, StackKind, StackStatus, StackTiming};
 use std::path::Path;
@@ -11,6 +11,14 @@ pub fn read_trace_from<C: EventConsumer>(
     start_ns: u64,
 ) -> Result<(), String> {
     read_trace(path, &mut FromTime { consumer, start_ns })
+}
+
+pub fn read_prepared_from<C: EventConsumer>(
+    trace: &PreparedTrace,
+    consumer: &mut C,
+    start_ns: u64,
+) -> Result<(), String> {
+    trace.read(&mut FromTime { consumer, start_ns })
 }
 
 struct FromTime<'a, C> {

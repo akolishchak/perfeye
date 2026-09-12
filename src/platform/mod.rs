@@ -25,6 +25,53 @@ pub fn read_trace<C: crate::event::EventConsumer>(
     native::read_trace(path, consumer)
 }
 
+pub struct PreparedTrace {
+    path: std::path::PathBuf,
+    source: PreparedSource,
+}
+
+enum PreparedSource {
+    Windows(windows::PreparedTrace),
+    Native(native::PreparedTrace),
+}
+
+impl PreparedTrace {
+    pub fn read<C: crate::event::EventConsumer>(&self, consumer: &mut C) -> Result<(), String> {
+        match &self.source {
+            PreparedSource::Windows(trace) => trace.read(consumer),
+            PreparedSource::Native(trace) => trace.read(consumer),
+        }
+    }
+
+    pub fn symbolicate(
+        &self,
+        requests: &[crate::reader::SymbolRequest],
+    ) -> Result<Vec<Option<String>>, String> {
+        match &self.source {
+            PreparedSource::Windows(trace) => trace.symbolicate(&self.path, requests),
+            PreparedSource::Native(trace) => trace.symbolicate(requests),
+        }
+    }
+}
+
+pub fn prepare_trace<C: crate::event::EventConsumer>(
+    path: &std::path::Path,
+    consumer: &mut C,
+) -> Result<PreparedTrace, String> {
+    let source = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("etl"))
+    {
+        PreparedSource::Windows(windows::prepare_trace(path, consumer)?)
+    } else {
+        PreparedSource::Native(native::prepare_trace(path, consumer)?)
+    };
+    Ok(PreparedTrace {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 pub fn symbolicate_trace(
     path: &std::path::Path,
     requests: &[crate::reader::SymbolRequest],
@@ -40,6 +87,32 @@ pub fn symbolicate_trace(
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod native {
+    #[derive(Clone)]
+    pub struct PreparedTrace;
+
+    impl PreparedTrace {
+        pub fn read<C: crate::event::EventConsumer>(
+            &self,
+            _consumer: &mut C,
+        ) -> Result<(), String> {
+            Err("this build has no native trace reader for the current operating system".into())
+        }
+
+        pub fn symbolicate(
+            &self,
+            requests: &[crate::reader::SymbolRequest],
+        ) -> Result<Vec<Option<String>>, String> {
+            Ok(vec![None; requests.len()])
+        }
+    }
+
+    pub fn prepare_trace<C: crate::event::EventConsumer>(
+        _path: &std::path::Path,
+        _consumer: &mut C,
+    ) -> Result<PreparedTrace, String> {
+        Err("this build has no native trace reader for the current operating system".into())
+    }
+
     pub fn read_trace<C: crate::event::EventConsumer>(
         _path: &std::path::Path,
         _consumer: &mut C,

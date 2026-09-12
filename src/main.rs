@@ -1,30 +1,41 @@
 use perfscan::{graph, inventory, reader, report};
 
+use rayon::prelude::*;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use graph::GraphBuilder;
 use inventory::{Inventory, ProcessSummary};
+use perfscan::event::{
+    Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
+};
 
 #[derive(Default)]
 struct Options {
     trace: Option<PathBuf>,
     list_only: bool,
-    pid: Option<i32>,
-    process: Option<String>,
+    pids: Vec<i32>,
+    processes: Vec<String>,
     top: usize,
+    targets: usize,
+    jobs: usize,
     from_ns: u64,
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID | --process NAME] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\n--from starts analysis that many seconds after the beginning of the trace.\nWithout a selector, analyze chooses the highest-CPU non-kernel process and says which one it chose."
+    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan ranks processes that received qualifying external wakes. --targets controls how many process reports are shown; --top controls candidates within each report."
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut options = Options {
         top: 3,
+        targets: 3,
+        jobs: std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4),
         ..Options::default()
     };
     if let Some(command) = args.peek().and_then(|value| value.to_str()) {
@@ -47,17 +58,24 @@ fn parse_args() -> Result<Options, String> {
             .ok_or_else(|| "options must be valid UTF-8".to_owned())?;
         match argument_text {
             "--pid" => {
-                options.pid = Some(
+                options.pids.push(
                     parse_value(&mut args, "--pid")?
                         .parse()
                         .map_err(|error| format!("invalid --pid value: {error}"))?,
                 );
             }
-            "--process" => options.process = Some(parse_value(&mut args, "--process")?),
+            "--process" => options.processes.push(parse_value(&mut args, "--process")?),
             "--top" => {
                 options.top = parse_value(&mut args, "--top")?
                     .parse()
                     .map_err(|error| format!("invalid --top value: {error}"))?;
+            }
+            "--targets" => {
+                options.targets =
+                    parse_positive(&parse_value(&mut args, "--targets")?, "--targets")?;
+            }
+            "--jobs" => {
+                options.jobs = parse_positive(&parse_value(&mut args, "--jobs")?, "--jobs")?;
             }
             "--from" => options.from_ns = parse_seconds(&parse_value(&mut args, "--from")?)?,
             "--help" | "-h" => return Err(usage().to_owned()),
@@ -67,10 +85,15 @@ fn parse_args() -> Result<Options, String> {
     if options.trace.is_none() {
         return Err(usage().to_owned());
     }
-    if options.pid.is_some() && options.process.is_some() {
-        return Err("--pid and --process are mutually exclusive".to_owned());
-    }
     Ok(options)
+}
+
+fn parse_positive(value: &str, option: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| format!("{option} requires a positive integer"))
 }
 
 fn parse_seconds(value: &str) -> Result<u64, String> {
@@ -97,49 +120,248 @@ fn parse_value_os(
         .ok_or_else(|| format!("{option} requires a value"))
 }
 
-fn select_process<'a>(
+fn select_processes(
     options: &Options,
-    processes: &'a [ProcessSummary],
-) -> Result<(&'a ProcessSummary, bool), String> {
-    if let Some(pid) = options.pid {
-        return processes
-            .iter()
-            .find(|process| process.process_id == pid)
-            .map(|process| (process, false))
-            .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"));
-    }
-    if let Some(name) = &options.process {
-        if let Some(process) = processes
-            .iter()
-            .find(|process| process.process_name == *name)
-        {
-            return Ok((process, false));
+    summaries: &[ProcessSummary],
+    eligible: &HashSet<i32>,
+) -> Result<(Vec<ProcessSummary>, bool), String> {
+    let explicit = !options.pids.is_empty() || !options.processes.is_empty();
+    let mut selected = HashSet::new();
+    for &pid in &options.pids {
+        if summaries.iter().any(|process| process.process_id == pid) {
+            selected.insert(pid);
+        } else {
+            return Err(format!(
+                "pid {pid} has no complete RUN slices in this trace"
+            ));
         }
-        let lowercase = name.to_lowercase();
-        let matches: Vec<_> = processes
-            .iter()
-            .filter(|process| process.process_name.to_lowercase().contains(&lowercase))
-            .collect();
-        return match matches.as_slice() {
-            [process] => Ok((process, false)),
-            [] => Err(format!(
-                "process {name:?} has no complete RUN slices in this trace"
-            )),
-            _ => Err(format!(
-                "process name {name:?} is ambiguous; select one of these pids: {}",
-                matches
-                    .iter()
-                    .map(|process| format!("{} ({})", process.process_id, process.process_name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        };
     }
-    processes
+    for name in &options.processes {
+        let exact: Vec<_> = summaries
+            .iter()
+            .filter(|process| process.process_name.eq_ignore_ascii_case(name))
+            .collect();
+        let matches = if exact.is_empty() {
+            let lowercase = name.to_lowercase();
+            summaries
+                .iter()
+                .filter(|process| process.process_name.to_lowercase().contains(&lowercase))
+                .collect::<Vec<_>>()
+        } else {
+            exact
+        };
+        if matches.is_empty() {
+            return Err(format!(
+                "process {name:?} has no complete RUN slices in this trace"
+            ));
+        }
+        selected.extend(matches.into_iter().map(|process| process.process_id));
+    }
+    if !explicit {
+        selected.extend(eligible);
+        if selected.is_empty()
+            && let Some(process) = summaries.iter().find(|process| process.process_id > 0)
+        {
+            selected.insert(process.process_id);
+        }
+    }
+    let processes: Vec<_> = summaries
         .iter()
-        .find(|process| process.process_id > 0)
-        .map(|process| (process, true))
-        .ok_or_else(|| "no non-kernel process has complete RUN slices in this trace".to_owned())
+        .filter(|process| selected.contains(&process.process_id))
+        .cloned()
+        .collect();
+    if processes.is_empty() {
+        Err("no eligible non-kernel process has complete RUN slices in this trace".to_owned())
+    } else {
+        Ok((processes, !explicit))
+    }
+}
+
+#[derive(Default)]
+struct Discovery {
+    inventory: Inventory,
+    from_ns: u64,
+    first_ns: Option<u64>,
+    external_wakes: HashMap<(u64, u64), u64>,
+}
+
+impl Discovery {
+    fn new(from_ns: u64) -> Self {
+        Self {
+            from_ns,
+            ..Self::default()
+        }
+    }
+
+    fn eligible_processes(&self) -> HashSet<i32> {
+        let user_processes: HashSet<_> = self
+            .inventory
+            .run_slices
+            .iter()
+            .filter(|slice| !slice.user_stack.is_empty())
+            .filter_map(|slice| self.inventory.threads.get(&slice.thread_id))
+            .map(|thread| thread.process_id)
+            .collect();
+        let last_run: HashMap<_, _> =
+            self.inventory
+                .run_slices
+                .iter()
+                .fold(HashMap::new(), |mut runs, slice| {
+                    runs.entry(slice.thread_id)
+                        .and_modify(|end: &mut u64| *end = (*end).max(slice.end_ns))
+                        .or_insert(slice.end_ns);
+                    runs
+                });
+        self.external_wakes
+            .iter()
+            .filter_map(|(&(waker_tid, wakee_tid), &at_ns)| {
+                let waker = self.inventory.threads.get(&waker_tid)?;
+                let wakee = self.inventory.threads.get(&wakee_tid)?;
+                (waker.process_id > 0
+                    && wakee.process_id > 0
+                    && waker.process_id != wakee.process_id
+                    && user_processes.contains(&wakee.process_id)
+                    && last_run.get(&wakee_tid).is_some_and(|end| *end > at_ns))
+                .then_some(wakee.process_id)
+            })
+            .collect()
+    }
+}
+
+impl EventConsumer for Discovery {
+    type StackTarget = usize;
+
+    fn event(&mut self, event: Event) -> Result<Option<Self::StackTarget>, String> {
+        let first = *self.first_ns.get_or_insert(event.timestamp_ns);
+        if event.timestamp_ns >= first.saturating_add(self.from_ns)
+            && let EventKind::Wake {
+                wakee,
+                waker: Some(waker),
+                reason,
+            } = event.kind
+            && !matches!(
+                reason,
+                Some(
+                    WakeReason::ConditionRecheck
+                        | WakeReason::ThreadExit
+                        | WakeReason::InterruptContext
+                )
+            )
+        {
+            self.external_wakes
+                .entry((waker, wakee))
+                .or_insert(event.timestamp_ns);
+        }
+        self.inventory.event(event)
+    }
+
+    fn stack(
+        &mut self,
+        targets: &[Self::StackTarget],
+        kind: StackKind,
+        frames: Vec<u64>,
+        timing: StackTiming,
+    ) {
+        self.inventory.stack(targets, kind, frames, timing);
+    }
+
+    fn stack_status(&mut self, thread_id: u64, targets: &[Self::StackTarget], status: StackStatus) {
+        self.inventory.stack_status(thread_id, targets, status);
+    }
+}
+
+#[derive(Clone)]
+struct AnalysisSummary {
+    process: ProcessSummary,
+    episodes: usize,
+    latency_ns: u64,
+    worst_ns: u64,
+}
+
+struct Analysis {
+    summary: AnalysisSummary,
+    graph: GraphBuilder,
+}
+
+#[derive(Default)]
+struct AnalysisBatch {
+    winners: Vec<Analysis>,
+}
+
+impl AnalysisBatch {
+    fn insert(&mut self, analysis: Analysis, limit: usize) {
+        self.winners.push(analysis);
+        self.winners
+            .sort_by(|left, right| compare_analysis(&right.summary, &left.summary));
+        self.winners.truncate(limit);
+    }
+
+    fn merge(mut self, other: Self, limit: usize) -> Self {
+        for analysis in other.winners {
+            self.insert(analysis, limit);
+        }
+        self
+    }
+}
+
+fn compare_analysis(left: &AnalysisSummary, right: &AnalysisSummary) -> Ordering {
+    (
+        left.latency_ns,
+        left.worst_ns,
+        left.episodes,
+        left.process.cpu_ns,
+    )
+        .cmp(&(
+            right.latency_ns,
+            right.worst_ns,
+            right.episodes,
+            right.process.cpu_ns,
+        ))
+        .then_with(|| right.process.process_id.cmp(&left.process.process_id))
+}
+
+fn analyze_target(
+    trace: &reader::PreparedTrace,
+    inventory: &Inventory,
+    target: &ProcessSummary,
+    start_ns: u64,
+) -> Result<Analysis, String> {
+    let mut graph = GraphBuilder::new(
+        target.process_id,
+        target.process_name.clone(),
+        &inventory.threads,
+    );
+    if start_ns == 0 {
+        trace.read(&mut graph)?;
+    } else {
+        reader::read_prepared_from(trace, &mut graph, start_ns)?;
+    }
+    graph.finalize();
+    let mut episodes = 0;
+    let mut latency_ns = 0_u64;
+    let mut worst_ns = 0_u64;
+    for latency in graph
+        .confident_round_trips()
+        .filter_map(|trip| graph.critical_path_ns(trip))
+        .chain(
+            graph
+                .confident_fallback_bursts()
+                .filter_map(|burst| graph.fallback_critical_path_ns(burst)),
+        )
+    {
+        episodes += 1;
+        latency_ns = latency_ns.saturating_add(latency);
+        worst_ns = worst_ns.max(latency);
+    }
+    Ok(Analysis {
+        summary: AnalysisSummary {
+            process: target.clone(),
+            episodes,
+            latency_ns,
+            worst_ns,
+        },
+        graph,
+    })
 }
 
 fn run() -> Result<(), String> {
@@ -149,55 +371,145 @@ fn run() -> Result<(), String> {
         return Err(format!("trace file does not exist: {}", trace.display()));
     }
 
-    let mut inventory = Inventory::default();
-    reader::read_trace(trace, &mut inventory)?;
+    let mut discovery = Discovery::new(options.from_ns);
+    let prepared = reader::prepare_trace(trace, &mut discovery)?;
     let start_ns = if options.from_ns == 0 {
         0
     } else {
-        if options.from_ns >= inventory.duration_ns() {
+        if options.from_ns >= discovery.inventory.duration_ns() {
             return Err("--from is at or beyond the end of this trace".to_owned());
         }
-        let start = inventory.first_timestamp_ns.unwrap() + options.from_ns;
-        inventory.retain_from(start);
+        let start = discovery.inventory.first_timestamp_ns.unwrap() + options.from_ns;
+        discovery.inventory.retain_from(start);
         println!(
             "Analysis window starts {} into the recording.",
             graph::format_duration(options.from_ns)
         );
         start
     };
+    let eligible = discovery.eligible_processes();
+    let inventory = discovery.inventory;
     let processes = inventory.process_summaries();
     if options.list_only {
         report::print_processes(&inventory, &processes, options.top);
         return Ok(());
     }
 
-    let (target, automatic) = select_process(&options, &processes)?;
-    if automatic {
+    let (targets, automatic) = select_processes(&options, &processes, &eligible)?;
+    let target_count = targets.len();
+    let automatic_counts = automatic.then(|| {
+        (
+            processes
+                .iter()
+                .filter(|process| eligible.contains(&process.process_id))
+                .count(),
+            processes
+                .iter()
+                .filter(|process| process.process_id > 0)
+                .count(),
+        )
+    });
+    let keep = options.targets.min(target_count);
+    let mut analyses = if target_count == 1 {
+        vec![analyze_target(
+            &prepared,
+            &inventory,
+            &targets[0],
+            start_ns,
+        )?]
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(options.jobs.min(target_count))
+            .build()
+            .map_err(|error| format!("cannot create analysis worker pool: {error}"))?;
+        pool.install(|| {
+            targets
+                .par_iter()
+                .try_fold(AnalysisBatch::default, |mut batch, target| {
+                    batch.insert(
+                        analyze_target(&prepared, &inventory, target, start_ns)?,
+                        keep,
+                    );
+                    Ok::<_, String>(batch)
+                })
+                .try_reduce(AnalysisBatch::default, |left, right| {
+                    Ok::<_, String>(left.merge(right, keep))
+                })
+        })?
+        .winners
+    };
+    analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary));
+
+    if target_count > 1 {
+        print_target_ranking(&analyses, target_count, automatic_counts);
+    } else if automatic {
+        let target = &analyses[0].summary.process;
+        let (eligible, observed) = automatic_counts.unwrap();
+        if eligible == 0 {
+            println!(
+                "\nNo process passed the candidate filter; selected the highest-CPU process {} (pid {}).",
+                target.process_name, target.process_id,
+            );
+        } else {
+            println!(
+                "\nAuto-selected {} (pid {}); {eligible} of {observed} running process(es) passed the candidate filter.",
+                target.process_name, target.process_id,
+            );
+        }
+    }
+
+    for analysis in analyses {
+        print_analysis(&prepared, &inventory, &analysis.graph, options.top);
+    }
+
+    Ok(())
+}
+
+fn print_target_ranking(
+    analyses: &[Analysis],
+    analyzed: usize,
+    automatic_counts: Option<(usize, usize)>,
+) {
+    println!("\nTARGET PROCESSES");
+    if let Some((eligible, observed)) = automatic_counts {
         println!(
-            "\nAuto-selected pid {} ({}) for analysis; use --pid or --process to choose another.",
-            target.process_id, target.process_name
+            "  {eligible} of {observed} running process(es) passed the candidate filter; showing the top {}.",
+            analyses.len(),
+        );
+    } else {
+        println!(
+            "  Analyzed {analyzed} selected process(es); showing the top {}.",
+            analyses.len(),
         );
     }
-    let mut graph = GraphBuilder::new(
-        target.process_id,
-        target.process_name.clone(),
-        &inventory.threads,
+    println!(
+        "  {:>7}  {:>8}  {:>12}  {:>12}  {:>12}  name",
+        "pid", "episodes", "latency", "worst", "CPU"
     );
-    if start_ns == 0 {
-        reader::read_trace(trace, &mut graph)?;
-    } else {
-        reader::read_trace_from(trace, &mut graph, start_ns)?;
+    for analysis in analyses {
+        let summary = &analysis.summary;
+        println!(
+            "  {:>7}  {:>8}  {:>12}  {:>12}  {:>12}  {}",
+            summary.process.process_id,
+            summary.episodes,
+            graph::format_duration(summary.latency_ns),
+            graph::format_duration(summary.worst_ns),
+            graph::format_duration(summary.process.cpu_ns),
+            summary.process.process_name,
+        );
     }
-    graph.finalize();
-    let mut symbol_requests = report::grouping_stack_requests(&graph);
+}
+
+fn print_analysis(
+    trace: &reader::PreparedTrace,
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    top: usize,
+) {
+    let mut symbol_requests = report::grouping_stack_requests(graph);
     let mut symbols = resolve_symbols(trace, &symbol_requests);
-    let mut diagnosis_requests = report::reported_stack_requests(
-        &inventory,
-        &graph,
-        options.top,
-        &symbol_requests,
-        &symbols,
-    );
+    let mut diagnosis_requests =
+        report::reported_stack_requests(inventory, graph, top, &symbol_requests, &symbols);
     let grouping_requests: HashSet<_> = symbol_requests.iter().copied().collect();
     diagnosis_requests.retain(|request| !grouping_requests.contains(request));
     let known_symbols: HashMap<_, _> = symbol_requests
@@ -221,16 +533,14 @@ fn run() -> Result<(), String> {
     let diagnosis_symbols = resolve_symbols(trace, &diagnosis_requests);
     symbol_requests.extend(diagnosis_requests);
     symbols.extend(diagnosis_symbols);
-    report::print_analysis(&inventory, &graph, options.top, &symbol_requests, &symbols);
-
-    Ok(())
+    report::print_analysis(inventory, graph, top, &symbol_requests, &symbols);
 }
 
 fn resolve_symbols(
-    trace: &std::path::Path,
+    trace: &reader::PreparedTrace,
     requests: &[reader::SymbolRequest],
 ) -> Vec<Option<String>> {
-    match reader::symbolicate_trace(trace, requests) {
+    match trace.symbolicate(requests) {
         Ok(symbols) => symbols,
         Err(error) => {
             eprintln!("perfscan: warning: {error}; displaying raw stack addresses");
@@ -253,6 +563,16 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn process(pid: i32, name: &str, cpu_ns: u64) -> ProcessSummary {
+        ProcessSummary {
+            process_id: pid,
+            process_name: name.into(),
+            cpu_ns,
+            run_slices: 1,
+            threads: 1,
+        }
+    }
+
     #[test]
     fn analysis_start_seconds_are_checked() {
         assert_eq!(parse_seconds("0").unwrap(), 0);
@@ -260,5 +580,39 @@ mod tests {
         for value in ["-1", "NaN", "inf", "1e100", "later"] {
             assert!(parse_seconds(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn repeated_name_and_pid_selectors_form_one_pid_set() {
+        let summaries = vec![
+            process(10, "msedge.exe", 30),
+            process(20, "msedge.exe", 20),
+            process(30, "helper.exe", 10),
+        ];
+        let options = Options {
+            pids: vec![20, 30],
+            processes: vec!["MSEDGE.EXE".into()],
+            ..Options::default()
+        };
+        let (selected, automatic) =
+            select_processes(&options, &summaries, &HashSet::new()).unwrap();
+        assert!(!automatic);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|process| process.process_id)
+                .collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn automatic_selection_uses_only_eligible_pids() {
+        let summaries = vec![process(10, "busy", 30), process(20, "latency", 20)];
+        let options = Options::default();
+        let (selected, automatic) =
+            select_processes(&options, &summaries, &HashSet::from([20])).unwrap();
+        assert!(automatic);
+        assert_eq!(selected[0].process_id, 20);
     }
 }

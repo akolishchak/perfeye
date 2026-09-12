@@ -14,16 +14,31 @@ cargo build --release
 # List processes found in a trace.
 cargo run --release --bin perfscan -- processes TRACE
 
-# Analyze one process.
+# Analyze one process by PID.
 cargo run --release --bin perfscan -- analyze TRACE --pid 1234
+
+# Analyze every process whose name is an exact or partial match.
 cargo run --release --bin perfscan -- analyze TRACE --process application
+
+# Combine selectors. Repeating a name or PID adds its matches.
+cargo run --release --bin perfscan -- analyze TRACE \
+  --process firefox --process chrome --pid 1234
+
+# Find and rank target processes automatically.
+cargo run --release --bin perfscan -- analyze TRACE
 
 # Start at a known request boundary after initialization (seconds into TRACE).
 cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --from 0.5
 
 ```
 
-Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the positive-PID process with the most reconstructed CPU time; specify `--pid` on Windows to avoid selecting the System process.
+Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name selects every process with that name. If there is no exact match, a case-insensitive substring match is used. Repeated `--process` and `--pid` options are combined and duplicate PIDs are removed.
+
+Without a selector, `perfscan` considers processes that received a causal wake from another positive-PID process and subsequently ran. Processes without any captured user stack are excluded from automatic selection; they can still be selected explicitly. The remaining processes are analyzed and ranked by their total reconstructed latency, then by their worst episode and CPU usage.
+
+Automatic ranking identifies processes with the largest scheduler-visible episodes. It cannot determine which same-name process is the application's intended main process. A caller, worker, or service can therefore rank above the process a person would have chosen. Use `--pid` when that application-level identity matters.
+
+`--targets N` controls how many ranked processes receive full reports and defaults to three. `--jobs N` controls concurrent process analyses and defaults to at most four workers. A single selected PID is analyzed directly without creating a worker pool. `--top N` continues to control how many latency candidates and CPU threads appear inside each process report.
 
 Linux builds read `perf.data` recordings. See [Linux capture](docs/linux.md) for requirements, recording commands, and the event-to-state mapping.
 
@@ -61,9 +76,9 @@ The thread that causes a runnable event is the **waker**. The thread made runnab
 
 All graph and latency algorithms operate on these normalized meanings. Native records are decoded incrementally and passed directly to each analysis pass. Event identifiers and file layouts remain inside the reader.
 
-## Two analysis passes
+## Analysis passes
 
-The reader streams the trace twice.
+The reader first prepares a reusable representation of the recorded events. Later process analyses share this data read-only when the trace reader supports it.
 
 ### First pass: inventory
 
@@ -75,11 +90,13 @@ A self-switch names the same outgoing and incoming thread. It leaves the existin
 
 When a trace source provides a separate confirmation of the thread dispatched to a CPU, the first pass checks that it agrees with the incoming thread named by the switch.
 
-The inventory supplies process selection, the complete target thread set, resource totals, and integrity information to the second pass.
+The inventory supplies process selection, the complete target thread set, resource totals, and integrity information to later passes. It also records qualifying cross-process wakes for automatic target selection. The filter keeps a process when another positive-PID process made one of its threads runnable during the selected time window, that thread later ran, and the capture contains user-stack evidence for the process.
 
 ### Second pass: graph construction
 
-The second pass replays the same events and creates the scheduler graph described below. It begins with the target's threads. External threads are added when work carrying a client activation reaches them through a wake.
+Each selected process gets its own graph pass over the prepared events. One process uses a direct pass. Several processes are analyzed concurrently with a bounded worker pool; each worker owns its graph while sharing the immutable prepared trace and inventory. Only the highest-ranked graphs are retained for detailed stack symbolication and reporting.
+
+The graph pass begins with the target's threads. External threads are added when work carrying a client activation reaches them through a wake.
 
 The graph stores every reconstructable target state and the external states reached while following target activity. The initiating client is also recorded even when its own scheduler states are outside the graph.
 
