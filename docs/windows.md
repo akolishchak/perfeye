@@ -16,7 +16,7 @@ Use the target PID from that recording's `.lab.txt`, not a PID from a previous r
 
 Keep private application PDBs beside the ETL. Their GUID and age must match the image identity recorded in the trace; a newly rebuilt PDB cannot replace an older recording's PDB. Additional local directories can be supplied with `PERFSCAN_SYMBOL_PATH` (the operating system's path-list separator).
 
-On Windows, perfscan automatically downloads public symbols required by the reported stacks from Microsoft's symbol service. Exact PDBs are cached in a `symbols` directory beside the ETL:
+On Windows, perfscan automatically downloads public symbols required by the reported stacks from Microsoft's symbol service. A status line is printed before and after each download. Exact PDBs are cached under `%TEMP%\perfscan-symbols` and reused by later runs:
 
 ```powershell
 .\target\release\perfscan.exe analyze .\trace.etl --process msedge.exe

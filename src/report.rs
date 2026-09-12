@@ -1295,10 +1295,15 @@ fn grouping_frame(symbol: &str) -> String {
 }
 
 fn compact_frame_indices(symbols: &[Option<&str>], kernel: bool) -> Vec<usize> {
-    if symbols.is_empty() {
+    let visible: Vec<_> = symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(index, symbol)| (symbol != &Some("")).then_some(index))
+        .collect();
+    if visible.is_empty() {
         return Vec::new();
     }
-    let mut selected = vec![0];
+    let mut selected = vec![visible[0]];
     let source_frames: Vec<_> = symbols
         .iter()
         .enumerate()
@@ -1323,7 +1328,7 @@ fn compact_frame_indices(symbols: &[Option<&str>], kernel: bool) -> Vec<usize> {
     if source_frames.is_empty() {
         // Kernel waits need deeper callers beyond scheduler entry points.
         // Source-less user stacks keep their original leaf-first selection.
-        for index in 0..symbols.len() {
+        for &index in &visible {
             if kernel && index >= 2 && index + 2 < symbols.len() {
                 continue;
             }
@@ -2139,7 +2144,7 @@ fn has_resolved_frame(
                 address,
             })
             .and_then(|symbol| symbol.as_deref())
-            .is_some()
+            .is_some_and(|symbol| !symbol.is_empty())
     })
 }
 
@@ -2999,6 +3004,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn platform_hidden_capture_frames_are_not_printed() {
+        let frames = [
+            Some(""),
+            Some(""),
+            Some("ntoskrnl.exe!KiRetireDpcList"),
+            Some("ntoskrnl.exe!KiIdleLoop"),
+        ];
+        assert_eq!(compact_frame_indices(&frames, true), [2, 3]);
     }
 
     #[test]

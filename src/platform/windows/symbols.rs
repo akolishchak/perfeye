@@ -74,6 +74,10 @@ fn basename(value: &str) -> &str {
     value.rsplit(['\\', '/']).next().unwrap_or(value)
 }
 
+fn is_etw_capture_frame(name: &str) -> bool {
+    matches!(name, "EtwpTraceStackWalk" | "EtwpLogKernelEvent")
+}
+
 #[cfg(windows)]
 fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> {
     #[link(name = "urlmon")]
@@ -107,6 +111,7 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
         std::process::id(),
         DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
     ));
+    eprintln!("perfscan: downloading Microsoft symbols: {}", id.name);
     let url: Vec<_> = OsStr::new(&url).encode_wide().chain(Some(0)).collect();
     let file: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let result = unsafe {
@@ -123,7 +128,10 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
         && let Ok(symbols) = Symbols::read(&temporary, id)
     {
         match std::fs::rename(&temporary, &target) {
-            Ok(()) => return Ok(Some(symbols)),
+            Ok(()) => {
+                eprintln!("perfscan: cached {} at {}", id.name, target.display());
+                return Ok(Some(symbols));
+            }
             Err(_) if target.is_file() => {
                 let _ = std::fs::remove_file(&temporary);
                 return Symbols::read(&target, id).map(Some);
@@ -135,6 +143,7 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
         }
     }
     let _ = std::fs::remove_file(&temporary);
+    eprintln!("perfscan: Microsoft symbols unavailable for {}", id.name);
     Ok(None)
 }
 
@@ -243,7 +252,14 @@ impl Symbols {
         let name = rustc_demangle::try_demangle(&f.name)
             .map(|n| format!("{n:#}"))
             .unwrap_or_else(|_| f.name.clone());
-        let mut value = format!("{name} (in {})", basename(image));
+        // These functions perform ETW's stack capture. They are not part of
+        // the operation being sampled, so retain their position while asking
+        // the common reporter not to display them.
+        if is_etw_capture_frame(&name) {
+            return Some(String::new());
+        }
+        let module = basename(image);
+        let mut value = format!("{module}!{name} (in {module})");
         if let Some(line) = self
             .lines
             .partition_point(|line| line.start <= rva)
@@ -322,7 +338,8 @@ pub(super) fn symbolicate_trace(
     if let Some(value) = std::env::var_os("PERFSCAN_SYMBOL_PATH") {
         roots.extend(std::env::split_paths(&value));
     }
-    let public_cache = directory.join("symbols");
+    let public_cache = std::env::temp_dir().join("perfscan-symbols");
+    roots.push(public_cache.clone());
     let mut cache = HashMap::<PdbId, Option<Symbols>>::new();
     let mut output = Vec::with_capacity(requests.len());
     for request in requests {
@@ -415,13 +432,26 @@ mod tests {
         };
         assert_eq!(
             symbols.resolve(115, "test.exe").as_deref(),
-            Some("work (in test.exe) (work.rs:7)")
+            Some("test.exe!work (in test.exe) (work.rs:7)")
         );
         assert_eq!(
             symbols.resolve(121, "test.exe").as_deref(),
-            Some("work (in test.exe)")
+            Some("test.exe!work (in test.exe)")
         );
         assert!(symbols.resolve(99, "test.exe").is_none());
         assert!(symbols.resolve(200, "test.exe").is_none());
+    }
+
+    #[test]
+    fn etw_capture_frames_are_hidden() {
+        let symbols = Symbols {
+            functions: vec![Function {
+                start: 100,
+                end: 200,
+                name: "EtwpTraceStackWalk".into(),
+            }],
+            lines: Vec::new(),
+        };
+        assert_eq!(symbols.resolve(115, "ntoskrnl.exe").as_deref(), Some(""));
     }
 }
