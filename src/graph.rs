@@ -882,6 +882,23 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
+        if has_waker
+            && episode_boundary
+            && reason != Some(WakeReason::ThreadExit)
+            && !self.is_target(wakee)
+        {
+            for candidate in &mut continuation {
+                if !wake_candidates
+                    .iter()
+                    .any(|waker| waker.root == candidate.root)
+                {
+                    // The recorded waker did not carry this request. Continuing
+                    // it through an external event loop is possible, but not a
+                    // scheduler-proven dependency of the original activation.
+                    candidate.ambiguous = true;
+                }
+            }
+        }
         let external_target_wake = has_waker
             && episode_boundary
             && reason != Some(WakeReason::ThreadExit)

@@ -391,6 +391,31 @@ fn returning_descendant_extends_fallback_to_later_target_quiescence() {
 }
 
 #[test]
+fn uncorrelated_wake_of_a_dependency_makes_its_return_ambiguous() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
+    let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 30),
+        switch_with_reason(20, 10, 30, RunEnd::Blocked),
+        switch_with_reason(25, 30, 40, RunEnd::Blocked),
+        wake(30, 40, 30),
+        switch_with_reason(31, 40, 30, RunEnd::Blocked),
+        wake(35, 30, 10),
+        switch_with_reason(36, 30, 10, RunEnd::Blocked),
+        wake(40, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
+
+    assert_eq!(graph.round_trips.len(), 1);
+    assert!(graph.round_trips[0].ambiguous);
+    assert_eq!(graph.confident_round_trips().count(), 0);
+}
+
+#[test]
 fn trace_end_does_not_turn_a_dormant_root_into_a_fallback() {
     let threads = threads(&[(10, 1), (20, 2)]);
     let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);

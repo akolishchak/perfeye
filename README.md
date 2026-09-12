@@ -231,6 +231,8 @@ A dormant root still open at the end of the trace, without either confirmation, 
 
 Each state retains a separate path for every root that reaches it. When different roots meet on one state, their histories through that state become **ambiguous**: the scheduler cannot identify which request owns the shared work. This uncertainty follows those histories forward. At completion, the graph checks the history selected to explain its timing and excludes the result if that history contains a conflict. An independent return can still be measured when the conflict occurred only on a side branch. Later exact returns can still close their matching roots.
 
+An external dependency can also return to a message loop and be awakened for unrelated work. When an ordinary wake resumes such a dependency but its waker does not carry the same root, the scheduler does not prove that the resumed work still belongs to the original episode. That continuation is retained as possible history but marked ambiguous. If it later returns to the target, it is excluded from confident latency results. A timer, interrupt, condition recheck, or thread exit does not create this conflict: it resumes the wait already being measured without claiming that another application request owns it.
+
 If an untracked external thread wakes a target `WAIT` already carrying a root, the existing root continues through the target. The waker has no state node to attach as a predecessor, so its contribution and relationship to the application request remain unknown.
 
 If the same client starts a new root while its earlier root is still active and has no dormant boundary, the earlier root is closed as abandoned and ambiguous. The overlapping activity provides no supported completion point for it.
@@ -315,7 +317,7 @@ Duplicate selections are removed, and unused places are filled by total critical
 
 Each critical-path segment contributes once to its visit's CPU, scheduling, or wait time. A segment ending at a wake remains clipped at that timestamp. Visit times sum to the group's critical duration; dividing each by the group's occurrence count produces the average contribution shown beside each step. Percentages use the whole path's latency as their denominator. Display rounding can produce a small difference between the sum of printed values and the printed average.
 
-Stack and scheduling evidence appears directly beneath the visits responsible for most of the latency. The largest visit is expanded, along with visits contributing at least 20% of the group's latency. The remaining visits retain their timing breakdown. Within an expanded visit, the largest state contribution and other states contributing at least 20% of that visit are examined. Their contributors are aggregated as follows:
+Stack and scheduling evidence appears directly beneath the visits responsible for most of the latency. The target is always shown. The largest visit and every visit contributing at least 20% of the group's latency are expanded with evidence. Within an expanded visit, the largest state contribution and other states contributing at least 20% of that visit are examined. Their contributors are aggregated as follows:
 
 | State | Contributor identity | Evidence retained |
 | --- | --- | --- |

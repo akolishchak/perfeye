@@ -291,7 +291,7 @@ pub fn print_analysis(
     );
     if graph.ambiguous_root_count() > 0 {
         println!(
-            "{} {} ambiguous root(s) excluded",
+            "{} {} ambiguous episode path(s) excluded",
             color("WARNING:", WARNING),
             graph.ambiguous_root_count(),
         );
@@ -558,7 +558,7 @@ fn append_diagnosis_stack_requests(
 ) {
     for index in diagnosis_pattern_indices(patterns, limit) {
         let group = &patterns[index];
-        for visit in expanded_visits(group) {
+        for visit in expanded_visits(group, graph.target_pid) {
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
                 let node = &graph.nodes[stack_node];
@@ -1375,7 +1375,7 @@ fn print_compact_stack(
     }
 }
 
-fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
+fn expanded_visits(pattern: &LatencyPattern, target_pid: i32) -> Vec<usize> {
     let largest = pattern
         .visits
         .iter()
@@ -1389,6 +1389,10 @@ fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
         .filter(|(index, work)| {
             work.times.total_ns() > 0
                 && (Some(*index) == largest
+                    || pattern
+                        .summary_threads
+                        .get(*index)
+                        .is_some_and(|thread| thread.0 == target_pid)
                     || work.times.total_ns().saturating_mul(100)
                         >= pattern
                             .total_span_ns
@@ -1490,7 +1494,7 @@ fn print_latency_diagnoses(
             println!(
                 "      Long path: repeated visits are summed by thread; times are averages per occurrence."
             );
-            let mut ranked = expanded_visits(pattern);
+            let mut ranked = expanded_visits(pattern, graph.target_pid);
             ranked.sort_by_key(|&i| std::cmp::Reverse(pattern.visits[i].times.total_ns()));
             for index in ranked {
                 let thread = pattern.summary_threads[index];
@@ -1548,7 +1552,7 @@ fn print_latency_diagnoses(
             )
         };
         println!("      {}", label(caller));
-        let expanded = expanded_visits(pattern);
+        let expanded = expanded_visits(pattern, graph.target_pid);
         let mut current = caller;
         for (visit, (kind, wake)) in wakes.iter().enumerate() {
             let sender = (wake.process_id, wake.thread_id);
@@ -2628,7 +2632,34 @@ mod tests {
             204
         );
         assert!(representative_route(pattern).unwrap().boundaries.len() > 40);
-        assert_eq!(expanded_visits(pattern).len(), 2);
+        assert_eq!(expanded_visits(pattern, -1).len(), 2);
+    }
+
+    #[test]
+    fn summarized_path_always_expands_the_target() {
+        let pattern = LatencyPattern {
+            total_span_ns: 101,
+            summary_threads: vec![(2, 20), (1, 10)],
+            visits: vec![
+                LatencyWork {
+                    times: StateTimes {
+                        run_ns: 100,
+                        ..StateTimes::default()
+                    },
+                    ..LatencyWork::default()
+                },
+                LatencyWork {
+                    times: StateTimes {
+                        run_ns: 1,
+                        ..StateTimes::default()
+                    },
+                    ..LatencyWork::default()
+                },
+            ],
+            ..LatencyPattern::default()
+        };
+
+        assert_eq!(expanded_visits(&pattern, 1), [0, 1]);
     }
 
     #[test]

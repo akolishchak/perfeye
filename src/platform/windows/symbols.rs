@@ -8,6 +8,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+use std::{
+    ffi::{OsString, c_void},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    sync::Mutex,
+};
+
+#[cfg(windows)]
+static DBGHELP: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PdbId {
     guid: [u8; 16],
@@ -57,6 +67,99 @@ struct Symbols {
 
 fn basename(value: &str) -> &str {
     value.rsplit(['\\', '/']).next().unwrap_or(value)
+}
+
+#[cfg(windows)]
+fn find_pdb_on_nt_symbol_path(id: &PdbId) -> Option<PathBuf> {
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    type Handle = *mut c_void;
+    type FindCallback = unsafe extern "system" fn(*const u16, *mut c_void) -> i32;
+
+    #[link(name = "dbghelp")]
+    unsafe extern "system" {
+        fn SymInitializeW(handle: Handle, search_path: *const u16, invade: i32) -> i32;
+        fn SymCleanup(handle: Handle) -> i32;
+        fn SymFindFileInPathW(
+            handle: Handle,
+            search_path: *const u16,
+            file: *const u16,
+            id: *mut c_void,
+            two: u32,
+            three: u32,
+            flags: u32,
+            found: *mut u16,
+            callback: Option<FindCallback>,
+            context: *mut c_void,
+        ) -> i32;
+        fn SymGetOptions() -> u32;
+        fn SymSetOptions(options: u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    let search = std::env::var_os("_NT_SYMBOL_PATH")?;
+    let search: Vec<_> = search.encode_wide().chain(Some(0)).collect();
+    let file: Vec<_> = std::ffi::OsStr::new(&id.name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let guid = Guid {
+        data1: u32::from_le_bytes(id.guid[..4].try_into().unwrap()),
+        data2: u16::from_le_bytes(id.guid[4..6].try_into().unwrap()),
+        data3: u16::from_le_bytes(id.guid[6..8].try_into().unwrap()),
+        data4: id.guid[8..].try_into().unwrap(),
+    };
+    let _guard = DBGHELP.lock().ok()?;
+    let handle = unsafe { GetCurrentProcess() };
+    const SYMOPT_EXACT_SYMBOLS: u32 = 0x0000_0400;
+    const SYMOPT_FAIL_CRITICAL_ERRORS: u32 = 0x0000_0200;
+    const SYMOPT_NO_PROMPTS: u32 = 0x0008_0000;
+    const SSRVOPT_GUIDPTR: u32 = 0x0008;
+    unsafe {
+        SymSetOptions(
+            SymGetOptions()
+                | SYMOPT_EXACT_SYMBOLS
+                | SYMOPT_FAIL_CRITICAL_ERRORS
+                | SYMOPT_NO_PROMPTS,
+        );
+        if SymInitializeW(handle, search.as_ptr(), 0) == 0 {
+            return None;
+        }
+    }
+    let mut found = vec![0u16; 32_768];
+    let ok = unsafe {
+        SymFindFileInPathW(
+            handle,
+            std::ptr::null(),
+            file.as_ptr(),
+            (&raw const guid).cast_mut().cast(),
+            id.age,
+            0,
+            SSRVOPT_GUIDPTR,
+            found.as_mut_ptr(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { SymCleanup(handle) };
+    (ok != 0).then(|| {
+        let end = found.iter().position(|&c| c == 0).unwrap_or(found.len());
+        PathBuf::from(OsString::from_wide(&found[..end]))
+    })
+}
+
+#[cfg(not(windows))]
+fn find_pdb_on_nt_symbol_path(_id: &PdbId) -> Option<PathBuf> {
+    None
 }
 
 impl Symbols {
@@ -273,6 +376,14 @@ pub(super) fn symbolicate_trace(
                             found = Some(symbols);
                             break;
                         }
+                        Err(e) => mismatch = Some(e),
+                    }
+                }
+                if found.is_none()
+                    && let Some(candidate) = find_pdb_on_nt_symbol_path(id)
+                {
+                    match Symbols::read(&candidate, id) {
+                        Ok(symbols) => found = Some(symbols),
                         Err(e) => mismatch = Some(e),
                     }
                 }
