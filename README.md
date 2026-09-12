@@ -21,8 +21,6 @@ cargo run --release --bin perfscan -- analyze TRACE --process application
 # Start at a known request boundary after initialization (seconds into TRACE).
 cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --from 0.5
 
-# Export the detailed graph.
-cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --dot graph.dot
 ```
 
 Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name or an unambiguous substring can be used. Without a selector, `perfscan` chooses the positive-PID process with the most reconstructed CPU time; specify `--pid` on Windows to avoid selecting the System process.
@@ -408,18 +406,6 @@ This creates several limits:
 - Exact request identity cannot be recovered after roots merge without an additional correlation source.
 
 The current graph input has no IPC message, lock, or application activity identifiers. Missing relationships remain unattributed, overlapping relationships remain ambiguous, and unfinished relationships remain censored.
-
-## DOT graph export
-
-`--dot FILE` writes every reconstructed state node and edge. Nodes include process, thread, state, duration, CPU for `RUN`, and switch-out stack signature.
-
-- green nodes are `RUN`;
-- yellow nodes are `READY`;
-- blue nodes are `WAIT`;
-- solid gray edges are continuations;
-- dashed blue edges are wakes.
-
-The export is a graph description. Rendering it is a separate Graphviz operation, and a graph from a large trace can be expensive to render in full.
 
 ## Platform adapter contract
 
