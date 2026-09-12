@@ -16,14 +16,13 @@ Use the target PID from that recording's `.lab.txt`, not a PID from a previous r
 
 Keep private application PDBs beside the ETL. Their GUID and age must match the image identity recorded in the trace; a newly rebuilt PDB cannot replace an older recording's PDB. Additional local directories can be supplied with `PERFSCAN_SYMBOL_PATH` (the operating system's path-list separator).
 
-On Windows, perfscan also uses the standard `_NT_SYMBOL_PATH` through DbgHelp and SymSrv. For example, this downloads only the exact PDB versions required by the reported stacks and caches them in `C:\Symbols`:
+On Windows, perfscan automatically downloads public symbols required by the reported stacks from Microsoft's symbol service. Exact PDBs are cached in a `symbols` directory beside the ETL:
 
 ```powershell
-$env:_NT_SYMBOL_PATH = 'srv*C:\Symbols*https://msdl.microsoft.com/download/symbols'
 .\target\release\perfscan.exe analyze .\trace.etl --process msedge.exe
 ```
 
-The Debugging Tools for Windows installation must provide a compatible `dbghelp.dll` and `symsrv.dll` for symbol-server entries. When perfscan runs on Linux or macOS, it cannot invoke SymSrv; copy the populated symbol cache beside the trace or name it with `PERFSCAN_SYMBOL_PATH`. PDB inline call chains are not expanded yet.
+Downloaded files are checked against the GUID and age recorded in the ETL before they enter the cache. Private symbols can still be placed beside the trace or supplied through `PERFSCAN_SYMBOL_PATH`. When perfscan runs on Linux or macOS, it does not download Windows symbols. PDB inline call chains are not expanded yet.
 
 ## Scheduler and stack mapping
 
