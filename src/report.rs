@@ -923,7 +923,7 @@ fn latency_patterns(
 fn starts_new_visit(graph: &GraphBuilder, previous: &PathSegment, next: &PathSegment) -> bool {
     let previous = &graph.nodes[previous.node];
     let next = &graph.nodes[next.node];
-    previous.thread_id != next.thread_id || previous.kind == StateKind::Wait
+    previous.thread_id != next.thread_id
 }
 
 fn path_visit_threads(graph: &GraphBuilder, path: &[PathSegment]) -> Vec<(i32, u64)> {
@@ -2732,7 +2732,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_wakes_split_blocking_phases_on_the_same_thread() {
+    fn repeated_wakes_remain_one_visit_on_the_same_thread() {
         let threads = [(10, 1), (20, 2), (70, 7)]
             .into_iter()
             .map(|(tid, pid)| {
@@ -2774,7 +2774,7 @@ mod tests {
         let result = latency_candidates(&graph, &HashMap::new());
         let group = &result.patterns[0];
         assert_eq!(group.total_span_ns, 25);
-        assert_eq!(group.visits.len(), 3);
+        assert_eq!(group.visits.len(), 1);
         assert_eq!(
             group
                 .visits
@@ -2783,16 +2783,15 @@ mod tests {
                 .sum::<u64>(),
             25
         );
-        for visit in &group.visits[..2] {
-            let waits = material_contributors(visit, StateKind::Wait);
-            assert_eq!(waits.len(), 1);
-            assert_eq!(waits[0].1.total_ns, 5);
-            assert_eq!(
-                graph.wake_sites[waits[0].1.wake_site.unwrap()].thread_id,
-                70
-            );
-        }
-        assert_eq!(group.visits[2].times.wait_ns, 0);
+        assert_eq!(group.visits[0].times.wait_ns, 10);
+        let waits = material_contributors(&group.visits[0], StateKind::Wait);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].1.total_ns, 10);
+        assert_eq!(waits[0].1.intervals, 2);
+        assert_eq!(
+            graph.wake_sites[waits[0].1.wake_site.unwrap()].thread_id,
+            70
+        );
     }
 
     #[test]
@@ -3059,7 +3058,7 @@ mod tests {
         let group = &candidates.patterns[0];
         assert_eq!(group.count, 2);
         assert_eq!(group.spans, [60, 60]);
-        assert_eq!(group.visits.len(), 2);
+        assert_eq!(group.visits.len(), 1);
         assert_eq!(group.visits[0].times.wait_ns, 80);
         assert_eq!(group.routes.len(), 1);
         assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
