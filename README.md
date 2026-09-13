@@ -284,11 +284,11 @@ The initiating client process and the completion mode are also part of the signa
 
 Thread IDs and thread names are execution instances rather than code identity, so they do not enter the signature. Equivalent work can therefore group across workers in a thread pool. Perfscan retains the concrete thread route of every occurrence. It reports the most frequent route, its frequency when alternatives exist, and the process, thread ID, and available name for each participant. The route is assembled directly from the recorded waker and wakee of each boundary; blocking boundaries identify the thread that blocked.
 
-The diagnosis follows this route and places each thread's latency contribution beside its work. A **visit** is consecutive work on one thread along the critical path. It ends when the path moves to another thread. A return starts a new visit, so work before the handoff and after the return is accumulated separately. Preemptions, waits, and resumptions stay together while the selected path remains on the same thread. The waker responsible for ending a measured wait is retained with its blocking-stack evidence.
+The diagnosis follows this route and places each thread's latency contribution beside its work. A **visit** is one continuous phase on a thread along the critical path. It ends when the path moves to another thread or when the thread blocks. The wait belongs to the visit that blocked; resuming starts a new visit, even on the same thread. A preemption does not end a visit because the thread remains runnable. The waker responsible for ending a measured wait is retained with that visit's blocking-stack evidence.
 
-Visits align across occurrences by their position in the ordered wake sequence used for grouping. This allows equivalent work to aggregate across different pool workers. Thread IDs illustrate the most common route; when other routes occur, the report states that the averages cover the whole group. Evidence from another worker identifies that worker explicitly. An incoming waker with no recorded preceding connection is identified separately. Round-trip completion and the fallback stopping point are labeled.
+Visits align across occurrences by their position in the ordered boundary sequence used for grouping. This allows equivalent work to aggregate across different pool workers. Thread IDs illustrate the most common route; when other routes occur, the report states that the averages cover the whole group. Evidence from another worker identifies that worker explicitly. An incoming waker with no recorded preceding connection is identified separately. Round-trip completion and the fallback stopping point are labeled.
 
-For a long path with more than 32 activation/handoff boundaries, the diagnosis sums repeated visits by actual process and thread. This exposes contributors to a continuous backlog without printing hundreds of repeated steps. The complete ordered stack signature still determines grouping, and an occurrence still means one completed episode—not one visit or queued request.
+Every visit retains its position, timing, and stack evidence. For a path longer than 32 visits, the terminal report may replace consecutive small visits with an explicit gap that reports their count and combined time. It never moves that time into a displayed visit. The first visit, final visit, and every visit contributing at least 20% of the group's latency remain visible.
 
 Before grouping, each captured address is resolved to its function and loaded image. Instruction offsets and source-line positions are removed, so two samples in the same call chain match even when they stopped at different instructions. If a frame cannot be resolved, its address is retained as the conservative identity for that frame.
 
@@ -323,7 +323,7 @@ Stack and scheduling evidence appears directly beneath the visits responsible fo
 | --- | --- | --- |
 | `RUN` | Process and exact thread | Combined CPU time and the strongest observed preemption stack for that thread. |
 | `READY` | Exact delayed thread, with its owning process | Combined scheduling delay, direct replacement threads, periods when every observed CPU was busy, and the threads running in those periods. |
-| `WAIT` | Process and user blocking-stack signature | Combined wait time, representative blocked thread, blocking stack, and later waker. |
+| `WAIT` | Process and blocking-stack signature at one ordered visit | Combined wait time across matching episodes, representative blocked thread, blocking stack, and later waker. |
 
 The largest contributor is always retained. Up to two more are retained when each accounts for at least 20% of its state category.
 
@@ -341,11 +341,11 @@ A wake can also run in interrupt context, for example when I/O finishes. Its ker
 
 ### Blocking stacks
 
-For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site. Equivalent waits can aggregate across worker threads because thread identity is outside the signature. A user stack identifies application code; when it is absent, an available kernel stack still identifies the boundary. The episode is unclassified only when neither stack was captured. The wake into the following state identifies the observed waker when a wake edge exists.
+For `RUN → WAIT`, the switch-out stack identifies the code executing when the thread blocked. The following `WAIT` interval is associated with that blocking site and remains a separate ordered visit from later waits in the same episode. Equivalent waits at the same position can aggregate across matching episodes and pool workers because thread identity is outside the signature. A user stack identifies application code; when it is absent, an available kernel stack still identifies the boundary. The episode is unclassified only when neither stack was captured. The wake into the following state identifies the observed waker when a wake edge exists.
 
 The recorded wake reason distinguishes ordinary wakes, timeout expiry, interruption, and operation restart. A timeout ends the wait without adding a waking-thread dependency. The report displays the recorded reason; when waits at the same site ended for different reasons, it identifies that variation. A wait resumed without a recorded wake retains an unknown reason.
 
-When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. In compact kernel stacks without source locations, both leaf frames and deeper callers are retained, so scheduling entry points do not occupy the entire display. User stacks without source locations retain the first four frames.
+When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. In compact kernel stacks without source locations, both leaf frames and deeper callers are retained, so scheduling entry points do not occupy the entire display. User stacks without source locations retain the first seven frames.
 
 The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
