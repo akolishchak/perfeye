@@ -508,8 +508,8 @@ fn print_analysis(
 ) {
     let mut symbol_requests = report::grouping_stack_requests(graph);
     let mut symbols = resolve_symbols(trace, &symbol_requests);
-    let mut diagnosis_requests =
-        report::reported_stack_requests(inventory, graph, top, &symbol_requests, &symbols);
+    let prepared = report::prepare_analysis(inventory, graph, top, &symbol_requests, &symbols);
+    let mut diagnosis_requests = report::reported_stack_requests(graph, &prepared);
     let grouping_requests: HashSet<_> = symbol_requests.iter().copied().collect();
     diagnosis_requests.retain(|request| !grouping_requests.contains(request));
     let known_symbols: HashMap<_, _> = symbol_requests
@@ -533,7 +533,7 @@ fn print_analysis(
     let diagnosis_symbols = resolve_symbols(trace, &diagnosis_requests);
     symbol_requests.extend(diagnosis_requests);
     symbols.extend(diagnosis_symbols);
-    report::print_analysis(inventory, graph, top, &symbol_requests, &symbols);
+    report::print_analysis(inventory, graph, &prepared, &symbol_requests, &symbols);
 }
 
 fn resolve_symbols(
