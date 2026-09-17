@@ -18,7 +18,7 @@ start_recording() {
     chmod 600 "$trace_file.kallsyms"
     echo "Recording $preset for ${seconds}s to $trace_file..."
     sudo -n perf record -a -o "$trace_file" --call-graph dwarf,8192 \
-        -m 1024 -c 1 --clockid mono --sample-cpu --timestamp --no-buildid-cache \
+        -m 1024 -c 1 --clockid mono --sample-cpu --timestamp --no-buildid-cache --buildid-all \
         -e sched:sched_switch -e sched:sched_waking -e sched:sched_wakeup_new \
         --delay=-1 --control="fifo:$control_dir/control,$control_dir/ack" \
         -- sleep "$((seconds + 2))" >"$record_log" 2>&1 &

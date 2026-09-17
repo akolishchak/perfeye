@@ -1,6 +1,8 @@
 # Linux capture
 
-The Linux backend reads uncompressed, little-endian `perf.data` files on x86-64 and arm64. It uses the installed `perf` executable for decoding, DWARF stack unwinding, and symbol lookup. `perf` must be built with Python, libtraceevent, and DWARF support; `perf version --build-options` lists those capabilities.
+The Linux backend reads uncompressed, little-endian `perf.data` files directly on x86-64 and arm64. Perfscan parses the container, metadata, tracepoint payloads, scheduler samples, and recorded stack snapshots itself. It uses the tracepoint layouts embedded in each recording instead of assuming the field offsets of the current kernel.
+
+The `perf` command is required to record a trace, but not to analyze one. Analysis does not require Python or libtraceevent. User stacks are unwound in-process from the recorded registers, stack bytes, memory mappings, and ELF unwind information. GNU `addr2line` is used only when a displayed address needs a function name or source line; analysis still works with unresolved addresses when it is unavailable.
 
 ## Record and analyze
 
@@ -21,7 +23,11 @@ It starts the lab processes blocked, begins system-wide scheduler recording, wai
 For an already-running application, record a short system-wide window:
 
 ```sh
-sudo perf record -a -o trace.data -e sched:sched_switch -e sched:sched_waking -e sched:sched_wakeup_new --call-graph dwarf,8192 -m 1024 -c 1 --clockid mono -- sleep 3
+sudo perf record -a -o trace.data --call-graph dwarf,8192 \
+  -m 1024 -c 1 --clockid mono --sample-cpu --timestamp \
+  --no-buildid-cache --buildid-all \
+  -e sched:sched_switch -e sched:sched_waking -e sched:sched_wakeup_new \
+  -- sleep 3
 target/release/perfscan processes trace.data
 target/release/perfscan analyze trace.data --pid 1234
 ```
@@ -62,23 +68,25 @@ This distinction requires resolved kernel frames for both events. With absent or
 
 ## Symbols and capture integrity
 
-Keep the recorded executables and their debug files available at their recorded locations. Rebuilding an executable can prevent symbol lookup for an older recording. The launcher also saves the running kernel's symbol table so kernel addresses can be resolved during later unprivileged analysis. For a manual recording, this optional companion file can be created on the recording host before rebooting:
+Keep the recorded executables and their debug files available at their recorded locations. `--buildid-all` stores their build IDs in the trace. Perfscan compares those IDs with the files it opens and does not unwind or symbolize through a proven mismatch. Older recordings without user build IDs remain readable, but cannot detect that an executable was rebuilt in place.
+
+The launcher also saves the running kernel's symbol table so kernel addresses can be resolved during later unprivileged analysis. For a manual recording, this optional companion file can be created on the recording host before rebooting:
 
 ```sh
 sudo cat /proc/kallsyms > trace.data.kallsyms
 chmod 600 trace.data.kallsyms
 ```
 
-The reader first checks native record headers for loss, throttling, and invalid sizes. It then streams events through the two existing analysis passes and retains a table of unique resolved addresses for reporting. Missing user stacks remain missing; kernel frames are kept separately. The 8 KiB snapshot limit, unwinding failures, and unavailable debug information can reduce stack coverage even when scheduler events are complete.
+The reader validates the header and feature tables, reads metadata and samples in bounded timestamp order, and rejects loss, throttling, invalid record sizes, unsupported sample layouts, and compressed recordings. It then stores one compact decoded event stream for the inventory and graph passes. Symbol lookup is lazy: only addresses selected for the final report are sent to `addr2line`.
 
-Symbol lookup allows up to 10 seconds per response: GNU addr2line can take several seconds to initialize large Rust debug files. This changes only the reader's temporary perf configuration, not the user's settings or recording options.
+Missing user stacks remain missing; kernel frames are kept separately. The 8 KiB snapshot limit, unavailable executable files, build-ID mismatches, incomplete unwind information, and unavailable debug information can reduce stack coverage even when scheduler events are complete.
 
-Recorded loss, throttling, malformed exports, and timestamp regressions stop Linux analysis. This prevents a known incomplete stream from producing an apparently valid diagnosis. Absence of these errors is a trace-integrity check, not a guarantee that every stack unwound or that scheduler wakes identify application requests.
+Recorded loss, throttling, malformed records, and timestamp regressions stop Linux analysis. This prevents a known incomplete stream from producing an apparently valid diagnosis. Absence of these errors is a trace-integrity check, not a guarantee that every stack unwound or that scheduler wakes identify application requests.
 
-Decoder tests run with `cargo test`. An additional test passes a manufactured native file through the installed perf exporter, checking event ordering, stack ownership, interrupt wakes, ELF symbols, and source lines without tracing privileges:
+Decoder tests run with `cargo test`. One test passes a manufactured file directly through the native reader and checks event ordering, replay, stack ownership, interrupt wakes, integrity failures, ELF symbols, and source lines without tracing privileges:
 
 ```sh
-cargo test native_perf_export -- --ignored
+cargo test native_perf_reader
 ```
 
-That test validates the reader/exporter integration. Live recordings are still needed to evaluate capture overhead, event loss, and stack coverage on a particular kernel and workload.
+Live recordings are still needed to evaluate capture overhead, event loss, and stack coverage on a particular kernel and workload.

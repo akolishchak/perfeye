@@ -1,7 +1,8 @@
-//! A tiny, manufactured perf.data file exercises the actual perf/Python bridge
-//! without perf_event_open privileges. It is not a live capture validation.
+//! A tiny manufactured perf.data file exercises the native reader without
+//! perf_event_open privileges. It is not a live capture validation.
 use super::*;
 use crate::inventory::Inventory;
+use std::process::Command;
 
 fn u32le(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend(value.to_le_bytes());
@@ -272,8 +273,7 @@ extern "C" fn perfscan_linux_symbol_fixture() -> u32 {
 }
 
 #[test]
-#[ignore = "requires installed perf with Python/libtraceevent; no tracing privilege required"]
-fn native_perf_export() {
+fn native_perf_reader() {
     assert_eq!(perfscan_linux_symbol_fixture(), 42);
     let binary = std::env::current_exe().unwrap();
     let nm = Command::new("nm")
@@ -289,7 +289,8 @@ fn native_perf_export() {
         .unwrap();
     let address =
         u64::from_str_radix(symbol.split_whitespace().nth(2).unwrap(), 16).unwrap() + 0x400000;
-    let temporary = TemporaryFile::create(b"").unwrap();
+    let (temporary, output) = TemporaryFile::open(".data").unwrap();
+    drop(output);
     let readelf = Command::new("readelf")
         .arg("-lW")
         .arg(&binary)
