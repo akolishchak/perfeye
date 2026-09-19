@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn stack_signature(frames: &[u64]) -> Option<u64> {
+pub(super) fn stack_signature<'a>(frames: impl IntoIterator<Item = &'a u64>) -> Option<u64> {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut count = 0;
     for address in frames {
@@ -31,12 +31,28 @@ pub(super) fn preferred_stack(node: &crate::graph::Node) -> (bool, &[u64]) {
     }
 }
 
-pub(super) fn preferred_slice_stack(slice: &RunSlice) -> &[u64] {
-    if !slice.user_stack.is_empty() {
-        &slice.user_stack
-    } else {
-        &slice.kernel_stack
-    }
+pub(super) fn slice_stack_signature(slice: &RunSlice) -> Option<u64> {
+    stack_signature(slice.kernel_stack.iter().chain(&slice.user_stack))
+}
+
+pub(super) fn append_stack_requests(
+    thread_id: u64,
+    process_id: i32,
+    kernel_stack: &[u64],
+    user_stack: &[u64],
+    requests: &mut Vec<SymbolRequest>,
+) {
+    requests.extend(
+        kernel_stack
+            .iter()
+            .take(REPORTED_FRAME_COUNT)
+            .chain(user_stack.iter().take(REPORTED_FRAME_COUNT))
+            .map(|&address| SymbolRequest {
+                thread_id,
+                process_id,
+                address,
+            }),
+    );
 }
 
 pub(super) fn source_location(symbol: &str) -> Option<&str> {
@@ -68,35 +84,37 @@ pub(super) fn compact_function(symbol: &str) -> String {
 pub(super) fn print_compact_stack(
     thread_id: u64,
     process_id: i32,
-    frames: &[u64],
+    kernel_stack: &[u64],
+    user_stack: &[u64],
     resolved: &HashMap<SymbolRequest, &Option<String>>,
     indent: &str,
 ) {
-    if frames.is_empty() {
+    if kernel_stack.is_empty() && user_stack.is_empty() {
         println!("{indent}code: <no stack captured>");
         return;
     }
-    let descriptions: Vec<_> = frames
-        .iter()
-        .take(REPORTED_FRAME_COUNT)
-        .map(|&address| {
+    println!("{indent}{}", color("code (leaf first):", DIM));
+    for (frames, kind) in [(kernel_stack, "kernel"), (user_stack, "user")] {
+        for &address in frames.iter().take(REPORTED_FRAME_COUNT) {
             let request = SymbolRequest {
                 thread_id,
                 address,
                 process_id,
             };
-            resolved.get(&request).and_then(|symbol| symbol.as_deref())
-        })
-        .collect();
-    println!("{indent}{}", color("code (leaf first):", DIM));
-    for (index, description) in descriptions.into_iter().enumerate() {
-        match description {
-            Some("") => {}
-            Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
-            None => println!(
-                "{indent}  → {}",
-                color(format_args!("{:#018x} <unresolved>", frames[index]), DIM)
-            ),
+            match resolved.get(&request).and_then(|symbol| symbol.as_deref()) {
+                Some("") => {}
+                Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
+                None => println!(
+                    "{indent}  → {}",
+                    color(format_args!("{address:#018x} <unresolved>"), DIM)
+                ),
+            }
+        }
+        if frames.len() > REPORTED_FRAME_COUNT {
+            println!(
+                "{indent}  … {} {kind} frame(s) omitted …",
+                frames.len() - REPORTED_FRAME_COUNT
+            );
         }
     }
 }
@@ -117,4 +135,15 @@ pub(super) fn has_resolved_frame(
             .and_then(|symbol| symbol.as_deref())
             .is_some_and(|symbol| !symbol.is_empty() && !symbol.contains("<unresolved>"))
     })
+}
+
+pub(super) fn has_resolved_stack(
+    thread_id: u64,
+    process_id: i32,
+    kernel_stack: &[u64],
+    user_stack: &[u64],
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) -> bool {
+    has_resolved_frame(thread_id, process_id, kernel_stack, resolved)
+        || has_resolved_frame(thread_id, process_id, user_stack, resolved)
 }

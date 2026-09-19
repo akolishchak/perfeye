@@ -86,15 +86,15 @@ pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Ve
         .filter_map(|thread| {
             strongest_repeated_site(thread).map(|sample| {
                 let node = &graph.nodes[sample.node];
-                preferred_stack(node)
-                    .1
-                    .iter()
-                    .take(REPORTED_FRAME_COUNT)
-                    .map(move |&address| SymbolRequest {
-                        thread_id: thread.thread_id,
-                        process_id: thread.process_id,
-                        address,
-                    })
+                let mut requests = Vec::new();
+                append_stack_requests(
+                    thread.thread_id,
+                    thread.process_id,
+                    &node.kernel_stack,
+                    &node.user_stack,
+                    &mut requests,
+                );
+                requests.into_iter()
             })
         })
         .flatten()
@@ -150,8 +150,13 @@ pub(super) fn print_target_cpu_usage(
         );
         if let Some(site) = strongest_repeated_site(thread) {
             let node = &graph.nodes[site.node];
-            let (_, frames) = preferred_stack(node);
-            if !has_resolved_frame(node.thread_id, node.process_id, frames, &resolved) {
+            if !has_resolved_stack(
+                node.thread_id,
+                node.process_id,
+                &node.kernel_stack,
+                &node.user_stack,
+                &resolved,
+            ) {
                 println!("      code not localized: no resolved stack repeated at preemption");
                 continue;
             }
@@ -162,7 +167,8 @@ pub(super) fn print_target_cpu_usage(
             print_compact_stack(
                 thread.thread_id,
                 thread.process_id,
-                frames,
+                &node.kernel_stack,
+                &node.user_stack,
                 &resolved,
                 "      ",
             );

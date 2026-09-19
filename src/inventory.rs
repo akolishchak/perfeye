@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::event::{Event, EventConsumer, EventKind, RunEnd, StackKind, StackStatus, StackTiming};
 
@@ -21,9 +22,27 @@ pub struct RunSlice {
     pub start_ns: u64,
     pub end_ns: u64,
     pub preempted: bool,
+    pub blocked: bool,
     pub kernel_stack: Vec<u64>,
     pub user_stack: Vec<u64>,
     pub user_stack_timing: Option<StackTiming>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeRecord {
+    pub timestamp_ns: u64,
+    pub wakee_thread_id: u64,
+    pub waker_thread_id: Option<u64>,
+    pub stack_thread_id: u64,
+    pub stack_process_id: i32,
+    pub(crate) kernel_stack: Option<usize>,
+    pub(crate) user_stack: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackTarget {
+    Run(usize),
+    Wake(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +79,7 @@ pub struct Inventory {
     pub runnable_events: u64,
     pub idle_events: u64,
     pub run_slices: Vec<RunSlice>,
+    pub wakes: Vec<WakeRecord>,
     pub idle_intervals: Vec<CpuInterval>,
     pub switch_continuity_mismatches: u64,
     pub dispatch_target_mismatches: u64,
@@ -72,9 +92,36 @@ pub struct Inventory {
     pending_dispatch_by_cpu: HashMap<u32, u64>,
     pending_blocks: HashSet<u64>,
     idle_by_cpu: HashMap<u32, u64>,
+    wake_stacks: Vec<Vec<u64>>,
+    wake_stack_ids: HashMap<u64, Vec<usize>>,
 }
 
 impl Inventory {
+    fn intern_wake_stack(&mut self, frames: &[u64]) -> usize {
+        let mut hasher = DefaultHasher::new();
+        frames.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some(stack) = self
+            .wake_stack_ids
+            .get(&hash)
+            .into_iter()
+            .flatten()
+            .find(|&&stack| self.wake_stacks[stack] == frames)
+        {
+            return *stack;
+        }
+        let stack = self.wake_stacks.len();
+        self.wake_stacks.push(frames.to_vec());
+        self.wake_stack_ids.entry(hash).or_default().push(stack);
+        stack
+    }
+
+    pub fn wake_stacks(&self, wake: usize) -> (&[u64], &[u64]) {
+        let wake = &self.wakes[wake];
+        let stack = |id: Option<usize>| id.map_or(&[][..], |id| self.wake_stacks[id].as_slice());
+        (stack(wake.kernel_stack), stack(wake.user_stack))
+    }
+
     /// Clip measured CPU and idle intervals to a selected analysis window.
     /// Keep full-file metadata and integrity findings, including earlier loss.
     pub fn retain_from(&mut self, start_ns: u64) {
@@ -91,6 +138,7 @@ impl Inventory {
             *self.slices_by_thread.entry(slice.thread_id).or_default() += 1;
             true
         });
+        self.wakes.retain(|wake| wake.timestamp_ns >= start_ns);
         self.idle_intervals.retain_mut(|interval| {
             interval.start_ns = interval.start_ns.max(start_ns);
             interval.start_ns < interval.end_ns
@@ -165,9 +213,9 @@ impl Inventory {
 }
 
 impl EventConsumer for Inventory {
-    type StackTarget = usize;
+    type StackTarget = StackTarget;
 
-    fn event(&mut self, event: Event) -> Result<Option<usize>, String> {
+    fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
         self.raw_events += 1;
         self.first_timestamp_ns.get_or_insert(event.timestamp_ns);
         if event.timestamp_ns < self.last_timestamp_ns {
@@ -197,7 +245,24 @@ impl EventConsumer for Inventory {
                 self.block_events += 1;
                 self.pending_blocks.insert(event.thread_id);
             }
-            EventKind::Wake { .. } => self.runnable_events += 1,
+            EventKind::Wake {
+                wakee,
+                waker,
+                reason: _,
+            } => {
+                self.runnable_events += 1;
+                let wake = self.wakes.len();
+                self.wakes.push(WakeRecord {
+                    timestamp_ns: event.timestamp_ns,
+                    wakee_thread_id: wakee,
+                    waker_thread_id: waker,
+                    stack_thread_id: event.thread_id,
+                    stack_process_id: event.process_id,
+                    kernel_stack: None,
+                    user_stack: None,
+                });
+                return Ok(Some(StackTarget::Wake(wake)));
+            }
             EventKind::Idle { entered } => {
                 self.idle_events += 1;
                 if entered {
@@ -253,11 +318,12 @@ impl EventConsumer for Inventory {
                     preempted: running.thread_id == event.thread_id
                         && !blocked
                         && reason == RunEnd::Preempted,
+                    blocked,
                     kernel_stack: Vec::new(),
                     user_stack: Vec::new(),
                     user_stack_timing: None,
                 });
-                stack_target = Some(slice);
+                stack_target = Some(StackTarget::Run(slice));
             } else {
                 self.prefix_switches += 1;
                 self.pending_blocks.remove(&event.thread_id);
@@ -278,28 +344,51 @@ impl EventConsumer for Inventory {
     }
     fn stack(
         &mut self,
-        targets: &[usize],
+        targets: &[StackTarget],
         kind: StackKind,
         mut frames: Vec<u64>,
         timing: StackTiming,
     ) {
-        for (index, &slice) in targets.iter().enumerate() {
-            let destination = match kind {
-                StackKind::Kernel => &mut self.run_slices[slice].kernel_stack,
-                StackKind::User => {
+        let wake_stack = targets
+            .iter()
+            .any(|target| match target {
+                StackTarget::Wake(wake) => {
+                    kind == StackKind::Kernel || self.wakes[*wake].waker_thread_id.is_some()
+                }
+                StackTarget::Run(_) => false,
+            })
+            .then(|| self.intern_wake_stack(&frames));
+        for (index, &target) in targets.iter().enumerate() {
+            let destination = match (target, kind) {
+                (StackTarget::Run(slice), StackKind::Kernel) => {
+                    Some(&mut self.run_slices[slice].kernel_stack)
+                }
+                (StackTarget::Run(slice), StackKind::User) => {
                     self.run_slices[slice].user_stack_timing = Some(timing);
-                    &mut self.run_slices[slice].user_stack
+                    Some(&mut self.run_slices[slice].user_stack)
+                }
+                (StackTarget::Wake(wake), StackKind::Kernel) => {
+                    self.wakes[wake].kernel_stack = wake_stack;
+                    None
+                }
+                (StackTarget::Wake(wake), StackKind::User) => {
+                    if self.wakes[wake].waker_thread_id.is_some() {
+                        self.wakes[wake].user_stack = wake_stack;
+                    }
+                    None
                 }
             };
-            *destination = if index + 1 == targets.len() {
-                std::mem::take(&mut frames)
-            } else {
-                frames.clone()
-            };
+            if let Some(destination) = destination {
+                *destination = if index + 1 == targets.len() {
+                    std::mem::take(&mut frames)
+                } else {
+                    frames.clone()
+                };
+            }
         }
     }
 
-    fn stack_status(&mut self, _thread_id: u64, _targets: &[usize], status: StackStatus) {
+    fn stack_status(&mut self, _thread_id: u64, _targets: &[StackTarget], status: StackStatus) {
         match status {
             StackStatus::Header(StackKind::Kernel) => self.kernel_stack_headers += 1,
             StackStatus::Header(StackKind::User) => self.user_stack_headers += 1,
@@ -412,5 +501,36 @@ mod tests {
         assert_eq!(inventory.idle_intervals[0].cpu_id, 3);
         assert_eq!(inventory.idle_intervals[0].start_ns, 100);
         assert_eq!(inventory.idle_intervals[0].end_ns, 140);
+    }
+
+    #[test]
+    fn retains_wake_stacks_for_backward_context() {
+        let mut inventory = Inventory::default();
+        let target = inventory
+            .event(event(
+                100,
+                20,
+                EventKind::Wake {
+                    wakee: 10,
+                    waker: Some(20),
+                    reason: Some(crate::event::WakeReason::Awakened),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        inventory.stack(
+            &[target],
+            StackKind::Kernel,
+            vec![1, 2],
+            StackTiming::AtEvent,
+        );
+        inventory.stack(
+            &[target],
+            StackKind::User,
+            vec![3, 4],
+            StackTiming::Deferred,
+        );
+        assert_eq!(inventory.wakes.len(), 1);
+        assert_eq!(inventory.wake_stacks(0), (&[1, 2][..], &[3, 4][..]));
     }
 }

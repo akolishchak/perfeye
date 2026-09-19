@@ -35,7 +35,8 @@ pub(super) struct CompetitorStack {
     pub(super) snapshots: usize,
     pub(super) thread_id: u64,
     pub(super) thread_ids: HashSet<u64>,
-    pub(super) frames: Vec<u64>,
+    pub(super) kernel_stack: Vec<u64>,
+    pub(super) user_stack: Vec<u64>,
     first_slice: usize,
 }
 
@@ -44,6 +45,76 @@ pub(super) struct SchedulingIndex {
     idle_ranges: Vec<(u64, u64)>,
     slices_by_start: HashMap<(u32, u64), usize>,
     slices_by_cpu: Vec<Vec<usize>>,
+}
+
+pub(super) fn target_ready_inputs(graph: &GraphBuilder) -> Vec<ReadyInput> {
+    let links = graph_links(graph);
+    graph
+        .complete_nodes(StateKind::Ready)
+        .filter(|node| graph.is_target_node(node))
+        .map(|node| {
+            let preempted_on_cpu = links.previous[node.id]
+                .map(|id| &graph.nodes[id])
+                .filter(|previous| {
+                    previous.kind == StateKind::Run
+                        && previous.thread_id == node.thread_id
+                        && previous.run_end == Some(RunEnd::Preempted)
+                        && previous.end_ns == Some(node.start_ns)
+                })
+                .and_then(|previous| previous.cpu_id);
+            ReadyInput {
+                thread_id: node.thread_id,
+                interval: ReadyInterval {
+                    start_ns: node.start_ns,
+                    end_ns: node.end_ns.expect("complete READY has an end"),
+                    preempted_on_cpu,
+                },
+            }
+        })
+        .collect()
+}
+
+pub(super) fn ranked_competing_processes(
+    analysis: &SchedulingAnalysis,
+    target_pid: i32,
+    target_ready_ns: u64,
+) -> Vec<(i32, u64, u64)> {
+    let mut processes: HashMap<i32, (u64, u64)> = HashMap::new();
+    for thread in analysis
+        .threads
+        .values()
+        .filter(|thread| thread.process_id > 0 && thread.process_id != target_pid)
+    {
+        let process = processes.entry(thread.process_id).or_default();
+        process.0 = process.0.saturating_add(thread.saturated_cpu_ns);
+        process.1 = process.1.saturating_add(thread.direct_ns);
+    }
+    let mut processes: Vec<_> = processes
+        .into_iter()
+        .map(|(pid, (saturated, direct))| (pid, saturated, direct))
+        .filter(|(_, saturated, direct)| {
+            saturated.max(direct).saturating_mul(100) >= target_ready_ns
+        })
+        .collect();
+    processes
+        .sort_by_key(|(pid, saturated, direct)| (std::cmp::Reverse((*saturated, *direct)), *pid));
+    processes
+}
+
+pub(super) fn top_competition_site(
+    analysis: &SchedulingAnalysis,
+    process_id: i32,
+) -> Option<&CompetitorStack> {
+    top_saturated_site_for_process(analysis, process_id)
+        .map(|(_, site)| site)
+        .or_else(|| {
+            analysis
+                .threads
+                .values()
+                .filter(|thread| thread.process_id == process_id)
+                .filter_map(|thread| top_stack(&thread.direct_stacks))
+                .max_by_key(|site| site.snapshots)
+        })
 }
 
 impl SchedulingIndex {
@@ -129,7 +200,8 @@ pub(super) fn print_scheduling_competition(
                     print_compact_stack(
                         thread_id,
                         evidence.process_id,
-                        &site.frames,
+                        &site.kernel_stack,
+                        &site.user_stack,
                         resolved,
                         "            ",
                     );
@@ -186,7 +258,8 @@ pub(super) fn print_scheduling_competition(
                 print_compact_stack(
                     site.thread_id,
                     process_id,
-                    &site.frames,
+                    &site.kernel_stack,
+                    &site.user_stack,
                     resolved,
                     "              ",
                 );
@@ -273,7 +346,7 @@ pub(super) fn top_stack(stacks: &HashMap<u64, CompetitorStack>) -> Option<&Compe
     stacks.values().max_by(|a, b| {
         a.snapshots
             .cmp(&b.snapshots)
-            .then_with(|| b.frames.cmp(&a.frames))
+            .then_with(|| (&b.kernel_stack, &b.user_stack).cmp(&(&a.kernel_stack, &a.user_stack)))
     })
 }
 
@@ -411,16 +484,16 @@ pub(super) fn endpoint_in_intervals(intervals: &[(u64, u64)], timestamp_ns: u64)
 }
 
 pub(super) fn add_stack_site(stacks: &mut HashMap<u64, CompetitorStack>, slice: &RunSlice) {
-    let frames = preferred_slice_stack(slice);
-    let Some(signature) = stack_signature(frames) else {
+    let Some(signature) = slice_stack_signature(slice) else {
         return;
     };
     let site = stacks.entry(signature).or_default();
     site.snapshots += 1;
     site.thread_id = slice.thread_id;
     site.thread_ids.insert(slice.thread_id);
-    if site.frames.is_empty() {
-        site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+    if site.kernel_stack.is_empty() && site.user_stack.is_empty() {
+        site.kernel_stack.clone_from(&slice.kernel_stack);
+        site.user_stack.clone_from(&slice.user_stack);
     }
 }
 
@@ -430,8 +503,7 @@ pub(super) fn add_saturated_stack_site(
     slice_index: usize,
     process_id: i32,
 ) {
-    let frames = preferred_slice_stack(slice);
-    let Some(signature) = stack_signature(frames) else {
+    let Some(signature) = slice_stack_signature(slice) else {
         return;
     };
     let site = stacks.entry((process_id, signature)).or_default();
@@ -440,8 +512,8 @@ pub(super) fn add_saturated_stack_site(
     if site.snapshots == 1 || slice_index < site.first_slice {
         site.first_slice = slice_index;
         site.thread_id = slice.thread_id;
-        site.frames.clear();
-        site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
+        site.kernel_stack.clone_from(&slice.kernel_stack);
+        site.user_stack.clone_from(&slice.user_stack);
     }
 }
 

@@ -78,6 +78,22 @@ fn sparse_preemption_site_is_kept_process_consistent() {
 }
 
 #[test]
+fn symbol_requests_keep_seven_kernel_and_seven_user_frames() {
+    let kernel: Vec<_> = (1..=9).collect();
+    let user: Vec<_> = (101..=109).collect();
+    let mut requests = Vec::new();
+    append_stack_requests(10, 1, &kernel, &user, &mut requests);
+    assert_eq!(requests.len(), 14);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.address)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7, 101, 102, 103, 104, 105, 106, 107]
+    );
+}
+
+#[test]
 fn path_identity_includes_source_process() {
     let boundary = BoundarySignature {
         kind: BoundaryKind::Activation,
@@ -928,6 +944,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         start_ns: 100,
         end_ns: 150,
         preempted: true,
+        blocked: false,
         kernel_stack: Vec::new(),
         user_stack: vec![0xaaaa, 0xbbbb],
         user_stack_timing: None,
@@ -938,6 +955,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         start_ns: 160,
         end_ns: 170,
         preempted: true,
+        blocked: false,
         kernel_stack: Vec::new(),
         user_stack: vec![0xcccc, 0xdddd],
         user_stack_timing: None,
@@ -966,7 +984,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
     assert_eq!(analysis.saturated_ready_ns, 50);
     let site = top_saturated_site_for_process(&analysis, 2).unwrap().1;
     assert_eq!(site.snapshots, 1);
-    assert_eq!(site.frames, [0xcccc, 0xdddd]);
+    assert_eq!(site.user_stack, [0xcccc, 0xdddd]);
     assert_eq!(site.thread_ids, HashSet::from([20]));
 }
 

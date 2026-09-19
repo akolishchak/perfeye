@@ -1,5 +1,12 @@
 use super::*;
 
+struct RenderContext<'a> {
+    inventory: &'a Inventory,
+    graph: &'a GraphBuilder,
+    histories: &'a HashMap<usize, WakeHistory>,
+    resolved: &'a HashMap<SymbolRequest, &'a Option<String>>,
+}
+
 pub(super) fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
     let largest = pattern
         .visits
@@ -179,13 +186,16 @@ pub(super) fn print_latency_diagnoses(
             );
             if expanded.contains(&visit) {
                 print_visit_evidence(
-                    inventory,
-                    graph,
+                    &RenderContext {
+                        inventory,
+                        graph,
+                        histories: &prepared.histories,
+                        resolved: &resolved,
+                    },
                     work,
                     receiver,
                     pattern.count,
                     prepared.scheduling.get(&(index, visit)),
-                    &resolved,
                 );
             }
             next_visit = visit + 1;
@@ -233,15 +243,19 @@ pub(super) fn print_latency_diagnoses(
     println!();
 }
 
-pub(super) fn print_visit_evidence(
-    inventory: &Inventory,
-    graph: &GraphBuilder,
+fn print_visit_evidence(
+    context: &RenderContext<'_>,
     work: &LatencyWork,
     displayed_thread: (i32, u64),
     count: usize,
     scheduling: Option<&SchedulingAnalysis>,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
+    let RenderContext {
+        inventory,
+        graph,
+        histories,
+        resolved,
+    } = context;
     for kind in material_states(work) {
         if kind == StateKind::Ready {
             print_scheduling_competition(
@@ -315,6 +329,7 @@ pub(super) fn print_visit_evidence(
                                 waker.thread_id,
                                 waker.process_id,
                                 &waker.kernel_stack,
+                                &waker.user_stack,
                                 resolved,
                                 "            ",
                             );
@@ -329,6 +344,68 @@ pub(super) fn print_visit_evidence(
                                 THREAD
                             )
                         );
+                    }
+                    if let Some(history) = histories.get(&contributor.representative_node) {
+                        println!("          wake stack:");
+                        print_compact_stack(
+                            waker.thread_id,
+                            waker.process_id,
+                            &waker.kernel_stack,
+                            &waker.user_stack,
+                            resolved,
+                            "            ",
+                        );
+                        println!(
+                            "          preceding waker activity (context only; no earlier request connection was observed):"
+                        );
+                        println!(
+                            "          nested times overlap the target wait; do not add them to it"
+                        );
+                        for step in &history.steps {
+                            println!(
+                                "            {} — CPU {} + READY {} + WAIT {} within the target wait",
+                                thread_label(inventory, graph, step.process_id, step.thread_id),
+                                format_duration(step.cpu_ns),
+                                format_duration(step.ready_ns),
+                                format_duration(step.wait_ns),
+                            );
+                            if !step.block_kernel_stack.is_empty()
+                                || !step.block_user_stack.is_empty()
+                            {
+                                println!("              blocking stack:");
+                                print_compact_stack(
+                                    step.thread_id,
+                                    step.process_id,
+                                    &step.block_kernel_stack,
+                                    &step.block_user_stack,
+                                    resolved,
+                                    "                ",
+                                );
+                            }
+                            if let Some(wake) = &step.incoming_wake {
+                                if wake.waker_thread_id.is_some() {
+                                    println!(
+                                        "              resumed by {}",
+                                        thread_label(
+                                            inventory,
+                                            graph,
+                                            wake.process_id,
+                                            wake.thread_id
+                                        )
+                                    );
+                                } else {
+                                    println!("              resumed without a waking thread");
+                                }
+                                print_compact_stack(
+                                    wake.thread_id,
+                                    wake.process_id,
+                                    &wake.kernel_stack,
+                                    &wake.user_stack,
+                                    resolved,
+                                    "                ",
+                                );
+                            }
+                        }
                     }
                 } else if reason.is_none() {
                     println!("          wake source not observed");
@@ -360,15 +437,24 @@ pub(super) fn print_action_stack(
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
     let node = &graph.nodes[stack_node];
-    let (user, frames) = preferred_stack(node);
-    if !user && !has_resolved_frame(node.thread_id, node.process_id, frames, resolved) {
+    let (user, _) = preferred_stack(node);
+    if !user
+        && !has_resolved_stack(
+            node.thread_id,
+            node.process_id,
+            &node.kernel_stack,
+            &node.user_stack,
+            resolved,
+        )
+    {
         println!("          code not localized: captured kernel stack has no resolved frame");
         return;
     }
     print_compact_stack(
         node.thread_id,
         node.process_id,
-        frames,
+        &node.kernel_stack,
+        &node.user_stack,
         resolved,
         "          ",
     );
@@ -397,7 +483,8 @@ pub(super) fn print_preemption_action_stack(
     print_compact_stack(
         node.thread_id,
         node.process_id,
-        preferred_stack(node).1,
+        &node.kernel_stack,
+        &node.user_stack,
         resolved,
         "          ",
     );
@@ -412,4 +499,110 @@ pub(super) fn print_insufficient_preemption_evidence(assessment: &PreemptionAsse
         "        CPU code not localized: no resolved stack at {} observed preemption(s)",
         assessment.preemptions,
     );
+}
+
+pub(super) fn print_cross_process_contributors(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    report: &CrossProcessReport,
+    symbol_requests: &[SymbolRequest],
+    symbols: &[Option<String>],
+) {
+    let dependencies = ranked_dependency_impacts(report);
+    let competition = ranked_competing_processes(
+        &report.competition,
+        graph.target_pid,
+        report.target_ready_ns,
+    );
+    if dependencies.is_empty() && competition.is_empty() {
+        return;
+    }
+    let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
+    let process_cpu: HashMap<_, _> = inventory
+        .process_summaries()
+        .into_iter()
+        .map(|process| (process.process_id, process.cpu_ns))
+        .collect();
+
+    println!("{}", color("CROSS-PROCESS CONTRIBUTORS", BOLD));
+    if !dependencies.is_empty() {
+        println!("  Dependency time on reconstructed target paths:");
+        for (pid, impact) in dependencies.into_iter().take(REPORTED_CONTRIBUTOR_COUNT) {
+            println!(
+                "  {} {} (pid {}) — {} path time: CPU {} + READY {} + WAIT {}; {} total process CPU",
+                color("→", THREAD),
+                graph.process_name(pid),
+                pid,
+                color(format_duration(impact.times.total_ns()), BOLD),
+                color(format_duration(impact.times.run_ns), CPU),
+                color(format_duration(impact.times.ready_ns), READY),
+                color(format_duration(impact.times.wait_ns), WAIT),
+                format_duration(process_cpu.get(&pid).copied().unwrap_or(0)),
+            );
+            let site = if impact.times.run_ns >= impact.times.wait_ns {
+                impact
+                    .cpu_site
+                    .as_ref()
+                    .map(|site| site.representative_node)
+                    .or(impact.wait_node)
+            } else {
+                impact.wait_node.or_else(|| {
+                    impact
+                        .cpu_site
+                        .as_ref()
+                        .map(|site| site.representative_node)
+                })
+            };
+            if let Some(node) = site {
+                let node = &graph.nodes[node];
+                println!(
+                    "      observed site on {}",
+                    thread_label(inventory, graph, node.process_id, node.thread_id)
+                );
+                print_compact_stack(
+                    node.thread_id,
+                    node.process_id,
+                    &node.kernel_stack,
+                    &node.user_stack,
+                    &resolved,
+                    "      ",
+                );
+            }
+        }
+    }
+    if !competition.is_empty() {
+        println!(
+            "  CPU competition while target threads were READY ({} cumulative target READY):",
+            format_duration(report.target_ready_ns)
+        );
+        for (pid, saturated_ns, direct_ns) in
+            competition.into_iter().take(REPORTED_CONTRIBUTOR_COUNT)
+        {
+            println!(
+                "  {} {} (pid {}) — {} aggregate CPU while all observed CPUs were busy; {} immediately after direct displacement; {} total process CPU",
+                color("→", THREAD),
+                graph.process_name(pid),
+                pid,
+                color(format_duration(saturated_ns), CPU),
+                color(format_duration(direct_ns), READY),
+                format_duration(process_cpu.get(&pid).copied().unwrap_or(0)),
+            );
+            if let Some(site) = top_competition_site(&report.competition, pid) {
+                println!(
+                    "      strongest observed site: {} sample(s) across {} thread(s)",
+                    site.snapshots,
+                    site.thread_ids.len()
+                );
+                print_compact_stack(
+                    site.thread_id,
+                    pid,
+                    &site.kernel_stack,
+                    &site.user_stack,
+                    &resolved,
+                    "      ",
+                );
+            }
+        }
+    }
+    println!();
 }

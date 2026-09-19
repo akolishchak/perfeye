@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use graph::GraphBuilder;
-use inventory::{Inventory, ProcessSummary};
+use inventory::{Inventory, ProcessSummary, StackTarget};
 use perfscan::event::{
     Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
 };
@@ -229,7 +229,7 @@ impl Discovery {
 }
 
 impl EventConsumer for Discovery {
-    type StackTarget = usize;
+    type StackTarget = StackTarget;
 
     fn event(&mut self, event: Event) -> Result<Option<Self::StackTarget>, String> {
         let first = *self.first_ns.get_or_insert(event.timestamp_ns);

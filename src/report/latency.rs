@@ -34,12 +34,73 @@ pub fn prepare_analysis(
             }
         }
     }
+    let cross_process = cross_process_report(inventory, graph, &latency, &index);
+    let histories = wake_histories(inventory, graph, &latency, &selected_patterns);
     PreparedReport {
         latency,
         selected_patterns,
         scheduling,
         cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
+        cross_process,
+        histories,
     }
+}
+
+fn cross_process_report(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    latency: &LatencyCandidates,
+    index: &SchedulingIndex,
+) -> CrossProcessReport {
+    let mut report = CrossProcessReport {
+        path_ns: latency
+            .patterns
+            .iter()
+            .map(|pattern| pattern.total_span_ns)
+            .sum(),
+        ..CrossProcessReport::default()
+    };
+    for pattern in &latency.patterns {
+        for work in &pattern.visits {
+            for (key, contributor) in &work.contributors {
+                if key.process_id == graph.target_pid {
+                    continue;
+                }
+                let impact = report.dependencies.entry(key.process_id).or_default();
+                impact.times.add(key.kind, contributor.total_ns);
+                if key.kind == StateKind::Wait && contributor.total_ns > impact.wait_ns {
+                    impact.wait_ns = contributor.total_ns;
+                    impact.wait_node = contributor.stack_node;
+                } else if key.kind == StateKind::Run {
+                    let assessment = preemption_assessment(
+                        work,
+                        key.process_id,
+                        key.thread_id.expect("CPU contributors have a thread"),
+                    );
+                    if let Some(site) = assessment.site
+                        && impact
+                            .cpu_site
+                            .as_ref()
+                            .is_none_or(|current| site.snapshots > current.snapshots)
+                    {
+                        impact.cpu_site = Some(site);
+                    }
+                }
+            }
+        }
+    }
+    let inputs = target_ready_inputs(graph);
+    report.target_ready_ns = inputs
+        .iter()
+        .map(|input| {
+            input
+                .interval
+                .end_ns
+                .saturating_sub(input.interval.start_ns)
+        })
+        .sum();
+    report.competition = index.analyze(inventory, &inputs);
+    report
 }
 
 pub(super) fn latency_candidates(graph: &GraphBuilder) -> LatencyCandidates {
@@ -75,27 +136,29 @@ pub(super) fn append_diagnosis_stack_requests(
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
                 let node = &graph.nodes[stack_node];
-                for &address in preferred_stack(node).1.iter().take(REPORTED_FRAME_COUNT) {
-                    requests.push(SymbolRequest {
-                        thread_id: node.thread_id,
-                        address,
-                        process_id: node.process_id,
-                    });
-                }
+                append_stack_requests(
+                    node.thread_id,
+                    node.process_id,
+                    &node.kernel_stack,
+                    &node.user_stack,
+                    requests,
+                );
             }
             if material_states(pattern).contains(&StateKind::Wait) {
                 for (_, contributor) in material_contributors(pattern, StateKind::Wait) {
                     if let Some(site) = contributor.wake_site {
                         let site = &graph.wake_sites[site];
-                        if !site.has_waker {
-                            requests.extend(
-                                site.kernel_stack.iter().take(REPORTED_FRAME_COUNT).map(
-                                    |&address| SymbolRequest {
-                                        thread_id: site.thread_id,
-                                        process_id: site.process_id,
-                                        address,
-                                    },
-                                ),
+                        if !site.has_waker
+                            || prepared
+                                .histories
+                                .contains_key(&contributor.representative_node)
+                        {
+                            append_stack_requests(
+                                site.thread_id,
+                                site.process_id,
+                                &site.kernel_stack,
+                                &site.user_stack,
+                                requests,
                             );
                         }
                     }
@@ -130,6 +193,80 @@ pub(super) fn append_diagnosis_stack_requests(
             }
         }
     }
+    for (_, impact) in ranked_dependency_impacts(&prepared.cross_process) {
+        let node = if impact.times.run_ns >= impact.times.wait_ns {
+            impact
+                .cpu_site
+                .as_ref()
+                .map(|site| site.representative_node)
+                .or(impact.wait_node)
+        } else {
+            impact.wait_node.or_else(|| {
+                impact
+                    .cpu_site
+                    .as_ref()
+                    .map(|site| site.representative_node)
+            })
+        };
+        if let Some(node) = node {
+            let node = &graph.nodes[node];
+            append_stack_requests(
+                node.thread_id,
+                node.process_id,
+                &node.kernel_stack,
+                &node.user_stack,
+                requests,
+            );
+        }
+    }
+    for (process_id, _, _) in ranked_competing_processes(
+        &prepared.cross_process.competition,
+        graph.target_pid,
+        prepared.cross_process.target_ready_ns,
+    )
+    .into_iter()
+    .take(REPORTED_CONTRIBUTOR_COUNT)
+    {
+        if let Some(site) = top_competition_site(&prepared.cross_process.competition, process_id) {
+            append_site_requests(process_id, site.thread_id, site, requests);
+        }
+    }
+    for history in prepared.histories.values() {
+        for step in &history.steps {
+            append_stack_requests(
+                step.thread_id,
+                step.process_id,
+                &step.block_kernel_stack,
+                &step.block_user_stack,
+                requests,
+            );
+            if let Some(wake) = &step.incoming_wake {
+                append_stack_requests(
+                    wake.thread_id,
+                    wake.process_id,
+                    &wake.kernel_stack,
+                    &wake.user_stack,
+                    requests,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn ranked_dependency_impacts(
+    report: &CrossProcessReport,
+) -> Vec<(i32, &DependencyImpact)> {
+    let mut impacts: Vec<_> = report
+        .dependencies
+        .iter()
+        .filter(|(_, impact)| {
+            impact.times.total_ns() > 0
+                && impact.times.total_ns().saturating_mul(100) >= report.path_ns
+        })
+        .map(|(&pid, impact)| (pid, impact))
+        .collect();
+    impacts.sort_by_key(|(pid, impact)| (std::cmp::Reverse(impact.times.total_ns()), *pid));
+    impacts
 }
 
 pub(super) fn diagnosed_visits(pattern: &LatencyPattern) -> Vec<usize> {
@@ -169,13 +306,13 @@ pub(super) fn append_site_requests(
     site: &CompetitorStack,
     requests: &mut Vec<SymbolRequest>,
 ) {
-    for &address in site.frames.iter().take(REPORTED_FRAME_COUNT) {
-        requests.push(SymbolRequest {
-            thread_id,
-            address,
-            process_id,
-        });
-    }
+    append_stack_requests(
+        thread_id,
+        process_id,
+        &site.kernel_stack,
+        &site.user_stack,
+        requests,
+    );
 }
 
 pub(super) fn diagnosis_pattern_indices(patterns: &[LatencyPattern], limit: usize) -> Vec<usize> {
