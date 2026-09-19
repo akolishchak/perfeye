@@ -42,26 +42,6 @@ fn equal_cpu_competitors_have_stable_order() {
             );
         }
     }
-    let mut thread = CpuThreadWork::default();
-    thread.sites.insert(
-        9,
-        CpuSite {
-            observations: 2,
-            frames: vec![0x9999],
-            kernel: false,
-            has_code: true,
-        },
-    );
-    thread.sites.insert(
-        1,
-        CpuSite {
-            observations: 2,
-            frames: vec![0x1111],
-            kernel: false,
-            has_code: true,
-        },
-    );
-    assert_eq!(strongest_repeated_site(&thread).unwrap().frames, [0x1111]);
 }
 
 #[test]
@@ -72,7 +52,6 @@ fn sparse_preemption_site_is_kept_process_consistent() {
         PreemptionEvidence {
             snapshots: 2,
             representative_node: 10,
-            has_code: true,
         },
     );
     pattern.preemption_stacks.insert(
@@ -80,7 +59,6 @@ fn sparse_preemption_site_is_kept_process_consistent() {
         PreemptionEvidence {
             snapshots: 50,
             representative_node: 20,
-            has_code: true,
         },
     );
     pattern.preemptions_by_thread.insert((10, 100), 2);
@@ -90,13 +68,12 @@ fn sparse_preemption_site_is_kept_process_consistent() {
         PreemptionEvidence {
             snapshots: 10,
             representative_node: 30,
-            has_code: false,
         },
     );
     pattern.preemptions_by_thread.insert((10, 100), 12);
 
-    let sparse = raw_preemption_assessment(&pattern, 10, 100);
-    assert_eq!(sparse.site.unwrap().representative_node, 10);
+    let sparse = preemption_assessment(&pattern, 10, 100);
+    assert_eq!(sparse.site.unwrap().representative_node, 30);
     assert_eq!(sparse.preemptions, 12);
 }
 
@@ -167,41 +144,31 @@ fn wake_identity_uses_code_stack_instead_of_worker_thread() {
         kind: BoundaryKind::Wake,
         site: 1,
     };
-    let resolved = HashMap::new();
     assert_eq!(
-        boundary_signature(&graph, first, &resolved),
-        boundary_signature(&graph, second, &resolved),
+        boundary_signature(&graph, first),
+        boundary_signature(&graph, second),
     );
+
+    graph.wake_sites[1].process_id = 3;
+    assert_ne!(
+        boundary_signature(&graph, first),
+        boundary_signature(&graph, second),
+    );
+    graph.wake_sites[1].process_id = 1;
 
     graph.wake_sites[1].user_stack[1] = 9;
     assert_ne!(
-        boundary_signature(&graph, first, &resolved),
-        boundary_signature(&graph, second, &resolved),
+        boundary_signature(&graph, first),
+        boundary_signature(&graph, second),
     );
 
     graph.wake_sites[1].user_stack.clear();
     graph.wake_sites[1].kernel_stack = vec![1, 2, 3];
     assert_ne!(
-        boundary_signature(&graph, first, &resolved),
-        boundary_signature(&graph, second, &resolved),
+        boundary_signature(&graph, first),
+        boundary_signature(&graph, second),
     );
-    assert!(boundary_signature(&graph, second, &resolved).is_some());
-}
-
-#[test]
-fn grouping_frame_ignores_instruction_and_source_location() {
-    assert_eq!(
-        grouping_frame("crate::work (in app) (work.rs:10)"),
-        grouping_frame("crate::work (in app) (work.rs:40)"),
-    );
-    assert_ne!(
-        grouping_frame("crate::work (in app) (work.rs:10)"),
-        grouping_frame("crate::other (in app) (work.rs:10)"),
-    );
-    assert_eq!(
-        grouping_frame("app.dll!crate::work+0x12 [nearest] (in app.dll)"),
-        grouping_frame("app.dll!crate::work+0x98 [nearest] (in app.dll)"),
-    );
+    assert!(boundary_signature(&graph, second).is_some());
 }
 
 #[test]
@@ -345,7 +312,6 @@ fn involuntary_preemption_does_not_fragment_path_grouping() {
                 Some(trip.completion_wake_site),
             )
         }),
-        &HashMap::new(),
     );
     assert_eq!(graph.round_trips.len(), 2);
     assert_eq!(patterns.patterns.len(), 1);
@@ -392,7 +358,7 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
     for node in &mut graph.nodes {
         node.user_stack = vec![2];
     }
-    let result = latency_candidates(&graph, &HashMap::new());
+    let result = latency_candidates(&graph);
     assert_eq!(result.incomplete_paths, 0);
     assert_eq!(result.patterns.len(), 1);
     let pattern = &result.patterns[0];
@@ -497,7 +463,7 @@ fn visit_contributions_split_returns_and_aggregate_across_pool_workers() {
     for wake in &mut graph.wake_sites {
         wake.user_stack = vec![1];
     }
-    let result = latency_candidates(&graph, &HashMap::new());
+    let result = latency_candidates(&graph);
     assert_eq!(result.patterns.len(), 1);
     let group = &result.patterns[0];
     assert_eq!(group.count, 2);
@@ -577,7 +543,7 @@ fn repeated_wakes_remain_one_visit_on_the_same_thread() {
     for wake in &mut graph.wake_sites {
         wake.user_stack = vec![1];
     }
-    let result = latency_candidates(&graph, &HashMap::new());
+    let result = latency_candidates(&graph);
     let group = &result.patterns[0];
     assert_eq!(group.total_span_ns, 25);
     assert_eq!(group.visits.len(), 1);
@@ -708,7 +674,6 @@ fn different_blocking_stacks_form_different_path_groups() {
                 None,
             ),
         ],
-        &HashMap::new(),
     );
 
     assert_eq!(patterns.patterns.len(), 2);
@@ -767,58 +732,6 @@ fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
 }
 
 #[test]
-fn compact_stack_keeps_operation_library_and_application_frames() {
-    let frames = [
-        Some("libsystem_kernel.dylib`semaphore_wait_trap"),
-        Some("std::thread::park (in app) (thread.rs:121)"),
-        Some("std::sync::mpmc::recv (in app) (zero.rs:252)"),
-        Some("std::backtrace (in app) (backtrace.rs:172)"),
-        Some("app::handle_request (in app) (app.rs:42)"),
-    ];
-
-    for kernel in [false, true] {
-        assert_eq!(compact_frame_indices(&frames, kernel), [0, 1, 2, 4]);
-    }
-}
-
-#[test]
-fn only_kernel_stacks_without_source_lines_skip_to_deeper_callers() {
-    let frames = [
-        "__schedule",
-        "schedule",
-        "io_schedule",
-        "bit_wait_io",
-        "__wait_on_bit",
-        "out_of_line_wait_on_bit",
-        "__wait_on_buffer",
-        "jbd2_journal_commit_transaction",
-    ]
-    .map(Some);
-    assert_eq!(compact_frame_indices(&frames, true), [0, 1, 6, 7]);
-    assert_eq!(compact_frame_indices(&frames, false), [0, 1, 2, 3, 4, 5, 6]);
-    for kernel in [false, true] {
-        assert!(compact_frame_indices(&[], kernel).is_empty());
-        for count in 1..=4 {
-            assert_eq!(
-                compact_frame_indices(&frames[..count], kernel),
-                (0..count).collect::<Vec<_>>()
-            );
-        }
-    }
-}
-
-#[test]
-fn platform_hidden_capture_frames_are_not_printed() {
-    let frames = [
-        Some(""),
-        Some(""),
-        Some("ntoskrnl.exe!KiRetireDpcList"),
-        Some("ntoskrnl.exe!KiIdleLoop"),
-    ];
-    assert_eq!(compact_frame_indices(&frames, true), [2, 3]);
-}
-
-#[test]
 fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
     let threads = [(10, 1), (20, 2), (30, 3)]
         .into_iter()
@@ -869,7 +782,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
             }
         }
     }
-    let candidates = latency_candidates(&graph, &HashMap::new());
+    let candidates = latency_candidates(&graph);
     assert_eq!(candidates.patterns.len(), 1);
     let group = &candidates.patterns[0];
     assert_eq!(group.count, 2);
@@ -878,7 +791,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
     assert_eq!(group.visits[0].times.wait_ns, 80);
     assert_eq!(group.routes.len(), 1);
     assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
-    let prepared = prepare_analysis(&inventory, &graph, 3, &[], &[]);
+    let prepared = prepare_analysis(&inventory, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
     // Equal-duration representative is the last wait, interrupted context 30.
     assert!(requests.contains(&SymbolRequest {
@@ -899,19 +812,15 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
 }
 
 #[test]
-fn cpu_sites_ignore_deeper_caller_frames() {
-    assert_eq!(
-        short_stack_signature(&[10, 20, 30], 2),
-        short_stack_signature(&[10, 20, 99], 2)
-    );
+fn stack_identity_includes_deeper_callers() {
     assert_ne!(
-        short_stack_signature(&[10, 20, 30], 2),
-        short_stack_signature(&[10, 21, 30], 2)
+        stack_signature(&[10, 20, 30]),
+        stack_signature(&[10, 20, 99])
     );
 }
 
 #[test]
-fn cpu_sites_resolve_before_ranking_and_skip_unresolved_sites() {
+fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     let threads = HashMap::from([
         (
             10,
@@ -964,62 +873,21 @@ fn cpu_sites_resolve_before_ranking_and_skip_unresolved_sites() {
     for site in &mut graph.wake_sites {
         site.user_stack = vec![300];
     }
-    let prepared = prepare_analysis(&inventory, &graph, 3, &[], &[]);
+    let prepared = prepare_analysis(&inventory, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
-    for address in [100, 101, 200, 999] {
-        assert!(requests.iter().any(|request| request.address == address));
+    assert!(requests.iter().any(|request| request.address == 999));
+    for address in [100, 101, 200, 300] {
+        assert!(!requests.iter().any(|request| request.address == address));
     }
-    let symbols = [
-        Some("app::burn (in app) (work.rs:10)".into()),
-        Some("app::burn (in app) (work.rs:12)".into()),
-        Some("app::handle (in app) (work.rs:30)".into()),
-    ];
-    let resolved: HashMap<_, _> = [100, 101, 200]
-        .into_iter()
-        .zip(&symbols)
-        .map(|(address, symbol)| {
-            (
-                SymbolRequest {
-                    thread_id: 10,
-                    process_id: 1,
-                    address,
-                },
-                symbol,
-            )
-        })
-        .collect();
-    let runs: Vec<_> = graph
-        .complete_nodes(StateKind::Run)
-        .filter(|node| graph.is_target_node(node))
-        .collect();
-    let raw = ranked_cpu_threads(&runs, &HashMap::new());
-    assert!(strongest_repeated_site(&raw[0]).is_none());
-    let threads = ranked_cpu_threads(&runs, &resolved);
-    assert_eq!(threads[0].preemptions, 5);
-    assert_eq!(
-        strongest_repeated_site(&threads[0]).unwrap().observations,
-        2
-    );
-    assert_eq!(threads[0].cpu_ns, raw[0].cpu_ns);
-    let candidates = latency_candidates(&graph, &resolved);
+    let thread = &prepared.cpu.threads[0];
+    assert_eq!(thread.preemptions, 5);
+    assert_eq!(strongest_repeated_site(thread).unwrap().observations, 3);
+
+    let candidates = latency_candidates(&graph);
     assert_eq!(candidates.patterns.len(), 1);
-    let assessment =
-        preemption_assessment(&graph, &candidates.patterns[0].visits[0], 1, 10, &resolved);
+    let assessment = preemption_assessment(&candidates.patterns[0].visits[0], 1, 10);
     assert_eq!(assessment.preemptions, 5);
-    assert_eq!(assessment.site.unwrap().snapshots, 2);
-    // Distinct functions must remain distinct even if their callers match.
-    let other = Some("app::other_work (in app) (work.rs:12)".into());
-    let mut resolved = resolved;
-    resolved.insert(
-        SymbolRequest {
-            thread_id: 10,
-            process_id: 1,
-            address: 101,
-        },
-        &other,
-    );
-    let threads = ranked_cpu_threads(&runs, &resolved);
-    assert!(strongest_repeated_site(&threads[0]).is_none());
+    assert_eq!(assessment.site.unwrap().snapshots, 3);
 }
 
 #[test]
@@ -1031,18 +899,16 @@ fn cpu_usage_details_require_one_percent_of_one_core() {
 #[test]
 fn cpu_code_site_requires_repeated_observation() {
     let mut thread = CpuThreadWork::default();
-    thread.sites.insert(
+    thread.raw_sites.insert(
         1,
-        CpuSite {
+        CpuSample {
             observations: 1,
-            frames: vec![1, 2],
-            kernel: false,
-            has_code: true,
+            node: 1,
         },
     );
     assert!(strongest_repeated_site(&thread).is_none());
 
-    thread.sites.get_mut(&1).unwrap().observations = 2;
+    thread.raw_sites.get_mut(&1).unwrap().observations = 2;
     assert_eq!(strongest_repeated_site(&thread).unwrap().observations, 2);
 }
 
@@ -1148,7 +1014,7 @@ fn wait_reason_reporting_distinguishes_timeouts_unknown_and_mixed_waits() {
     let mut work = LatencyWork::default();
     for reason in [Some(WakeReason::TimedOut), Some(WakeReason::TimedOut), None] {
         graph.nodes[wait].wake_reason = reason;
-        add_contributor(&graph, &links, &mut work, &segment, &HashMap::new());
+        add_contributor(&graph, &links, &mut work, &segment);
         let contributor = work.contributors.values().next().unwrap();
         assert_eq!(
             wait_resume_reason(contributor),

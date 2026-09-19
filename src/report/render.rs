@@ -151,7 +151,7 @@ pub(super) fn print_latency_diagnoses(
             )
         };
         println!("      {}", label(caller));
-        let expanded = expanded_visits(pattern);
+        let expanded = diagnosed_visits(pattern);
         let displayed = displayed_visits(pattern, route.visits.len() > 32);
         let mut next_visit = 0;
         for &visit in &displayed {
@@ -267,14 +267,22 @@ pub(super) fn print_visit_evidence(
             }
             if kind == StateKind::Run {
                 let assessment = preemption_assessment(
-                    graph,
                     work,
                     key.process_id,
                     key.thread_id.expect("CPU contributors have a thread"),
-                    resolved,
                 );
                 if let Some(site) = &assessment.site {
-                    print_preemption_action_stack(graph, site, &assessment, resolved);
+                    let node = &graph.nodes[site.representative_node];
+                    if has_resolved_frame(
+                        node.thread_id,
+                        node.process_id,
+                        preferred_stack(node).1,
+                        resolved,
+                    ) {
+                        print_preemption_action_stack(graph, site, &assessment, resolved);
+                    } else {
+                        print_insufficient_preemption_evidence(&assessment);
+                    }
                 } else {
                     print_insufficient_preemption_evidence(&assessment);
                 }
@@ -307,7 +315,6 @@ pub(super) fn print_visit_evidence(
                                 waker.thread_id,
                                 waker.process_id,
                                 &waker.kernel_stack,
-                                true,
                                 resolved,
                                 "            ",
                             );
@@ -362,7 +369,6 @@ pub(super) fn print_action_stack(
         node.thread_id,
         node.process_id,
         frames,
-        !user,
         resolved,
         "          ",
     );
@@ -392,7 +398,6 @@ pub(super) fn print_preemption_action_stack(
         node.thread_id,
         node.process_id,
         preferred_stack(node).1,
-        node.user_stack.is_empty(),
         resolved,
         "          ",
     );

@@ -6,82 +6,27 @@ pub(super) struct CpuThreadWork {
     pub(super) preemptions: usize,
     pub(super) thread_id: u64,
     pub(super) process_id: i32,
-    #[cfg(test)]
-    pub(super) sites: HashMap<u64, CpuSite>,
-    raw_sites: HashMap<u64, CpuSample>,
+    pub(super) raw_sites: HashMap<u64, CpuSample>,
 }
 
 #[derive(Default)]
-struct CpuSample {
-    observations: usize,
-    node: usize,
+pub(super) struct CpuSample {
+    pub(super) observations: usize,
+    pub(super) node: usize,
 }
 
 #[derive(Default)]
 pub(super) struct CpuReport {
     total_ns: u64,
-    threads: Vec<CpuThreadWork>,
+    pub(super) threads: Vec<CpuThreadWork>,
 }
 
-#[derive(Default)]
-pub(super) struct CpuSite {
-    pub(super) observations: usize,
-    pub(super) frames: Vec<u64>,
-    pub(super) kernel: bool,
-    pub(super) has_code: bool,
-}
-
-#[cfg(test)]
-pub(super) fn ranked_cpu_threads(
-    runs: &[&crate::graph::Node],
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) -> Vec<CpuThreadWork> {
-    let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
-    for run in runs {
-        let thread = threads.entry(run.thread_id).or_default();
-        thread.cpu_ns = thread.cpu_ns.saturating_add(run.duration_ns().unwrap_or(0));
-        thread.thread_id = run.thread_id;
-        thread.process_id = run.process_id;
-        if run.run_end != Some(RunEnd::Preempted) {
-            continue;
-        }
-        thread.preemptions += 1;
-        let (user, frames) = preferred_stack(run);
-        if let Some(signature) = normalized_stack_hash(
-            run.thread_id,
-            run.process_id,
-            user,
-            &frames[..frames.len().min(2)],
-            resolved,
-        ) {
-            let site = thread.sites.entry(signature).or_default();
-            site.observations += 1;
-            if site.frames.is_empty() {
-                site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
-                site.kernel = !user;
-                site.has_code = has_resolved_frame(run.thread_id, run.process_id, frames, resolved);
-            }
-        }
-    }
-    let mut threads: Vec<_> = threads.into_values().collect();
-    threads.sort_by_key(|thread| (std::cmp::Reverse(thread.cpu_ns), thread.thread_id));
-    threads
-}
-
-#[cfg(test)]
-pub(super) fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSite> {
-    strongest_repeated_site_in(&thread.sites)
-}
-
-fn strongest_repeated_site_in(sites: &HashMap<u64, CpuSite>) -> Option<&CpuSite> {
-    sites
+pub(super) fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSample> {
+    thread
+        .raw_sites
         .values()
-        .filter(|site| site.observations >= 2 && site.has_code)
-        .max_by(|a, b| {
-            a.observations
-                .cmp(&b.observations)
-                .then_with(|| b.frames.cmp(&a.frames))
-        })
+        .filter(|site| site.observations >= 2)
+        .max_by_key(|site| (site.observations, std::cmp::Reverse(site.node)))
 }
 
 pub(super) fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
@@ -104,7 +49,7 @@ pub(super) fn prepare_cpu_report(graph: &GraphBuilder, trace_ns: u64, limit: usi
         }
         thread.preemptions += 1;
         let (user, frames) = preferred_stack(run);
-        if let Some(signature) = raw_stack_signature(user, frames, 2) {
+        if let Some(signature) = raw_stack_signature(user, frames) {
             let sample = thread.raw_sites.entry(signature).or_default();
             sample.observations += 1;
             if sample.observations == 1 {
@@ -138,8 +83,8 @@ pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Ve
     report
         .threads
         .iter()
-        .flat_map(|thread| {
-            thread.raw_sites.values().flat_map(move |sample| {
+        .filter_map(|thread| {
+            strongest_repeated_site(thread).map(|sample| {
                 let node = &graph.nodes[sample.node];
                 preferred_stack(node)
                     .1
@@ -152,38 +97,8 @@ pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Ve
                     })
             })
         })
+        .flatten()
         .collect()
-}
-
-fn resolved_cpu_sites(
-    graph: &GraphBuilder,
-    thread: &CpuThreadWork,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) -> HashMap<u64, CpuSite> {
-    let mut samples: Vec<_> = thread.raw_sites.values().collect();
-    samples.sort_by_key(|sample| sample.node);
-    let mut sites: HashMap<u64, CpuSite> = HashMap::new();
-    for sample in samples {
-        let node = &graph.nodes[sample.node];
-        let (user, frames) = preferred_stack(node);
-        let Some(signature) = normalized_stack_hash(
-            node.thread_id,
-            node.process_id,
-            user,
-            &frames[..frames.len().min(2)],
-            resolved,
-        ) else {
-            continue;
-        };
-        let site = sites.entry(signature).or_default();
-        site.observations += sample.observations;
-        if site.frames.is_empty() {
-            site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
-            site.kernel = !user;
-            site.has_code = has_resolved_frame(node.thread_id, node.process_id, frames, resolved);
-        }
-    }
-    sites
 }
 
 pub(super) fn print_target_cpu_usage(
@@ -233,8 +148,13 @@ pub(super) fn print_target_cpu_usage(
             ),
             color(format_duration(thread.cpu_ns), CPU),
         );
-        let sites = resolved_cpu_sites(graph, thread, &resolved);
-        if let Some(site) = strongest_repeated_site_in(&sites) {
+        if let Some(site) = strongest_repeated_site(thread) {
+            let node = &graph.nodes[site.node];
+            let (_, frames) = preferred_stack(node);
+            if !has_resolved_frame(node.thread_id, node.process_id, frames, &resolved) {
+                println!("      code not localized: no resolved stack repeated at preemption");
+                continue;
+            }
             println!(
                 "      repeated preemption site: {} of {} sample(s)",
                 site.observations, thread.preemptions,
@@ -242,8 +162,7 @@ pub(super) fn print_target_cpu_usage(
             print_compact_stack(
                 thread.thread_id,
                 thread.process_id,
-                &site.frames,
-                site.kernel,
+                frames,
                 &resolved,
                 "      ",
             );

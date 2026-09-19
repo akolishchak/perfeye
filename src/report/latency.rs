@@ -1,54 +1,5 @@
 use super::*;
 
-pub fn grouping_stack_requests(graph: &GraphBuilder) -> Vec<SymbolRequest> {
-    let links = graph_links(graph);
-    let mut requests = Vec::new();
-    for trip in graph.confident_round_trips() {
-        append_boundary_requests(
-            graph,
-            &path_boundaries(
-                graph,
-                &links,
-                &graph.critical_path(trip),
-                trip.activation_wake_site,
-                Some(trip.completion_wake_site),
-            ),
-            &mut requests,
-        );
-    }
-    for burst in graph.confident_fallback_bursts() {
-        append_boundary_requests(
-            graph,
-            &path_boundaries(
-                graph,
-                &links,
-                &graph.fallback_critical_path(burst),
-                burst.activation_wake_site,
-                None,
-            ),
-            &mut requests,
-        );
-    }
-    let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(*request));
-    requests
-}
-
-pub(super) fn append_boundary_requests(
-    graph: &GraphBuilder,
-    path: &[BoundaryEvidence],
-    requests: &mut Vec<SymbolRequest>,
-) {
-    for &evidence in path {
-        let (thread_id, process_id, _, frames) = boundary_stack(graph, evidence);
-        requests.extend(frames.iter().map(|&address| SymbolRequest {
-            thread_id,
-            address,
-            process_id,
-        }));
-    }
-}
-
 pub fn reported_stack_requests(
     graph: &GraphBuilder,
     prepared: &PreparedReport,
@@ -66,21 +17,14 @@ pub fn prepare_analysis(
     inventory: &Inventory,
     graph: &GraphBuilder,
     limit: usize,
-    grouping_requests: &[SymbolRequest],
-    grouping_symbols: &[Option<String>],
 ) -> PreparedReport {
-    let resolved: HashMap<_, _> = grouping_requests
-        .iter()
-        .copied()
-        .zip(grouping_symbols)
-        .collect();
-    let latency = latency_candidates(graph, &resolved);
+    let latency = latency_candidates(graph);
     let selected_patterns = diagnosis_pattern_indices(&latency.patterns, limit);
     let index = SchedulingIndex::new(inventory);
     let mut scheduling = HashMap::new();
     for &pattern_index in &selected_patterns {
         let pattern = &latency.patterns[pattern_index];
-        for visit_index in expanded_visits(pattern) {
+        for visit_index in diagnosed_visits(pattern) {
             let visit = &pattern.visits[visit_index];
             if material_states(visit).contains(&StateKind::Ready) {
                 scheduling.insert(
@@ -98,10 +42,7 @@ pub fn prepare_analysis(
     }
 }
 
-pub(super) fn latency_candidates(
-    graph: &GraphBuilder,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) -> LatencyCandidates {
+pub(super) fn latency_candidates(graph: &GraphBuilder) -> LatencyCandidates {
     let round_trips = graph.confident_round_trips().map(|trip| {
         (
             graph.critical_path(trip),
@@ -120,7 +61,7 @@ pub(super) fn latency_candidates(
             None,
         )
     });
-    latency_patterns(graph, round_trips.chain(fallbacks), resolved)
+    latency_patterns(graph, round_trips.chain(fallbacks))
 }
 
 pub(super) fn append_diagnosis_stack_requests(
@@ -130,11 +71,11 @@ pub(super) fn append_diagnosis_stack_requests(
 ) {
     for &index in &prepared.selected_patterns {
         let group = &prepared.latency.patterns[index];
-        for visit in expanded_visits(group) {
+        for visit in diagnosed_visits(group) {
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
                 let node = &graph.nodes[stack_node];
-                for &address in preferred_stack(node).1 {
+                for &address in preferred_stack(node).1.iter().take(REPORTED_FRAME_COUNT) {
                     requests.push(SymbolRequest {
                         thread_id: node.thread_id,
                         address,
@@ -191,10 +132,19 @@ pub(super) fn append_diagnosis_stack_requests(
     }
 }
 
+pub(super) fn diagnosed_visits(pattern: &LatencyPattern) -> Vec<usize> {
+    let omit_small = representative_route(pattern).is_some_and(|route| route.visits.len() > 32);
+    let displayed = displayed_visits(pattern, omit_small);
+    expanded_visits(pattern)
+        .into_iter()
+        .filter(|visit| displayed.contains(visit))
+        .collect()
+}
+
 pub(super) fn boundary_stack(
     graph: &GraphBuilder,
     evidence: BoundaryEvidence,
-) -> (u64, i32, bool, &[u64]) {
+) -> (i32, bool, &[u64]) {
     match evidence {
         BoundaryEvidence::Wake { site, .. } => {
             let site = &graph.wake_sites[site];
@@ -203,12 +153,12 @@ pub(super) fn boundary_stack(
             } else {
                 (true, &site.user_stack)
             };
-            (site.thread_id, site.process_id, user, frames)
+            (site.process_id, user, frames)
         }
         BoundaryEvidence::Block { node } => {
             let node = &graph.nodes[node];
             let (user, frames) = preferred_stack(node);
-            (node.thread_id, node.process_id, user, frames)
+            (node.process_id, user, frames)
         }
     }
 }
@@ -310,14 +260,13 @@ pub(super) fn path_boundaries(
 pub(super) fn boundary_signature(
     graph: &GraphBuilder,
     evidence: BoundaryEvidence,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> Option<BoundarySignature> {
     let (kind, peer_process_id) = match evidence {
         BoundaryEvidence::Wake { kind, site } => (kind, graph.wake_sites[site].wakee_process_id),
         BoundaryEvidence::Block { .. } => (BoundaryKind::Block, 0),
     };
-    let (thread_id, process_id, user, frames) = boundary_stack(graph, evidence);
-    let stack = normalized_stack_hash(thread_id, process_id, user, frames, resolved)?;
+    let (process_id, user, frames) = boundary_stack(graph, evidence);
+    let stack = raw_stack_signature(user, frames)?;
     Some(BoundarySignature {
         kind,
         process_id,
@@ -331,14 +280,13 @@ pub(super) fn path_key(
     source_process_id: i32,
     returns_to_source: bool,
     evidence: &[BoundaryEvidence],
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> Option<PathKey> {
     Some(PathKey {
         source_process_id,
         returns_to_source,
         boundaries: evidence
             .iter()
-            .map(|&item| boundary_signature(graph, item, resolved))
+            .map(|&item| boundary_signature(graph, item))
             .collect::<Option<_>>()?,
     })
 }
@@ -346,7 +294,6 @@ pub(super) fn path_key(
 pub(super) fn latency_patterns(
     graph: &GraphBuilder,
     paths: impl IntoIterator<Item = (Vec<PathSegment>, i32, bool, usize, Option<usize>)>,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> LatencyCandidates {
     let links = graph_links(graph);
     let mut patterns: HashMap<PathKey, LatencyPattern> = HashMap::new();
@@ -356,13 +303,8 @@ pub(super) fn latency_patterns(
         let boundary_path = path_boundaries(graph, &links, &path, activation, completion);
         let visit_threads = path_visit_threads(graph, &path);
         let thread_path = boundary_thread_path(graph, &boundary_path);
-        let Some(key) = path_key(
-            graph,
-            source_process_id,
-            returns_to_source,
-            &boundary_path,
-            resolved,
-        ) else {
+        let Some(key) = path_key(graph, source_process_id, returns_to_source, &boundary_path)
+        else {
             incomplete_paths += 1;
             continue;
         };
@@ -384,7 +326,7 @@ pub(super) fn latency_patterns(
             if pattern.visits.len() <= visit {
                 pattern.visits.resize_with(visit + 1, LatencyWork::default);
             }
-            add_contributor(graph, &links, &mut pattern.visits[visit], segment, resolved);
+            add_contributor(graph, &links, &mut pattern.visits[visit], segment);
         }
     }
     let mut patterns: Vec<_> = patterns
@@ -484,7 +426,6 @@ pub(super) fn add_contributor(
     links: &GraphLinks,
     pattern: &mut LatencyWork,
     segment: &PathSegment,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
     let duration_ns = segment.duration_ns();
     if duration_ns == 0 {
@@ -500,7 +441,7 @@ pub(super) fn add_contributor(
     let stack_signature = stack_node.and_then(|id| {
         let node = &graph.nodes[id];
         let (user, frames) = preferred_stack(node);
-        normalized_stack_hash(node.thread_id, node.process_id, user, frames, resolved)
+        raw_stack_signature(user, frames)
     });
     let key = ContributorKey {
         kind: node.kind,
@@ -554,7 +495,7 @@ pub(super) fn add_contributor(
             .entry((node.process_id, node.thread_id))
             .or_default() += 1;
         let (user, frames) = preferred_stack(node);
-        if let Some(signature) = raw_stack_signature(user, frames, frames.len()) {
+        if let Some(signature) = raw_stack_signature(user, frames) {
             let evidence = pattern
                 .preemption_stacks
                 .entry((node.process_id, node.thread_id, signature))
@@ -663,53 +604,6 @@ pub(super) fn ready_inputs(pattern: &LatencyWork) -> Vec<ReadyInput> {
 }
 
 pub(super) fn preemption_assessment(
-    graph: &GraphBuilder,
-    pattern: &LatencyWork,
-    process_id: i32,
-    thread_id: u64,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) -> PreemptionAssessment {
-    let mut sites: HashMap<u64, PreemptionEvidence> = HashMap::new();
-    for evidence in pattern
-        .preemption_stacks
-        .iter()
-        .filter(|((pid, tid, _), _)| *pid == process_id && *tid == thread_id)
-        .map(|(_, evidence)| evidence)
-    {
-        let node = &graph.nodes[evidence.representative_node];
-        let (user, frames) = preferred_stack(node);
-        let Some(signature) = normalized_stack_hash(
-            node.thread_id,
-            node.process_id,
-            user,
-            &frames[..frames.len().min(2)],
-            resolved,
-        ) else {
-            continue;
-        };
-        let site = sites.entry(signature).or_default();
-        site.snapshots += evidence.snapshots;
-        if evidence.representative_node >= site.representative_node {
-            site.representative_node = evidence.representative_node;
-            site.has_code = has_resolved_frame(node.thread_id, node.process_id, frames, resolved);
-        }
-    }
-    let site = sites
-        .into_values()
-        .filter(|site| site.has_code)
-        .max_by_key(|site| (site.snapshots, std::cmp::Reverse(site.representative_node)));
-    PreemptionAssessment {
-        site,
-        preemptions: pattern
-            .preemptions_by_thread
-            .get(&(process_id, thread_id))
-            .copied()
-            .unwrap_or(0),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn raw_preemption_assessment(
     pattern: &LatencyWork,
     process_id: i32,
     thread_id: u64,
@@ -717,19 +611,11 @@ pub(super) fn raw_preemption_assessment(
     let site = pattern
         .preemption_stacks
         .iter()
-        .filter(|((pid, tid, _), evidence)| {
-            *pid == process_id && *tid == thread_id && evidence.has_code
-        })
+        .filter(|((pid, tid, _), _)| *pid == process_id && *tid == thread_id)
         .map(|(_, evidence)| evidence)
-        .max_by_key(|evidence| {
-            (
-                evidence.snapshots,
-                std::cmp::Reverse(evidence.representative_node),
-            )
-        })
-        .cloned();
+        .max_by_key(|site| (site.snapshots, std::cmp::Reverse(site.representative_node)));
     PreemptionAssessment {
-        site,
+        site: site.cloned(),
         preemptions: pattern
             .preemptions_by_thread
             .get(&(process_id, thread_id))
@@ -742,13 +628,17 @@ pub(super) fn diagnosis_stack_nodes(pattern: &LatencyWork) -> Vec<usize> {
     let mut nodes = Vec::new();
     for kind in material_states(pattern) {
         if kind == StateKind::Run {
-            // Symbolize all candidate sites before choosing the strongest.
-            nodes.extend(
-                pattern
-                    .preemption_stacks
-                    .values()
-                    .map(|site| site.representative_node),
-            );
+            nodes.extend(material_contributors(pattern, kind).into_iter().filter_map(
+                |(key, _)| {
+                    preemption_assessment(
+                        pattern,
+                        key.process_id,
+                        key.thread_id.expect("CPU contributors have a thread"),
+                    )
+                    .site
+                    .map(|site| site.representative_node)
+                },
+            ));
         } else {
             nodes.extend(
                 material_contributors(pattern, kind)

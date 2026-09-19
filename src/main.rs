@@ -506,33 +506,9 @@ fn print_analysis(
     graph: &GraphBuilder,
     top: usize,
 ) {
-    let mut symbol_requests = report::grouping_stack_requests(graph);
-    let mut symbols = resolve_symbols(trace, &symbol_requests);
-    let prepared = report::prepare_analysis(inventory, graph, top, &symbol_requests, &symbols);
-    let mut diagnosis_requests = report::reported_stack_requests(graph, &prepared);
-    let grouping_requests: HashSet<_> = symbol_requests.iter().copied().collect();
-    diagnosis_requests.retain(|request| !grouping_requests.contains(request));
-    let known_symbols: HashMap<_, _> = symbol_requests
-        .iter()
-        .zip(&symbols)
-        .filter_map(|(request, symbol)| {
-            symbol
-                .as_ref()
-                .map(|symbol| ((request.process_id, request.address), symbol.clone()))
-        })
-        .collect();
-    diagnosis_requests.retain(|request| {
-        if let Some(symbol) = known_symbols.get(&(request.process_id, request.address)) {
-            symbol_requests.push(*request);
-            symbols.push(Some(symbol.clone()));
-            false
-        } else {
-            true
-        }
-    });
-    let diagnosis_symbols = resolve_symbols(trace, &diagnosis_requests);
-    symbol_requests.extend(diagnosis_requests);
-    symbols.extend(diagnosis_symbols);
+    let prepared = report::prepare_analysis(inventory, graph, top);
+    let symbol_requests = report::reported_stack_requests(graph, &prepared);
+    let symbols = resolve_symbols(trace, &symbol_requests);
     report::print_analysis(inventory, graph, &prepared, &symbol_requests, &symbols);
 }
 

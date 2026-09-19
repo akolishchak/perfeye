@@ -21,11 +21,10 @@ use render::*;
 use stacks::*;
 use text::*;
 
-const REPORTED_FRAME_COUNT: usize = 8;
+const REPORTED_FRAME_COUNT: usize = 7;
 const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
 const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
-const COMPACT_FRAME_COUNT: usize = 7;
 
 const BOLD: &str = "1";
 const DIM: &str = "2";
@@ -92,7 +91,6 @@ struct Contributor {
 struct PreemptionEvidence {
     snapshots: usize,
     representative_node: usize,
-    has_code: bool,
 }
 
 #[derive(Default)]

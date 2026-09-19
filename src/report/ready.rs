@@ -36,7 +36,6 @@ pub(super) struct CompetitorStack {
     pub(super) thread_id: u64,
     pub(super) thread_ids: HashSet<u64>,
     pub(super) frames: Vec<u64>,
-    pub(super) kernel: bool,
     first_slice: usize,
 }
 
@@ -131,7 +130,6 @@ pub(super) fn print_scheduling_competition(
                         thread_id,
                         evidence.process_id,
                         &site.frames,
-                        site.kernel,
                         resolved,
                         "            ",
                     );
@@ -189,7 +187,6 @@ pub(super) fn print_scheduling_competition(
                     site.thread_id,
                     process_id,
                     &site.frames,
-                    site.kernel,
                     resolved,
                     "              ",
                 );
@@ -415,7 +412,7 @@ pub(super) fn endpoint_in_intervals(intervals: &[(u64, u64)], timestamp_ns: u64)
 
 pub(super) fn add_stack_site(stacks: &mut HashMap<u64, CompetitorStack>, slice: &RunSlice) {
     let frames = preferred_slice_stack(slice);
-    let Some(signature) = short_stack_signature(frames, 2) else {
+    let Some(signature) = stack_signature(frames) else {
         return;
     };
     let site = stacks.entry(signature).or_default();
@@ -424,7 +421,6 @@ pub(super) fn add_stack_site(stacks: &mut HashMap<u64, CompetitorStack>, slice: 
     site.thread_ids.insert(slice.thread_id);
     if site.frames.is_empty() {
         site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
-        site.kernel = slice.user_stack.is_empty();
     }
 }
 
@@ -435,7 +431,7 @@ pub(super) fn add_saturated_stack_site(
     process_id: i32,
 ) {
     let frames = preferred_slice_stack(slice);
-    let Some(signature) = short_stack_signature(frames, 2) else {
+    let Some(signature) = stack_signature(frames) else {
         return;
     };
     let site = stacks.entry((process_id, signature)).or_default();
@@ -446,7 +442,6 @@ pub(super) fn add_saturated_stack_site(
         site.thread_id = slice.thread_id;
         site.frames.clear();
         site.frames.extend(frames.iter().take(REPORTED_FRAME_COUNT));
-        site.kernel = slice.user_stack.is_empty();
     }
 }
 

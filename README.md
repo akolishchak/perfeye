@@ -290,7 +290,7 @@ Visits align across occurrences by their position in the ordered boundary sequen
 
 Every visit retains its position, timing, and stack evidence. For a path longer than 32 visits, the terminal report may replace consecutive small visits with an explicit gap that reports their count and combined time. It never moves that time into a displayed visit. The first visit, final visit, and every visit contributing at least 20% of the group's latency remain visible.
 
-Before grouping, each captured address is resolved to its function and loaded image. Instruction offsets and source-line positions are removed, so two samples in the same call chain match even when they stopped at different instructions. If a frame cannot be resolved, its address is retained as the conservative identity for that frame.
+Grouping uses the captured addresses directly. A boundary signature contains the complete ordered stack, its user-or-kernel kind, and the process that executed it. Symbols do not affect group identity. Two boundaries therefore match only when the same process has the same captured stack; stacks from different processes never merge, even when their addresses happen to be equal.
 
 Each boundary uses its user stack when one was captured and otherwise uses its kernel stack. The stack kind is part of the signature. If neither stack is available, the episode is counted as unclassified and is not combined with other incomplete episodes.
 
@@ -345,7 +345,7 @@ For `RUN → WAIT`, the switch-out stack identifies the code executing when the 
 
 The recorded wake reason distinguishes ordinary wakes, timeout expiry, interruption, and operation restart. A timeout ends the wait without adding a waking-thread dependency. The report displays the recorded reason; when waits at the same site ended for different reasons, it identifies that variation. A wait resumed without a recorded wake retains an unknown reason.
 
-When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. In compact kernel stacks without source locations, both leaf frames and deeper callers are retained, so scheduling entry points do not occupy the entire display. User stacks without source locations retain the first seven frames.
+When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. A displayed stack contains up to the first seven captured frames in leaf-first order. Platform tracing frames that are known to be part of stack collection rather than the sampled operation are hidden.
 
 The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -355,7 +355,7 @@ For a `RUN` ending in involuntary preemption, the switch-out stack is a point ob
 
 Path-specific CPU evidence uses the stack only when the critical path includes that `RUN` through its actual switch-out timestamp. When a path follows a wake from the middle of the `RUN`, the later switch-out stack is outside the selected segment and is not used for that segment.
 
-The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by signature. Resolved frames match by function and binary image, allowing observations at different instructions within the same function to count together; unresolved frames match only by address. The most frequent signature with a resolved frame is reported as a preemption site: a point observation rather than attribution of the measured CPU duration. Unresolved-only samples remain in the observation count, but do not displace usable code evidence. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
+The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by their complete raw address sequence. The most frequent signature is selected first; only that selected stack is then symbolized and reported as a preemption site. It is a point observation rather than attribution of the measured CPU duration. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
 
 Perfscan also measures target CPU usage independently of latency paths. It sums every complete target `RUN` interval by exact thread. The summary reports total target CPU time and the average number of CPU cores used during the trace.
 
@@ -380,7 +380,7 @@ Full CPU occupancy does not explain every scheduling decision. Priority, affinit
 
 ### Symbol resolution
 
-**Symbol resolution** converts captured instruction addresses into function names and source locations. Perfscan resolves the stacks needed to identify path groups first, then resolves any additional stacks selected for latency or CPU diagnosis.
+**Symbol resolution** converts captured instruction addresses into function names and source locations. It runs after grouping, ranking, and contributor selection. Only the stack frames that the final latency and CPU reports may display are sent to the platform resolver; symbols are never needed to construct groups.
 
 The reader supplies a mapping from each process address to the executable or library loaded there. The resolver first uses symbols stored with the trace, then matching local binaries and debug artifacts when available. Stable image identifiers prevent an address from being resolved against the wrong binary. Unresolved frames retain their raw addresses.
 
