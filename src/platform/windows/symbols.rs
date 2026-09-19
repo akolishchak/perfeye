@@ -265,25 +265,31 @@ impl Symbols {
             .partition_point(|f| f.start <= rva)
             .checked_sub(1)?;
         let f = &self.functions[i];
-        if rva >= f.end {
-            return None;
-        }
+        let exact = rva < f.end;
         let name = rustc_demangle::try_demangle(&f.name)
             .map(|n| format!("{n:#}"))
             .unwrap_or_else(|_| f.name.clone());
         // These functions perform ETW's stack capture. They are not part of
         // the operation being sampled, so retain their position while asking
         // the common reporter not to display them.
-        if is_etw_capture_frame(&name) {
+        if exact && is_etw_capture_frame(&name) {
             return Some(String::new());
         }
         let module = basename(image);
-        let mut value = format!("{module}!{name} (in {module})");
-        if let Some(line) = self
-            .lines
-            .partition_point(|line| line.start <= rva)
-            .checked_sub(1)
-            .map(|i| &self.lines[i])
+        let mut value = if exact {
+            format!("{module}!{name} (in {module})")
+        } else {
+            format!(
+                "{module}!{name}+0x{:x} [nearest] (in {module})",
+                rva - f.start
+            )
+        };
+        if exact
+            && let Some(line) = self
+                .lines
+                .partition_point(|line| line.start <= rva)
+                .checked_sub(1)
+                .map(|i| &self.lines[i])
             && rva < line.end
         {
             value.push_str(&format!(" ({})", line.source));
@@ -516,7 +522,10 @@ mod tests {
             Some("test.exe!work (in test.exe)")
         );
         assert!(symbols.resolve(99, "test.exe").is_none());
-        assert!(symbols.resolve(200, "test.exe").is_none());
+        assert_eq!(
+            symbols.resolve(200, "test.exe").as_deref(),
+            Some("test.exe!work+0x64 [nearest] (in test.exe)")
+        );
     }
 
     #[test]

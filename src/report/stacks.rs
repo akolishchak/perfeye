@@ -115,7 +115,14 @@ pub(super) fn compact_function(symbol: &str) -> String {
 }
 
 pub(super) fn grouping_frame(symbol: &str) -> String {
-    let function = compact_function(symbol);
+    let mut function = compact_function(symbol);
+    if let Some(without_marker) = function.strip_suffix(" [nearest]")
+        && let Some((name, offset)) = without_marker.rsplit_once("+0x")
+        && !offset.is_empty()
+        && offset.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        function.truncate(name.len());
+    }
     let Some((_, image_and_source)) = symbol.split_once(" (in ") else {
         return function;
     };

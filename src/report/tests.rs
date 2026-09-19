@@ -198,6 +198,10 @@ fn grouping_frame_ignores_instruction_and_source_location() {
         grouping_frame("crate::work (in app) (work.rs:10)"),
         grouping_frame("crate::other (in app) (work.rs:10)"),
     );
+    assert_eq!(
+        grouping_frame("app.dll!crate::work+0x12 [nearest] (in app.dll)"),
+        grouping_frame("app.dll!crate::work+0x98 [nearest] (in app.dll)"),
+    );
 }
 
 #[test]
