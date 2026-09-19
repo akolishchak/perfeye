@@ -79,6 +79,14 @@ fn basename(value: &str) -> &str {
     value.rsplit(['\\', '/']).next().unwrap_or(value)
 }
 
+fn unresolved_image(image: &Image, address: u64) -> String {
+    let module = basename(&image.name);
+    format!(
+        "{module}+0x{:x} <unresolved> (in {module})",
+        address - image.base
+    )
+}
+
 fn is_etw_capture_frame(name: &str) -> bool {
     matches!(
         name,
@@ -400,7 +408,7 @@ pub(super) fn symbolicate_trace(
                 &mut no_pdb
             };
             *counts.entry(module).or_default() += 1;
-            output.push(None);
+            output.push(Some(unresolved_image(image, request.address)));
             continue;
         };
         if !cache.contains_key(id) {
@@ -452,7 +460,9 @@ pub(super) fn symbolicate_trace(
         if symbol.is_none() && cache[id].is_some() {
             *uncovered.entry((module, id.name.clone())).or_default() += 1;
         }
-        output.push(symbol);
+        output.push(Some(
+            symbol.unwrap_or_else(|| unresolved_image(image, request.address)),
+        ));
     }
     for ((module, pdb), count) in uncovered {
         eprintln!(
@@ -497,6 +507,22 @@ mod tests {
         };
         assert_eq!(id.key(), "123456789ABCDEF00102030405060708A");
         assert_eq!(basename(r"C:\symbols\sample.pdb"), "sample.pdb");
+    }
+
+    #[test]
+    fn unresolved_address_retains_its_module_and_offset() {
+        let image = Image {
+            pid: 7,
+            base: 0x1000,
+            size: 0x1000,
+            name: r"C:\Program Files\example.dll".into(),
+            pdb: None,
+            pdb_ambiguous: false,
+        };
+        assert_eq!(
+            unresolved_image(&image, 0x1234),
+            "example.dll+0x234 <unresolved> (in example.dll)"
+        );
     }
 
     #[test]

@@ -115,6 +115,6 @@ pub(super) fn has_resolved_frame(
                 address,
             })
             .and_then(|symbol| symbol.as_deref())
-            .is_some_and(|symbol| !symbol.is_empty())
+            .is_some_and(|symbol| !symbol.is_empty() && !symbol.contains("<unresolved>"))
     })
 }
