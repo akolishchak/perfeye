@@ -3,7 +3,7 @@ use super::raw::{self, Trace, bytes, u32_at, u64_at, utf8, utf16};
 use crate::reader::SymbolRequest;
 use pdb::{FallibleIterator, SymbolData};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
 };
@@ -58,6 +58,7 @@ struct Image {
     size: u64,
     name: String,
     pdb: Option<PdbId>,
+    pdb_ambiguous: bool,
 }
 struct Function {
     start: u32,
@@ -309,6 +310,7 @@ fn images(trace: &Trace) -> Result<Vec<Image>, String> {
                 size: u64_at(p, 8)?,
                 name: utf16(p, 56)?,
                 pdb: None,
+                pdb_ambiguous: false,
             };
             if let Some(old) = images.get(&(pid, base)) {
                 if !basename(&old.name).eq_ignore_ascii_case(basename(&image.name)) {
@@ -333,7 +335,9 @@ fn images(trace: &Trace) -> Result<Vec<Image>, String> {
         }
     }
     for (key, image) in &mut images {
-        if !ambiguous.contains(key) {
+        if ambiguous.contains(key) {
+            image.pdb_ambiguous = true;
+        } else {
             image.pdb = ids.remove(key);
         }
     }
@@ -359,6 +363,10 @@ pub(super) fn symbolicate_trace(
     let public_cache = std::env::temp_dir().join("perfscan-symbols");
     roots.push(public_cache.clone());
     let mut cache = HashMap::<PdbId, Option<Symbols>>::new();
+    let mut no_image = Vec::new();
+    let mut no_pdb = BTreeMap::<String, usize>::new();
+    let mut ambiguous_pdb = BTreeMap::<String, usize>::new();
+    let mut uncovered = BTreeMap::<(String, String), usize>::new();
     let mut output = Vec::with_capacity(requests.len());
     for request in requests {
         let pid = if request.address >> 63 != 0 {
@@ -371,48 +379,99 @@ pub(super) fn symbolicate_trace(
             .checked_sub(1)
             .map(|i| &images[i])
             .filter(|image| image.pid == pid && request.address - image.base < image.size);
-        let symbol = if let Some(image) = image
-            && let Some(id) = &image.pdb
-        {
-            if !cache.contains_key(id) {
-                let key = id.key();
-                let paths: Vec<PathBuf> = roots
-                    .iter()
-                    .flat_map(|root| {
-                        [
-                            root.join(&id.name),
-                            root.join(&id.name).join(&key).join(&id.name),
-                        ]
-                    })
-                    .collect();
-                let mut found = None;
-                let mut mismatch = None;
-                for candidate in paths.iter().filter(|p| p.is_file()) {
-                    match Symbols::read(candidate, id) {
-                        Ok(symbols) => {
-                            found = Some(symbols);
-                            break;
+        let Some(image) = image else {
+            if no_image.len() < 3 {
+                no_image.push(*request);
+            }
+            output.push(None);
+            continue;
+        };
+        let module = basename(&image.name).to_owned();
+        let Some(id) = &image.pdb else {
+            let counts = if image.pdb_ambiguous {
+                &mut ambiguous_pdb
+            } else {
+                &mut no_pdb
+            };
+            *counts.entry(module).or_default() += 1;
+            output.push(None);
+            continue;
+        };
+        if !cache.contains_key(id) {
+            let key = id.key();
+            let paths: Vec<PathBuf> = roots
+                .iter()
+                .flat_map(|root| {
+                    [
+                        root.join(&id.name),
+                        root.join(&id.name).join(&key).join(&id.name),
+                    ]
+                })
+                .collect();
+            let mut found = None;
+            let mut rejected = None;
+            for candidate in paths.iter().filter(|p| p.is_file()) {
+                match Symbols::read(candidate, id) {
+                    Ok(symbols) => {
+                        if !candidate.starts_with(&public_cache) {
+                            eprintln!("perfscan: loaded local symbols: {}", candidate.display());
                         }
-                        Err(e) => mismatch = Some(e),
+                        found = Some(symbols);
+                        break;
+                    }
+                    Err(e) => {
+                        if !candidate.starts_with(&public_cache) {
+                            eprintln!(
+                                "perfscan: rejected local symbols {}: {e}",
+                                candidate.display()
+                            );
+                        }
+                        rejected = Some(e);
                     }
                 }
-                if found.is_none() {
-                    found = read_public_pdb(id, &public_cache)?;
-                }
-                if found.is_none()
-                    && let Some(e) = mismatch
-                {
-                    return Err(e);
-                }
-                cache.insert(id.clone(), found);
             }
-            cache[id]
-                .as_ref()
-                .and_then(|s| s.resolve((request.address - image.base) as u32, &image.name))
-        } else {
-            None
-        };
+            if found.is_none() {
+                found = read_public_pdb(id, &public_cache)?;
+            }
+            if found.is_none()
+                && let Some(e) = rejected
+            {
+                return Err(e);
+            }
+            cache.insert(id.clone(), found);
+        }
+        let symbol = cache[id]
+            .as_ref()
+            .and_then(|s| s.resolve((request.address - image.base) as u32, &image.name));
+        if symbol.is_none() && cache[id].is_some() {
+            *uncovered.entry((module, id.name.clone())).or_default() += 1;
+        }
         output.push(symbol);
+    }
+    for ((module, pdb), count) in uncovered {
+        eprintln!(
+            "perfscan: {pdb} loaded, but no function covers {count} selected stack address(es) in {module}"
+        );
+    }
+    for (module, count) in no_pdb {
+        eprintln!(
+            "perfscan: no PDB identity was recorded for {module}; {count} selected stack address(es) remain unresolved"
+        );
+    }
+    for (module, count) in ambiguous_pdb {
+        eprintln!(
+            "perfscan: conflicting image or PDB metadata for {module}; {count} selected stack address(es) remain unresolved"
+        );
+    }
+    if !no_image.is_empty() {
+        let examples = no_image
+            .iter()
+            .map(|request| format!("pid {} at {:#018x}", request.process_id, request.address))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "perfscan: no recorded image mapping for selected stack address(es); examples: {examples}"
+        );
     }
     Ok(output)
 }

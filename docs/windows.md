@@ -24,6 +24,8 @@ On Windows, perfscan automatically downloads public symbols required by the repo
 
 Downloaded files are checked against the GUID and age recorded in the ETL before they enter the cache. Private symbols can still be placed beside the trace or supplied through `PERFSCAN_SYMBOL_PATH`. When perfscan runs on Linux or macOS, it does not download Windows symbols. PDB inline call chains are not expanded yet.
 
+Symbol diagnostics identify local PDBs that were loaded or rejected. For selected stack addresses that remain unresolved, they distinguish a loaded PDB without a covering function from missing, conflicting, or unmapped ETL image metadata.
+
 ## Scheduler and stack mapping
 
 `CSwitch` identifies the outgoing and incoming threads and the outgoing state. A waiting or terminated outgoing thread becomes blocked. Recorded quantum expiration, dispatch interruption, and preemption reasons identify involuntary preemption; an explicit yield remains distinct. Switching to or from thread 0 establishes CPU idle intervals, with a separate idle identity for each CPU.
