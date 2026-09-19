@@ -32,7 +32,11 @@ pub(super) fn preferred_stack(node: &crate::graph::Node) -> (bool, &[u64]) {
 }
 
 pub(super) fn slice_stack_signature(slice: &RunSlice) -> Option<u64> {
-    stack_signature(slice.kernel_stack.iter().chain(&slice.user_stack))
+    if slice.user_stack.is_empty() {
+        raw_stack_signature(false, &slice.kernel_stack)
+    } else {
+        raw_stack_signature(true, &slice.user_stack)
+    }
 }
 
 pub(super) fn append_stack_requests(
@@ -42,10 +46,13 @@ pub(super) fn append_stack_requests(
     user_stack: &[u64],
     requests: &mut Vec<SymbolRequest>,
 ) {
+    let kernel = kernel_stack.iter().take(if user_stack.is_empty() {
+        REPORTED_FRAME_COUNT
+    } else {
+        kernel_stack.len()
+    });
     requests.extend(
-        kernel_stack
-            .iter()
-            .take(REPORTED_FRAME_COUNT)
+        kernel
             .chain(user_stack.iter().take(REPORTED_FRAME_COUNT))
             .map(|&address| SymbolRequest {
                 thread_id,
@@ -53,6 +60,42 @@ pub(super) fn append_stack_requests(
                 address,
             }),
     );
+}
+
+pub(super) fn actionable_kernel_symbol(symbol: &str) -> bool {
+    let Some((function, image)) = symbol.split_once(" (in ") else {
+        return false;
+    };
+    let image = image.split_once(')').map_or(image, |(image, _)| image);
+    if image.eq_ignore_ascii_case("[kernel.kallsyms]") {
+        let function = function.split_once('+').map_or(function, |(name, _)| name);
+        return !matches!(
+            function,
+            "__schedule"
+                | "schedule"
+                | "schedule_timeout"
+                | "do_syscall_64"
+                | "x64_sys_call"
+                | "try_to_wake_up"
+                | "default_wake_function"
+                | "autoremove_wake_function"
+                | "__wake_up_common"
+                | "__wake_up_sync_key"
+        ) && !function.starts_with("preempt_schedule")
+            && !function.starts_with("finish_task_switch")
+            && !function.starts_with("context_switch")
+            && !function.starts_with("wait_for_completion")
+            && !function.starts_with("irqentry_")
+            && !function.starts_with("syscall_exit_")
+            && !function.starts_with("exit_to_user_")
+            && !function.starts_with("entry_SYSCALL")
+            && !function.starts_with("__x64_sys_")
+            && !function.starts_with("__arm64_sys_")
+            && !function.starts_with("asm_")
+            && !function.starts_with("sysvec_");
+    }
+    let image = image.rsplit(['\\', '/']).next().unwrap_or(image);
+    image.to_ascii_lowercase().ends_with(".sys")
 }
 
 pub(super) fn source_location(symbol: &str) -> Option<&str> {
@@ -94,7 +137,23 @@ pub(super) fn print_compact_stack(
         return;
     }
     println!("{indent}{}", color("code (leaf first):", DIM));
-    for (frames, kind) in [(kernel_stack, "kernel"), (user_stack, "user")] {
+    let mixed = !user_stack.is_empty();
+    let kernel_frames: Vec<_> = kernel_stack
+        .iter()
+        .copied()
+        .filter(|&address| {
+            !mixed
+                || resolved
+                    .get(&SymbolRequest {
+                        thread_id,
+                        address,
+                        process_id,
+                    })
+                    .and_then(|symbol| symbol.as_deref())
+                    .is_some_and(actionable_kernel_symbol)
+        })
+        .collect();
+    for (frames, kind) in [(&kernel_frames[..], "kernel"), (user_stack, "user")] {
         for &address in frames.iter().take(REPORTED_FRAME_COUNT) {
             let request = SymbolRequest {
                 thread_id,
@@ -144,6 +203,9 @@ pub(super) fn has_resolved_stack(
     user_stack: &[u64],
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> bool {
-    has_resolved_frame(thread_id, process_id, kernel_stack, resolved)
-        || has_resolved_frame(thread_id, process_id, user_stack, resolved)
+    if user_stack.is_empty() {
+        has_resolved_frame(thread_id, process_id, kernel_stack, resolved)
+    } else {
+        has_resolved_frame(thread_id, process_id, user_stack, resolved)
+    }
 }

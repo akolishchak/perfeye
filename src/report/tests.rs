@@ -78,19 +78,33 @@ fn sparse_preemption_site_is_kept_process_consistent() {
 }
 
 #[test]
-fn symbol_requests_keep_seven_kernel_and_seven_user_frames() {
+fn symbol_requests_scan_kernel_evidence_and_limit_user_frames() {
     let kernel: Vec<_> = (1..=9).collect();
     let user: Vec<_> = (101..=109).collect();
     let mut requests = Vec::new();
     append_stack_requests(10, 1, &kernel, &user, &mut requests);
-    assert_eq!(requests.len(), 14);
+    assert_eq!(requests.len(), 16);
     assert_eq!(
         requests
             .iter()
             .map(|request| request.address)
             .collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 101, 102, 103, 104, 105, 106, 107]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 101, 102, 103, 104, 105, 106, 107]
     );
+}
+
+#[test]
+fn kernel_evidence_rejects_scheduler_plumbing_but_keeps_subsystems() {
+    assert!(!actionable_kernel_symbol(
+        "ntoskrnl.exe!KiSwapContext (in ntoskrnl.exe)"
+    ));
+    assert!(!actionable_kernel_symbol(
+        "__schedule (in [kernel.kallsyms])"
+    ));
+    assert!(actionable_kernel_symbol("afd.sys!AfdReceive (in afd.sys)"));
+    assert!(actionable_kernel_symbol(
+        "blkdev_issue_flush (in [kernel.kallsyms])"
+    ));
 }
 
 #[test]
