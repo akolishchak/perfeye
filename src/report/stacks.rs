@@ -46,13 +46,9 @@ pub(super) fn append_stack_requests(
     user_stack: &[u64],
     requests: &mut Vec<SymbolRequest>,
 ) {
-    let kernel = kernel_stack.iter().take(if user_stack.is_empty() {
-        REPORTED_FRAME_COUNT
-    } else {
-        kernel_stack.len()
-    });
     requests.extend(
-        kernel
+        kernel_stack
+            .iter()
             .chain(user_stack.iter().take(REPORTED_FRAME_COUNT))
             .map(|&address| SymbolRequest {
                 thread_id,
@@ -62,7 +58,7 @@ pub(super) fn append_stack_requests(
     );
 }
 
-pub(super) fn actionable_kernel_symbol(symbol: &str) -> bool {
+pub(super) fn display_kernel_symbol(symbol: &str) -> bool {
     let Some((function, image)) = symbol.split_once(" (in ") else {
         return false;
     };
@@ -94,8 +90,21 @@ pub(super) fn actionable_kernel_symbol(symbol: &str) -> bool {
             && !function.starts_with("asm_")
             && !function.starts_with("sysvec_");
     }
-    let image = image.rsplit(['\\', '/']).next().unwrap_or(image);
-    image.to_ascii_lowercase().ends_with(".sys")
+    let function = function
+        .rsplit_once('!')
+        .map_or(function, |(_, function)| function);
+    let function = function
+        .split_once('+')
+        .map_or(function, |(function, _)| function);
+    !matches!(
+        function,
+        "KeExpandKernelStackAndCalloutInternal"
+            | "EtwpStackTraceDispatcher"
+            | "EtwpLogContextSwapEvent"
+            | "EtwTraceContextSwap"
+            | "SwapContext"
+            | "KiSwapContext"
+    )
 }
 
 pub(super) fn source_location(symbol: &str) -> Option<&str> {
@@ -136,23 +145,27 @@ pub(super) fn print_compact_stack(
         println!("{indent}code: <no stack captured>");
         return;
     }
-    println!("{indent}{}", color("code (leaf first):", DIM));
-    let mixed = !user_stack.is_empty();
     let kernel_frames: Vec<_> = kernel_stack
         .iter()
         .copied()
         .filter(|&address| {
-            !mixed
-                || resolved
-                    .get(&SymbolRequest {
-                        thread_id,
-                        address,
-                        process_id,
-                    })
-                    .and_then(|symbol| symbol.as_deref())
-                    .is_some_and(actionable_kernel_symbol)
+            resolved
+                .get(&SymbolRequest {
+                    thread_id,
+                    address,
+                    process_id,
+                })
+                .and_then(|symbol| symbol.as_deref())
+                .is_none_or(display_kernel_symbol)
         })
         .collect();
+    if kernel_frames.is_empty() && user_stack.is_empty() {
+        println!(
+            "{indent}code not localized: captured stack contains only tracing/context-switch frames"
+        );
+        return;
+    }
+    println!("{indent}{}", color("code (leaf first):", DIM));
     for (frames, kind) in [(&kernel_frames[..], "kernel"), (user_stack, "user")] {
         for &address in frames.iter().take(REPORTED_FRAME_COUNT) {
             let request = SymbolRequest {
@@ -204,7 +217,20 @@ pub(super) fn has_resolved_stack(
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) -> bool {
     if user_stack.is_empty() {
-        has_resolved_frame(thread_id, process_id, kernel_stack, resolved)
+        kernel_stack.iter().any(|&address| {
+            resolved
+                .get(&SymbolRequest {
+                    thread_id,
+                    process_id,
+                    address,
+                })
+                .and_then(|symbol| symbol.as_deref())
+                .is_some_and(|symbol| {
+                    !symbol.is_empty()
+                        && !symbol.contains("<unresolved>")
+                        && display_kernel_symbol(symbol)
+                })
+        })
     } else {
         has_resolved_frame(thread_id, process_id, user_stack, resolved)
     }

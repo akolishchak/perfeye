@@ -95,14 +95,18 @@ fn symbol_requests_scan_kernel_evidence_and_limit_user_frames() {
 
 #[test]
 fn kernel_evidence_rejects_scheduler_plumbing_but_keeps_subsystems() {
-    assert!(!actionable_kernel_symbol(
+    assert!(!display_kernel_symbol(
         "ntoskrnl.exe!KiSwapContext (in ntoskrnl.exe)"
     ));
-    assert!(!actionable_kernel_symbol(
-        "__schedule (in [kernel.kallsyms])"
+    assert!(!display_kernel_symbol("__schedule (in [kernel.kallsyms])"));
+    assert!(display_kernel_symbol("afd.sys!AfdReceive (in afd.sys)"));
+    assert!(!display_kernel_symbol(
+        "ntoskrnl.exe!EtwpLogContextSwapEvent (in ntoskrnl.exe)"
     ));
-    assert!(actionable_kernel_symbol("afd.sys!AfdReceive (in afd.sys)"));
-    assert!(actionable_kernel_symbol(
+    assert!(display_kernel_symbol(
+        "win32kfull.sys!xxxSleepThread2 (in win32kfull.sys)"
+    ));
+    assert!(display_kernel_symbol(
         "blkdev_issue_flush (in [kernel.kallsyms])"
     ));
 }
