@@ -161,29 +161,12 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
-    cross_process: CrossProcessReport,
     histories: HashMap<usize, WakeHistory>,
 }
 
 struct PreemptionAssessment {
     site: Option<PreemptionEvidence>,
     preemptions: usize,
-}
-
-#[derive(Default)]
-struct DependencyImpact {
-    times: StateTimes,
-    wait_node: Option<usize>,
-    wait_ns: u64,
-    cpu_site: Option<PreemptionEvidence>,
-}
-
-#[derive(Default)]
-struct CrossProcessReport {
-    dependencies: HashMap<i32, DependencyImpact>,
-    competition: SchedulingAnalysis,
-    path_ns: u64,
-    target_ready_ns: u64,
 }
 
 struct GraphLinks {
@@ -276,13 +259,6 @@ pub fn print_analysis(
     println!();
 
     print_latency_diagnoses(inventory, graph, prepared, symbol_requests, symbols);
-    print_cross_process_contributors(
-        inventory,
-        graph,
-        &prepared.cross_process,
-        symbol_requests,
-        symbols,
-    );
     print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
 }
 
