@@ -560,22 +560,24 @@ fn repeated_wakes_remain_one_visit_on_the_same_thread() {
         })
         .collect();
     let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+    let mut inventory = Inventory::default();
     for e in [
         wake(10, 20, 10),
         event(11, 20, EventKind::Block),
         switch(12, 20, 10, RunEnd::RunnableOther),
         event(15, 10, EventKind::Block),
-        switch(16, 10, 99, RunEnd::RunnableOther),
+        switch(16, 10, 70, RunEnd::RunnableOther),
         wake(21, 70, 10),
-        switch(22, 99, 10, RunEnd::RunnableOther),
+        switch(22, 70, 10, RunEnd::Blocked),
         event(25, 10, EventKind::Block),
-        switch(26, 10, 99, RunEnd::RunnableOther),
+        switch(26, 10, 70, RunEnd::RunnableOther),
         wake(31, 70, 10),
-        switch(32, 99, 10, RunEnd::RunnableOther),
+        switch(32, 70, 10, RunEnd::Blocked),
         wake(35, 10, 20),
         event(36, 10, EventKind::Block),
         switch(37, 10, 20, RunEnd::RunnableOther),
     ] {
+        inventory.event(e.clone()).unwrap();
         graph.event(e).unwrap();
     }
     graph.finalize();
@@ -606,6 +608,12 @@ fn repeated_wakes_remain_one_visit_on_the_same_thread() {
         graph.wake_sites[waits[0].1.wake_site.unwrap()].thread_id,
         70
     );
+    // Thread 70 ended the waits, but no request handoff to it was observed.
+    // Its independent history must not add path steps or symbol requests.
+    let prepared = prepare_analysis(&inventory, &graph, 3);
+    let requests = reported_stack_requests(&graph, &prepared);
+    assert!(requests.iter().any(|request| request.address == 2));
+    assert!(requests.iter().all(|request| request.address != 1));
 }
 
 #[test]

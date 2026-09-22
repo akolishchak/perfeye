@@ -8,7 +8,6 @@ use crate::inventory::{Inventory, ProcessSummary, RunSlice};
 use crate::reader::SymbolRequest;
 
 mod cpu;
-mod history;
 mod latency;
 mod ready;
 mod render;
@@ -16,7 +15,6 @@ mod stacks;
 mod text;
 
 use cpu::*;
-use history::*;
 pub use latency::*;
 use ready::*;
 use render::*;
@@ -167,7 +165,6 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
-    wake_sequences: HashMap<usize, WakeSequence>,
     automatic: bool,
 }
 

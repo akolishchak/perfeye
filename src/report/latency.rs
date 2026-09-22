@@ -51,13 +51,11 @@ fn prepare_analysis_for_mode(
             }
         }
     }
-    let wake_sequences = wake_sequences(inventory, graph, &latency, &selected_patterns);
     PreparedReport {
         latency,
         selected_patterns,
         scheduling,
         cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
-        wake_sequences,
         automatic,
     }
 }
@@ -107,11 +105,7 @@ pub(super) fn append_diagnosis_stack_requests(
                 for (_, contributor) in material_contributors(pattern, StateKind::Wait) {
                     if let Some(site) = contributor.wake_site {
                         let site = &graph.wake_sites[site];
-                        if !site.has_waker
-                            || prepared
-                                .wake_sequences
-                                .contains_key(&contributor.representative_node)
-                        {
+                        if !site.has_waker {
                             append_stack_requests(
                                 site.thread_id,
                                 site.process_id,
@@ -149,19 +143,6 @@ pub(super) fn append_diagnosis_stack_requests(
                         append_site_requests(process_id, site.thread_id, site, requests);
                     }
                 }
-            }
-        }
-    }
-    for sequence in prepared.wake_sequences.values() {
-        for step in &sequence.steps {
-            if let Some(wake) = &step.incoming_wake {
-                append_stack_requests(
-                    wake.thread_id,
-                    wake.process_id,
-                    &wake.kernel_stack,
-                    &wake.user_stack,
-                    requests,
-                );
             }
         }
     }

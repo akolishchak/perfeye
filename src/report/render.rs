@@ -193,18 +193,6 @@ pub(super) fn print_latency_diagnoses(
                     format_duration(omitted_ns / pattern.count.max(1) as u64),
                 );
             }
-            if expanded.contains(&visit)
-                && let Some((contributor, sequence)) = material_contributors(work, StateKind::Wait)
-                    .into_iter()
-                    .find_map(|(_, contributor)| {
-                        prepared
-                            .wake_sequences
-                            .get(&contributor.representative_node)
-                            .map(|sequence| (contributor, sequence))
-                    })
-            {
-                print_wake_sequence(inventory, graph, contributor, sequence, &resolved);
-            }
             println!(
                 "      {} {} — {}",
                 color("→", THREAD),
@@ -276,86 +264,6 @@ pub(super) fn print_latency_diagnoses(
         );
     }
     println!();
-}
-
-fn print_wake_sequence(
-    inventory: &Inventory,
-    graph: &GraphBuilder,
-    contributor: &Contributor,
-    sequence: &WakeSequence,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
-) {
-    let steps = &sequence.steps;
-    let Some(first) = steps.first() else {
-        return;
-    };
-    if let Some(origin) = &first.incoming_wake {
-        let label = origin.waker_thread_id.map_or_else(
-            || "interrupt/device activity".to_owned(),
-            |_| thread_label(inventory, graph, origin.process_id, origin.thread_id),
-        );
-        println!("      {} {}", color("→", THREAD), color(label, THREAD));
-        print_compact_stack(
-            origin.thread_id,
-            origin.process_id,
-            &origin.kernel_stack,
-            &origin.user_stack,
-            resolved,
-            "        ",
-        );
-    }
-    for (index, step) in steps.iter().enumerate() {
-        let mut times = Vec::new();
-        if step.cpu_ns > 0 {
-            times.push(color(
-                format_args!("CPU {}", format_duration(step.cpu_ns)),
-                CPU,
-            ));
-        }
-        if step.ready_ns > 0 {
-            times.push(color(
-                format_args!("READY {}", format_duration(step.ready_ns)),
-                READY,
-            ));
-        }
-        let suffix = (!times.is_empty()).then(|| format!(" — {}", times.join(" + ")));
-        println!(
-            "      {} {}{}",
-            color("→", THREAD),
-            color(
-                thread_label(inventory, graph, step.process_id, step.thread_id),
-                THREAD
-            ),
-            suffix.as_deref().unwrap_or_default(),
-        );
-        let stack = steps
-            .get(index + 1)
-            .and_then(|next| next.incoming_wake.as_ref())
-            .map(|wake| {
-                (
-                    wake.thread_id,
-                    wake.process_id,
-                    &wake.kernel_stack,
-                    &wake.user_stack,
-                )
-            })
-            .or_else(|| {
-                contributor.wake_site.map(|site| {
-                    let wake = &graph.wake_sites[site];
-                    (
-                        wake.thread_id,
-                        wake.process_id,
-                        &wake.kernel_stack,
-                        &wake.user_stack,
-                    )
-                })
-            });
-        if let Some((thread, process, kernel, user)) = stack
-            && (!kernel.is_empty() || !user.is_empty())
-        {
-            print_compact_stack(thread, process, kernel, user, resolved, "        ");
-        }
-    }
 }
 
 fn print_visit_evidence(
