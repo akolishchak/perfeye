@@ -18,8 +18,25 @@ pub fn prepare_analysis(
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
+    prepare_analysis_for_mode(inventory, graph, limit, false)
+}
+
+pub fn prepare_automatic_analysis(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    limit: usize,
+) -> PreparedReport {
+    prepare_analysis_for_mode(inventory, graph, limit, true)
+}
+
+fn prepare_analysis_for_mode(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    limit: usize,
+    automatic: bool,
+) -> PreparedReport {
     let latency = latency_candidates(graph);
-    let selected_patterns = diagnosis_pattern_indices(&latency.patterns, limit);
+    let selected_patterns = diagnosis_pattern_indices(&latency.patterns, limit, automatic);
     let index = SchedulingIndex::new(inventory);
     let mut scheduling = HashMap::new();
     for &pattern_index in &selected_patterns {
@@ -41,6 +58,7 @@ pub fn prepare_analysis(
         scheduling,
         cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
         histories,
+        automatic,
     }
 }
 
@@ -202,20 +220,42 @@ pub(super) fn append_site_requests(
     );
 }
 
-pub(super) fn diagnosis_pattern_indices(patterns: &[LatencyPattern], limit: usize) -> Vec<usize> {
+pub(super) fn diagnosis_pattern_indices(
+    patterns: &[LatencyPattern],
+    limit: usize,
+    automatic: bool,
+) -> Vec<usize> {
     let mut selected = Vec::new();
     let mut add_best = |metric: &dyn Fn(&LatencyPattern) -> u64| {
-        if let Some(index) = best_pattern_index(patterns, metric)
+        if let Some(index) = (0..patterns.len())
+            .filter(|&index| !automatic || patterns[index].automatic_total_ns > 0)
+            .max_by_key(|&index| (metric(&patterns[index]), patterns[index].total_span_ns))
             && !selected.contains(&index)
             && selected.len() < limit
         {
             selected.push(index);
         }
     };
-    add_best(&|pattern| pattern.total_span_ns);
-    add_best(&|pattern| pattern.p95_span_ns);
-    add_best(&|pattern| pattern.max_span_ns);
-    for index in 0..patterns.len() {
+    if automatic {
+        add_best(&|pattern| pattern.automatic_total_ns);
+        add_best(&|pattern| pattern.automatic_p95_ns);
+        add_best(&|pattern| pattern.automatic_max_ns);
+    } else {
+        add_best(&|pattern| pattern.total_span_ns);
+        add_best(&|pattern| pattern.p95_span_ns);
+        add_best(&|pattern| pattern.max_span_ns);
+    }
+    let mut remaining: Vec<_> = (0..patterns.len())
+        .filter(|&index| !automatic || patterns[index].automatic_total_ns > 0)
+        .collect();
+    remaining.sort_by_key(|&index| {
+        std::cmp::Reverse(if automatic {
+            patterns[index].automatic_total_ns
+        } else {
+            patterns[index].total_span_ns
+        })
+    });
+    for index in remaining {
         if selected.len() == limit {
             break;
         }
@@ -224,14 +264,6 @@ pub(super) fn diagnosis_pattern_indices(patterns: &[LatencyPattern], limit: usiz
         }
     }
     selected
-}
-
-pub(super) fn best_pattern_index(
-    patterns: &[LatencyPattern],
-    metric: &dyn Fn(&LatencyPattern) -> u64,
-) -> Option<usize> {
-    (0..patterns.len())
-        .max_by_key(|&index| (metric(&patterns[index]), patterns[index].total_span_ns))
 }
 
 pub(super) fn path_boundaries(
@@ -324,6 +356,14 @@ pub(super) fn latency_patterns(
     let mut incomplete_paths = 0;
     for (path, source_process_id, returns_to_source, activation, completion) in paths {
         let span_ns = path.iter().map(PathSegment::duration_ns).sum();
+        let automatic_ns = if returns_to_source {
+            span_ns
+        } else {
+            path.iter()
+                .filter(|segment| graph.nodes[segment.node].kind == StateKind::Run)
+                .map(PathSegment::duration_ns)
+                .sum()
+        };
         let boundary_path = path_boundaries(graph, &links, &path, activation, completion);
         let visit_threads = path_visit_threads(graph, &path);
         let thread_path = boundary_thread_path(graph, &boundary_path);
@@ -333,6 +373,7 @@ pub(super) fn latency_patterns(
             continue;
         };
         let pattern = patterns.entry(key).or_default();
+        pattern.round_trip = returns_to_source;
         let route = pattern.routes.entry(thread_path).or_default();
         route.count += 1;
         route.boundaries = boundary_path;
@@ -340,6 +381,10 @@ pub(super) fn latency_patterns(
         pattern.count += 1;
         pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
         pattern.spans.push(span_ns);
+        pattern.automatic_total_ns = pattern.automatic_total_ns.saturating_add(automatic_ns);
+        if !returns_to_source {
+            pattern.automatic_spans.push(automatic_ns);
+        }
         let mut visit = 0;
         let mut previous = None;
         for segment in &path {
@@ -359,6 +404,14 @@ pub(super) fn latency_patterns(
             pattern.spans.sort_unstable();
             pattern.p95_span_ns = percentile_sorted(&pattern.spans, 0.95);
             pattern.max_span_ns = pattern.spans.last().copied().unwrap_or(0);
+            if pattern.round_trip {
+                pattern.automatic_p95_ns = pattern.p95_span_ns;
+                pattern.automatic_max_ns = pattern.max_span_ns;
+            } else {
+                pattern.automatic_spans.sort_unstable();
+                pattern.automatic_p95_ns = percentile_sorted(&pattern.automatic_spans, 0.95);
+                pattern.automatic_max_ns = pattern.automatic_spans.last().copied().unwrap_or(0);
+            }
             pattern
         })
         .collect();

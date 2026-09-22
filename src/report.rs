@@ -102,6 +102,11 @@ struct LatencyPattern {
     spans: Vec<u64>,
     p95_span_ns: u64,
     max_span_ns: u64,
+    automatic_total_ns: u64,
+    automatic_spans: Vec<u64>,
+    automatic_p95_ns: u64,
+    automatic_max_ns: u64,
+    round_trip: bool,
     routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
     visits: Vec<LatencyWork>,
 }
@@ -162,6 +167,7 @@ pub struct PreparedReport {
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
     histories: HashMap<usize, WakeHistory>,
+    automatic: bool,
 }
 
 struct PreemptionAssessment {

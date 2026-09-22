@@ -25,7 +25,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan ranks processes that received qualifying external wakes. --targets controls how many process reports are shown; --top controls candidates within each report."
+    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan ranks qualifying round trips together with leading CPU consumers; fallback waits do not raise automatic priority. --targets controls how many process reports are shown; --top controls candidates within each report."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -159,11 +159,13 @@ fn select_processes(
     }
     if !explicit {
         selected.extend(eligible);
-        if selected.is_empty()
-            && let Some(process) = summaries.iter().find(|process| process.process_id > 0)
-        {
-            selected.insert(process.process_id);
-        }
+        selected.extend(
+            summaries
+                .iter()
+                .filter(|process| process.process_id > 0)
+                .take(options.targets)
+                .map(|process| process.process_id),
+        );
     }
     let processes: Vec<_> = summaries
         .iter()
@@ -276,6 +278,10 @@ struct AnalysisSummary {
     episodes: usize,
     latency_ns: u64,
     worst_ns: u64,
+    round_trips: usize,
+    round_trip_ns: u64,
+    worst_round_trip_ns: u64,
+    automatic_priority_ns: u64,
 }
 
 struct Analysis {
@@ -289,34 +295,41 @@ struct AnalysisBatch {
 }
 
 impl AnalysisBatch {
-    fn insert(&mut self, analysis: Analysis, limit: usize) {
+    fn insert(&mut self, analysis: Analysis, limit: usize, automatic: bool) {
         self.winners.push(analysis);
         self.winners
-            .sort_by(|left, right| compare_analysis(&right.summary, &left.summary));
+            .sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
         self.winners.truncate(limit);
     }
 
-    fn merge(mut self, other: Self, limit: usize) -> Self {
+    fn merge(mut self, other: Self, limit: usize, automatic: bool) -> Self {
         for analysis in other.winners {
-            self.insert(analysis, limit);
+            self.insert(analysis, limit, automatic);
         }
         self
     }
 }
 
-fn compare_analysis(left: &AnalysisSummary, right: &AnalysisSummary) -> Ordering {
-    (
-        left.latency_ns,
-        left.worst_ns,
-        left.episodes,
-        left.process.cpu_ns,
-    )
-        .cmp(&(
-            right.latency_ns,
-            right.worst_ns,
-            right.episodes,
-            right.process.cpu_ns,
-        ))
+fn compare_analysis(left: &AnalysisSummary, right: &AnalysisSummary, automatic: bool) -> Ordering {
+    let key = |summary: &AnalysisSummary| {
+        if automatic {
+            (
+                summary.automatic_priority_ns,
+                summary.worst_round_trip_ns,
+                summary.round_trips,
+                summary.process.cpu_ns,
+            )
+        } else {
+            (
+                summary.latency_ns,
+                summary.worst_ns,
+                summary.episodes,
+                summary.process.cpu_ns,
+            )
+        }
+    };
+    key(left)
+        .cmp(&key(right))
         .then_with(|| right.process.process_id.cmp(&left.process.process_id))
 }
 
@@ -325,6 +338,7 @@ fn analyze_target(
     inventory: &Inventory,
     target: &ProcessSummary,
     start_ns: u64,
+    automatic: bool,
 ) -> Result<Analysis, String> {
     let mut graph = GraphBuilder::new(
         target.process_id,
@@ -340,25 +354,56 @@ fn analyze_target(
     let mut episodes = 0;
     let mut latency_ns = 0_u64;
     let mut worst_ns = 0_u64;
-    for latency in graph
-        .confident_round_trips()
-        .filter_map(|trip| graph.critical_path_ns(trip))
-        .chain(
+    let mut round_trips = 0;
+    let mut round_trip_ns = 0_u64;
+    let mut worst_round_trip_ns = 0_u64;
+    let mut round_trip_non_target_cpu_ns = 0_u64;
+    for trip in graph.confident_round_trips() {
+        let Some(latency) = graph.critical_path_ns(trip) else {
+            continue;
+        };
+        let target_cpu_ns = if automatic {
             graph
-                .confident_fallback_bursts()
-                .filter_map(|burst| graph.fallback_critical_path_ns(burst)),
-        )
-    {
+                .critical_path(trip)
+                .iter()
+                .filter(|segment| {
+                    let node = &graph.nodes[segment.node];
+                    node.process_id == target.process_id && node.kind == graph::StateKind::Run
+                })
+                .map(graph::PathSegment::duration_ns)
+                .sum()
+        } else {
+            0
+        };
+        round_trips += 1;
+        round_trip_ns = round_trip_ns.saturating_add(latency);
+        worst_round_trip_ns = worst_round_trip_ns.max(latency);
+        if automatic {
+            round_trip_non_target_cpu_ns =
+                round_trip_non_target_cpu_ns.saturating_add(latency.saturating_sub(target_cpu_ns));
+        }
         episodes += 1;
         latency_ns = latency_ns.saturating_add(latency);
         worst_ns = worst_ns.max(latency);
     }
+    for burst in graph.confident_fallback_bursts() {
+        if let Some(latency) = graph.fallback_critical_path_ns(burst) {
+            episodes += 1;
+            latency_ns = latency_ns.saturating_add(latency);
+            worst_ns = worst_ns.max(latency);
+        }
+    }
+    let automatic_priority_ns = target.cpu_ns.saturating_add(round_trip_non_target_cpu_ns);
     Ok(Analysis {
         summary: AnalysisSummary {
             process: target.clone(),
             episodes,
             latency_ns,
             worst_ns,
+            round_trips,
+            round_trip_ns,
+            worst_round_trip_ns,
+            automatic_priority_ns,
         },
         graph,
     })
@@ -416,6 +461,7 @@ fn run() -> Result<(), String> {
             &inventory,
             &targets[0],
             start_ns,
+            automatic,
         )?]
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -427,39 +473,39 @@ fn run() -> Result<(), String> {
                 .par_iter()
                 .try_fold(AnalysisBatch::default, |mut batch, target| {
                     batch.insert(
-                        analyze_target(&prepared, &inventory, target, start_ns)?,
+                        analyze_target(&prepared, &inventory, target, start_ns, automatic)?,
                         keep,
+                        automatic,
                     );
                     Ok::<_, String>(batch)
                 })
                 .try_reduce(AnalysisBatch::default, |left, right| {
-                    Ok::<_, String>(left.merge(right, keep))
+                    Ok::<_, String>(left.merge(right, keep, automatic))
                 })
         })?
         .winners
     };
-    analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary));
+    analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
 
     if target_count > 1 {
         print_target_ranking(&analyses, target_count, automatic_counts);
     } else if automatic {
         let target = &analyses[0].summary.process;
         let (eligible, observed) = automatic_counts.unwrap();
-        if eligible == 0 {
-            println!(
-                "\nNo process passed the candidate filter; selected the highest-CPU process {} (pid {}).",
-                target.process_name, target.process_id,
-            );
-        } else {
-            println!(
-                "\nAuto-selected {} (pid {}); {eligible} of {observed} running process(es) passed the candidate filter.",
-                target.process_name, target.process_id,
-            );
-        }
+        println!(
+            "\nAuto-selected {} (pid {}) by round-trip latency plus other CPU; {eligible} of {observed} running process(es) passed the latency candidate filter.",
+            target.process_name, target.process_id,
+        );
     }
 
     for analysis in analyses {
-        print_analysis(&prepared, &inventory, &analysis.graph, options.top);
+        print_analysis(
+            &prepared,
+            &inventory,
+            &analysis.graph,
+            options.top,
+            automatic,
+        );
     }
 
     Ok(())
@@ -473,9 +519,27 @@ fn print_target_ranking(
     println!("\nTARGET PROCESSES");
     if let Some((eligible, observed)) = automatic_counts {
         println!(
-            "  {eligible} of {observed} running process(es) passed the candidate filter; showing the top {}.",
+            "  Analyzed {analyzed} candidate(s): {eligible} of {observed} running process(es) passed the latency filter, with leading CPU consumers added; showing the top {}.",
             analyses.len(),
         );
+        println!(
+            "  {:>7}  {:>10}  {:>12}  {:>12}  {:>12}  {:>12}  name",
+            "pid", "roundtrips", "RT latency", "RT worst", "CPU", "priority"
+        );
+        for analysis in analyses {
+            let summary = &analysis.summary;
+            println!(
+                "  {:>7}  {:>10}  {:>12}  {:>12}  {:>12}  {:>12}  {}",
+                summary.process.process_id,
+                summary.round_trips,
+                graph::format_duration(summary.round_trip_ns),
+                graph::format_duration(summary.worst_round_trip_ns),
+                graph::format_duration(summary.process.cpu_ns),
+                graph::format_duration(summary.automatic_priority_ns),
+                summary.process.process_name,
+            );
+        }
+        return;
     } else {
         println!(
             "  Analyzed {analyzed} selected process(es); showing the top {}.",
@@ -505,8 +569,13 @@ fn print_analysis(
     inventory: &Inventory,
     graph: &GraphBuilder,
     top: usize,
+    automatic: bool,
 ) {
-    let prepared = report::prepare_analysis(inventory, graph, top);
+    let prepared = if automatic {
+        report::prepare_automatic_analysis(inventory, graph, top)
+    } else {
+        report::prepare_analysis(inventory, graph, top)
+    };
     let symbol_requests = report::reported_stack_requests(graph, &prepared);
     let symbols = resolve_symbols(trace, &symbol_requests);
     report::print_analysis(inventory, graph, &prepared, &symbol_requests, &symbols);
@@ -583,12 +652,21 @@ mod tests {
     }
 
     #[test]
-    fn automatic_selection_uses_only_eligible_pids() {
+    fn automatic_selection_adds_leading_cpu_consumers() {
         let summaries = vec![process(10, "busy", 30), process(20, "latency", 20)];
-        let options = Options::default();
+        let options = Options {
+            targets: 1,
+            ..Options::default()
+        };
         let (selected, automatic) =
             select_processes(&options, &summaries, &HashSet::from([20])).unwrap();
         assert!(automatic);
-        assert_eq!(selected[0].process_id, 20);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|process| process.process_id)
+                .collect::<Vec<_>>(),
+            [10, 20]
+        );
     }
 }

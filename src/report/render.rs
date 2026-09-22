@@ -98,7 +98,17 @@ pub(super) fn print_latency_diagnoses(
     symbols: &[Option<String>],
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
-    println!("{}", color("TOP LATENCY CANDIDATES", BOLD));
+    println!(
+        "{}",
+        color(
+            if prepared.automatic {
+                "TOP PERFORMANCE CANDIDATES"
+            } else {
+                "TOP LATENCY CANDIDATES"
+            },
+            BOLD,
+        )
+    );
     for (rank, &index) in prepared.selected_patterns.iter().enumerate() {
         if rank > 0 {
             println!();
@@ -116,6 +126,12 @@ pub(super) fn print_latency_diagnoses(
             format_duration(pattern.max_span_ns),
             format_duration(pattern.total_span_ns),
         );
+        if prepared.automatic && !pattern.round_trip {
+            println!(
+                "      Automatic fallback priority: {} total CPU; WAIT and READY do not affect selection.",
+                format_duration(pattern.automatic_total_ns),
+            );
+        }
         let Some(route) = representative_route(pattern) else {
             continue;
         };
@@ -227,6 +243,15 @@ pub(super) fn print_latency_diagnoses(
     }
     if prepared.latency.patterns.is_empty() {
         println!("  No reconstructable critical path is available.");
+    } else if prepared.automatic
+        && prepared.selected_patterns.is_empty()
+        && prepared
+            .latency
+            .patterns
+            .iter()
+            .all(|pattern| pattern.automatic_total_ns == 0)
+    {
+        println!("  No round-trip latency or fallback CPU contribution was observed.");
     }
     if prepared.latency.incomplete_paths > 0 {
         println!(

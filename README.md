@@ -34,11 +34,13 @@ cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --from 0.5
 
 Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name selects every process with that name. If there is no exact match, a case-insensitive substring match is used. Repeated `--process` and `--pid` options are combined and duplicate PIDs are removed.
 
-Without a selector, `perfscan` considers processes that received a causal wake from another positive-PID process and subsequently ran. Processes without any captured user stack are excluded from automatic selection; they can still be selected explicitly. The remaining processes are analyzed and ranked by their total reconstructed latency, then by their worst episode and CPU usage.
+Without a selector, `perfscan` considers processes that received a causal wake from another positive-PID process and subsequently ran, plus the leading measured CPU consumers. The CPU candidates do not need an external wake or a captured user stack. Duplicate PIDs are removed before analysis.
 
-Automatic ranking identifies processes with the largest scheduler-visible episodes. It cannot determine which same-name process is the application's intended main process. A caller, worker, or service can therefore rank above the process a person would have chosen. Use `--pid` when that application-level identity matters.
+Automatic priority is the target's total measured CPU plus every confident round trip after subtracting that target's CPU already represented by the process total. Thus target CPU is counted once, while round-trip READY, WAIT, and dependency execution also count. A fallback contributes target CPU but its `WAIT` and `READY` duration does not raise automatic priority. This prevents an idle timer or message-loop wait from outranking processes doing substantial work. Explicit PID or name selection retains elapsed-latency ranking for both round trips and fallbacks.
 
-`--targets N` controls how many ranked processes receive full reports and defaults to three. `--jobs N` controls concurrent process analyses and defaults to at most four workers. A single selected PID is analyzed directly without creating a worker pool. `--top N` continues to control how many latency candidates and CPU threads appear inside each process report.
+Automatic ranking cannot determine which same-name process is the application's intended main process. A caller, worker, or service can therefore rank above the process a person would have chosen. Use `--pid` when that application-level identity matters.
+
+`--targets N` controls how many ranked processes receive full reports and defaults to three. It also bounds the CPU-only shortlist added before automatic analysis. `--jobs N` controls concurrent process analyses and defaults to at most four workers. A single selected PID is analyzed directly without creating a worker pool. `--top N` controls how many performance candidates and CPU threads appear inside each process report.
 
 Linux builds read `perf.data` recordings. See [Linux capture](docs/linux.md) for requirements, recording commands, and the event-to-state mapping.
 
@@ -315,6 +317,8 @@ Confident round trips and confident fallback completions enter one ranking. Sele
 
 Duplicate selections are removed, and unused places are filled by total critical time. At most three groups are selected by default; a different `--top` value changes that limit.
 
+In automatic mode, the same selection structure uses full critical duration for round trips and `RUN` time only for fallbacks. A fallback with no CPU contribution is omitted from automatic candidates. The displayed path still retains its complete CPU, READY, and WAIT measurements. Explicit target analysis uses the elapsed-latency ranking described above.
+
 Each critical-path segment contributes once to its visit's CPU, scheduling, or wait time. A segment ending at a wake remains clipped at that timestamp. Visit times sum to the group's critical duration; dividing each by the group's occurrence count produces the average contribution shown beside each step. Percentages use the whole path's latency as their denominator. Display rounding can produce a small difference between the sum of printed values and the printed average.
 
 Stack and scheduling evidence appears directly beneath the visits responsible for most of the latency. The target is always shown. The largest visit and every visit contributing at least 20% of the group's latency are expanded with evidence. Within an expanded visit, the largest state contribution and other states contributing at least 20% of that visit are examined. Their contributors are aggregated as follows:
@@ -345,7 +349,9 @@ For `RUN → WAIT`, the switch-out stack identifies the code executing when the 
 
 The recorded wake reason distinguishes ordinary wakes, timeout expiry, interruption, and operation restart. A timeout ends the wait without adding a waking-thread dependency. The report displays the recorded reason; when waits at the same site ended for different reasons, it identifies that variation. A wait resumed without a recorded wake retains an unknown reason.
 
-When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. A displayed stack contains up to the first seven captured frames in leaf-first order. Platform tracing frames that are known to be part of stack collection rather than the sampled operation are hidden.
+When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. A displayed stack is one leaf-first sequence with at most seven frames from each part. Known tracing and context-switch frames are removed before that limit is applied, so they cannot hide the captured kernel or user code beneath them.
+
+When an otherwise untracked thread ends a material wait, perfscan examines that thread's recorded execution before the wake, bounded by the target's wait. It follows earlier wakes for at most six links and reports the observed CPU, READY, and WAIT time plus blocking and wake stacks. This is preceding waker context, not proof that all earlier activity belonged to the target request. Nested times explain the same target wait and are not added to it.
 
 The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -382,7 +388,7 @@ Full CPU occupancy does not explain every scheduling decision. Priority, affinit
 
 **Symbol resolution** converts captured instruction addresses into function names and source locations. It runs after grouping, ranking, and contributor selection. Only the stack frames that the final latency and CPU reports may display are sent to the platform resolver; symbols are never needed to construct groups.
 
-The reader supplies a mapping from each process address to the executable or library loaded there. The resolver first uses symbols stored with the trace, then matching local binaries and debug artifacts when available. Stable image identifiers prevent an address from being resolved against the wrong binary. Unresolved frames retain their raw addresses.
+The reader supplies a mapping from each process address to the executable or library loaded there. The resolver first uses symbols stored with the trace, then matching local binaries and debug artifacts when available. Stable image identifiers prevent an address from being resolved against the wrong binary. Unresolved frames retain a module-relative location when the image mapping is known, and otherwise retain the raw address.
 
 Local binaries used for source-level resolution must keep debug information and must be available to the resolver from the analysis workspace.
 

@@ -740,7 +740,7 @@ fn diagnosis_selection_keeps_cumulative_p95_and_max_outliers() {
         },
     ];
 
-    assert_eq!(diagnosis_pattern_indices(&patterns, 3), [0, 1, 2]);
+    assert_eq!(diagnosis_pattern_indices(&patterns, 3, false), [0, 1, 2]);
 }
 
 #[test]
@@ -762,7 +762,27 @@ fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
         },
     ];
 
-    assert_eq!(diagnosis_pattern_indices(&patterns, 2), [0, 1]);
+    assert_eq!(diagnosis_pattern_indices(&patterns, 2, false), [0, 1]);
+}
+
+#[test]
+fn automatic_selection_uses_cpu_for_fallbacks_and_skips_idle_waits() {
+    let patterns = vec![
+        LatencyPattern {
+            total_span_ns: 1_000,
+            automatic_total_ns: 0,
+            ..LatencyPattern::default()
+        },
+        LatencyPattern {
+            total_span_ns: 100,
+            automatic_total_ns: 20,
+            automatic_p95_ns: 20,
+            automatic_max_ns: 20,
+            ..LatencyPattern::default()
+        },
+    ];
+
+    assert_eq!(diagnosis_pattern_indices(&patterns, 3, true), [1]);
 }
 
 #[test]
