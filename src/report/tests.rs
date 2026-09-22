@@ -112,6 +112,14 @@ fn kernel_evidence_rejects_scheduler_plumbing_but_keeps_subsystems() {
 }
 
 #[test]
+fn long_symbols_are_bounded() {
+    let symbol = "x".repeat(REPORTED_SYMBOL_CHARS + 20);
+    let compact = compact_function(&symbol);
+    assert_eq!(compact.chars().count(), REPORTED_SYMBOL_CHARS);
+    assert!(compact.ends_with('…'));
+}
+
+#[test]
 fn path_identity_includes_source_process() {
     let boundary = BoundarySignature {
         kind: BoundaryKind::Activation,

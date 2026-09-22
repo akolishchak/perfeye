@@ -128,9 +128,16 @@ pub(super) fn compact_function(symbol: &str) -> String {
     let function = symbol
         .split_once(" (in ")
         .map_or(symbol, |(function, _)| function);
-    try_demangle(function)
+    let function = try_demangle(function)
         .map(|name| format!("{name:#}"))
-        .unwrap_or_else(|_| function.replace('`', "::"))
+        .unwrap_or_else(|_| function.replace('`', "::"));
+    if function.chars().count() <= REPORTED_SYMBOL_CHARS {
+        function
+    } else {
+        let mut compact: String = function.chars().take(REPORTED_SYMBOL_CHARS - 1).collect();
+        compact.push('…');
+        compact
+    }
 }
 
 pub(super) fn print_compact_stack(

@@ -24,6 +24,7 @@ use stacks::*;
 use text::*;
 
 const REPORTED_FRAME_COUNT: usize = 7;
+const REPORTED_SYMBOL_CHARS: usize = 140;
 const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
 const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
@@ -166,7 +167,7 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
-    histories: HashMap<usize, WakeHistory>,
+    wake_sequences: HashMap<usize, WakeSequence>,
     automatic: bool,
 }
 

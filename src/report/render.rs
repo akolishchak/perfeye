@@ -3,7 +3,6 @@ use super::*;
 struct RenderContext<'a> {
     inventory: &'a Inventory,
     graph: &'a GraphBuilder,
-    histories: &'a HashMap<usize, WakeHistory>,
     resolved: &'a HashMap<SymbolRequest, &'a Option<String>>,
 }
 
@@ -194,6 +193,18 @@ pub(super) fn print_latency_diagnoses(
                     format_duration(omitted_ns / pattern.count.max(1) as u64),
                 );
             }
+            if expanded.contains(&visit)
+                && let Some((contributor, sequence)) = material_contributors(work, StateKind::Wait)
+                    .into_iter()
+                    .find_map(|(_, contributor)| {
+                        prepared
+                            .wake_sequences
+                            .get(&contributor.representative_node)
+                            .map(|sequence| (contributor, sequence))
+                    })
+            {
+                print_wake_sequence(inventory, graph, contributor, sequence, &resolved);
+            }
             println!(
                 "      {} {} — {}",
                 color("→", THREAD),
@@ -205,7 +216,6 @@ pub(super) fn print_latency_diagnoses(
                     &RenderContext {
                         inventory,
                         graph,
-                        histories: &prepared.histories,
                         resolved: &resolved,
                     },
                     work,
@@ -268,6 +278,86 @@ pub(super) fn print_latency_diagnoses(
     println!();
 }
 
+fn print_wake_sequence(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    contributor: &Contributor,
+    sequence: &WakeSequence,
+    resolved: &HashMap<SymbolRequest, &Option<String>>,
+) {
+    let steps = &sequence.steps;
+    let Some(first) = steps.first() else {
+        return;
+    };
+    if let Some(origin) = &first.incoming_wake {
+        let label = origin.waker_thread_id.map_or_else(
+            || "interrupt/device activity".to_owned(),
+            |_| thread_label(inventory, graph, origin.process_id, origin.thread_id),
+        );
+        println!("      {} {}", color("→", THREAD), color(label, THREAD));
+        print_compact_stack(
+            origin.thread_id,
+            origin.process_id,
+            &origin.kernel_stack,
+            &origin.user_stack,
+            resolved,
+            "        ",
+        );
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let mut times = Vec::new();
+        if step.cpu_ns > 0 {
+            times.push(color(
+                format_args!("CPU {}", format_duration(step.cpu_ns)),
+                CPU,
+            ));
+        }
+        if step.ready_ns > 0 {
+            times.push(color(
+                format_args!("READY {}", format_duration(step.ready_ns)),
+                READY,
+            ));
+        }
+        let suffix = (!times.is_empty()).then(|| format!(" — {}", times.join(" + ")));
+        println!(
+            "      {} {}{}",
+            color("→", THREAD),
+            color(
+                thread_label(inventory, graph, step.process_id, step.thread_id),
+                THREAD
+            ),
+            suffix.as_deref().unwrap_or_default(),
+        );
+        let stack = steps
+            .get(index + 1)
+            .and_then(|next| next.incoming_wake.as_ref())
+            .map(|wake| {
+                (
+                    wake.thread_id,
+                    wake.process_id,
+                    &wake.kernel_stack,
+                    &wake.user_stack,
+                )
+            })
+            .or_else(|| {
+                contributor.wake_site.map(|site| {
+                    let wake = &graph.wake_sites[site];
+                    (
+                        wake.thread_id,
+                        wake.process_id,
+                        &wake.kernel_stack,
+                        &wake.user_stack,
+                    )
+                })
+            });
+        if let Some((thread, process, kernel, user)) = stack
+            && (!kernel.is_empty() || !user.is_empty())
+        {
+            print_compact_stack(thread, process, kernel, user, resolved, "        ");
+        }
+    }
+}
+
 fn print_visit_evidence(
     context: &RenderContext<'_>,
     work: &LatencyWork,
@@ -278,7 +368,6 @@ fn print_visit_evidence(
     let RenderContext {
         inventory,
         graph,
-        histories,
         resolved,
     } = context;
     for kind in material_states(work) {
@@ -361,76 +450,6 @@ fn print_visit_evidence(
                         } else if reason.is_none() {
                             println!("          wake observed; causal source unavailable");
                         }
-                    } else if reason.is_none() {
-                        println!(
-                            "          woken by {}",
-                            color(
-                                thread_label(inventory, graph, waker.process_id, waker.thread_id),
-                                THREAD
-                            )
-                        );
-                    }
-                    if let Some(history) = histories.get(&contributor.representative_node) {
-                        println!("          wake stack:");
-                        print_compact_stack(
-                            waker.thread_id,
-                            waker.process_id,
-                            &waker.kernel_stack,
-                            &waker.user_stack,
-                            resolved,
-                            "            ",
-                        );
-                        println!(
-                            "          preceding waker activity (context only; no earlier request connection was observed):"
-                        );
-                        println!(
-                            "          nested times overlap the target wait; do not add them to it"
-                        );
-                        for step in &history.steps {
-                            println!(
-                                "            {} — CPU {} + READY {} + WAIT {} within the target wait",
-                                thread_label(inventory, graph, step.process_id, step.thread_id),
-                                format_duration(step.cpu_ns),
-                                format_duration(step.ready_ns),
-                                format_duration(step.wait_ns),
-                            );
-                            if !step.block_kernel_stack.is_empty()
-                                || !step.block_user_stack.is_empty()
-                            {
-                                println!("              blocking stack:");
-                                print_compact_stack(
-                                    step.thread_id,
-                                    step.process_id,
-                                    &step.block_kernel_stack,
-                                    &step.block_user_stack,
-                                    resolved,
-                                    "                ",
-                                );
-                            }
-                            if let Some(wake) = &step.incoming_wake {
-                                if wake.waker_thread_id.is_some() {
-                                    println!(
-                                        "              resumed by {}",
-                                        thread_label(
-                                            inventory,
-                                            graph,
-                                            wake.process_id,
-                                            wake.thread_id
-                                        )
-                                    );
-                                } else {
-                                    println!("              resumed without a waking thread");
-                                }
-                                print_compact_stack(
-                                    wake.thread_id,
-                                    wake.process_id,
-                                    &wake.kernel_stack,
-                                    &wake.user_stack,
-                                    resolved,
-                                    "                ",
-                                );
-                            }
-                        }
                     }
                 } else if reason.is_none() {
                     println!("          wake source not observed");
@@ -449,7 +468,7 @@ pub(super) fn wait_resume_reason(contributor: &Contributor) -> Option<&'static s
         WakeReason::Interrupted => Some("wait interrupted"),
         WakeReason::Restart => Some("resumed to restart the operation"),
         WakeReason::ConditionRecheck => Some("woken to recheck the wait condition"),
-        WakeReason::ThreadExit => Some("woken by thread exit"),
+        WakeReason::ThreadExit => Some("resumed for thread exit"),
         WakeReason::InterruptContext => Some("wake ran in interrupt context"),
         WakeReason::Other(_) => Some("resumed for another scheduler-reported reason"),
         WakeReason::Awakened => None,

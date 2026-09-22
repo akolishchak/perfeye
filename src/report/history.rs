@@ -1,22 +1,19 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct WakeHistory {
-    pub(super) steps: Vec<WakeHistoryStep>,
+pub(super) struct WakeSequence {
+    pub(super) steps: Vec<WakeSequenceStep>,
 }
 
-pub(super) struct WakeHistoryStep {
+pub(super) struct WakeSequenceStep {
     pub(super) thread_id: u64,
     pub(super) process_id: i32,
     pub(super) cpu_ns: u64,
     pub(super) ready_ns: u64,
-    pub(super) wait_ns: u64,
-    pub(super) block_kernel_stack: Vec<u64>,
-    pub(super) block_user_stack: Vec<u64>,
-    pub(super) incoming_wake: Option<WakeHistoryLink>,
+    pub(super) incoming_wake: Option<WakeSequenceLink>,
 }
 
-pub(super) struct WakeHistoryLink {
+pub(super) struct WakeSequenceLink {
     timestamp_ns: u64,
     pub(super) waker_thread_id: Option<u64>,
     pub(super) thread_id: u64,
@@ -55,8 +52,8 @@ impl HistoryIndex {
         thread_id: u64,
         from_ns: u64,
         until_ns: u64,
-    ) -> WakeHistory {
-        let mut history = WakeHistory::default();
+    ) -> WakeSequence {
+        let mut sequence = WakeSequence::default();
         let mut thread = thread_id;
         let mut until = until_ns;
         let mut seen = HashSet::new();
@@ -78,14 +75,11 @@ impl HistoryIndex {
                 .threads
                 .get(&thread)
                 .map_or(-1, |info| info.process_id);
-            let mut step = WakeHistoryStep {
+            let mut step = WakeSequenceStep {
                 thread_id: thread,
                 process_id,
                 cpu_ns: until.saturating_sub(current.start_ns.max(from_ns)),
                 ready_ns: 0,
-                wait_ns: 0,
-                block_kernel_stack: Vec::new(),
-                block_user_stack: Vec::new(),
                 incoming_wake: None,
             };
             while position > 0 && inventory.run_slices[runs[position]].start_ns > from_ns {
@@ -111,13 +105,10 @@ impl HistoryIndex {
                     });
                     if let Some(wake) = wake {
                         let timestamp = inventory.wakes[wake].timestamp_ns;
-                        step.wait_ns = timestamp.saturating_sub(previous.end_ns.max(from_ns));
                         step.ready_ns = run.start_ns.saturating_sub(timestamp);
-                        step.block_kernel_stack.clone_from(&previous.kernel_stack);
-                        step.block_user_stack.clone_from(&previous.user_stack);
                         let record = &inventory.wakes[wake];
                         let (kernel_stack, user_stack) = inventory.wake_stacks(wake);
-                        step.incoming_wake = Some(WakeHistoryLink {
+                        step.incoming_wake = Some(WakeSequenceLink {
                             timestamp_ns: timestamp,
                             waker_thread_id: record.waker_thread_id,
                             thread_id: record.stack_thread_id,
@@ -137,23 +128,24 @@ impl HistoryIndex {
                 .incoming_wake
                 .as_ref()
                 .and_then(|wake| wake.waker_thread_id.map(|waker| (waker, wake.timestamp_ns)));
-            history.steps.push(step);
+            sequence.steps.push(step);
             let Some((waker, timestamp)) = next else {
                 break;
             };
             thread = waker;
             until = timestamp;
         }
-        history
+        sequence.steps.reverse();
+        sequence
     }
 }
 
-pub(super) fn wake_histories(
+pub(super) fn wake_sequences(
     inventory: &Inventory,
     graph: &GraphBuilder,
     latency: &LatencyCandidates,
     selected_patterns: &[usize],
-) -> HashMap<usize, WakeHistory> {
+) -> HashMap<usize, WakeSequence> {
     let mut waits = Vec::new();
     for &pattern in selected_patterns {
         for visit in diagnosed_visits(&latency.patterns[pattern]) {
@@ -186,13 +178,13 @@ pub(super) fn wake_histories(
         .into_iter()
         .filter_map(|(wait, waker)| {
             let node = &graph.nodes[wait];
-            let history = index.trace(
+            let sequence = index.trace(
                 inventory,
                 waker,
                 node.start_ns,
                 node.end_ns.unwrap_or(node.start_ns),
             );
-            (!history.steps.is_empty()).then_some((wait, history))
+            (!sequence.steps.is_empty()).then_some((wait, sequence))
         })
         .collect()
 }
@@ -248,21 +240,17 @@ mod tests {
             user_stack: None,
         });
 
-        let history = HistoryIndex::new(&inventory).trace(&inventory, 20, 100, 190);
-        assert_eq!(history.steps.len(), 2);
+        let sequence = HistoryIndex::new(&inventory).trace(&inventory, 20, 100, 190);
+        assert_eq!(sequence.steps.len(), 2);
+        assert_eq!(sequence.steps[0].thread_id, 30);
+        assert_eq!(sequence.steps[0].cpu_ns, 10);
         assert_eq!(
-            (
-                history.steps[0].cpu_ns,
-                history.steps[0].ready_ns,
-                history.steps[0].wait_ns,
-            ),
-            (30, 10, 50)
+            (sequence.steps[1].cpu_ns, sequence.steps[1].ready_ns),
+            (30, 10)
         );
         assert_eq!(
-            history.steps[0].incoming_wake.as_ref().unwrap().thread_id,
+            sequence.steps[1].incoming_wake.as_ref().unwrap().thread_id,
             30
         );
-        assert_eq!(history.steps[1].thread_id, 30);
-        assert_eq!(history.steps[1].cpu_ns, 10);
     }
 }
