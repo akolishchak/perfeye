@@ -803,7 +803,7 @@ fn automatic_selection_uses_cpu_for_fallbacks_and_skips_idle_waits() {
 
 #[test]
 fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
-    let threads = [(10, 1), (20, 2), (30, 3)]
+    let threads = [(10, 1), (20, 2), (30, 3), (40, 4)]
         .into_iter()
         .map(|(tid, pid)| {
             (
@@ -817,7 +817,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
         .collect();
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
     let mut inventory = Inventory::default();
-    for (base, context) in [(0, 20), (100, 30)] {
+    for (base, context) in [(0, 30), (100, 40)] {
         for event in [
             wake(base + 10, 20, 10),
             switch(base + 12, 20, 10, RunEnd::Blocked),
@@ -863,15 +863,15 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
     assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
     let prepared = prepare_analysis(&inventory, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
-    // Equal-duration representative is the last wait, interrupted context 30.
+    // Equal-duration representative is the last wait, interrupted context 40.
     assert!(requests.contains(&SymbolRequest {
-        thread_id: 30,
-        process_id: 3,
+        thread_id: 40,
+        process_id: 4,
         address: 2100
     }));
     assert!(!requests.contains(&SymbolRequest {
-        thread_id: 30,
-        process_id: 3,
+        thread_id: 40,
+        process_id: 4,
         address: 1000
     }));
     let waits = material_contributors(&group.visits[0], StateKind::Wait);
@@ -906,22 +906,29 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
                 process_name: "caller".into(),
             },
         ),
+        (
+            30,
+            ThreadInfo {
+                process_id: 3,
+                process_name: "other".into(),
+            },
+        ),
     ]);
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
     let mut inventory = Inventory::default();
     for event in [
         wake(10, 20, 10),
         switch(12, 20, 10, RunEnd::Blocked),
-        switch(20, 10, 20, RunEnd::Preempted),
-        switch(22, 20, 10, RunEnd::Blocked),
-        switch(30, 10, 20, RunEnd::Preempted),
-        switch(32, 20, 10, RunEnd::Blocked),
-        switch(33, 10, 20, RunEnd::Preempted),
-        switch(34, 20, 10, RunEnd::Blocked),
-        switch(35, 10, 20, RunEnd::Preempted),
-        switch(36, 20, 10, RunEnd::Blocked),
-        switch(37, 10, 20, RunEnd::Preempted),
-        switch(38, 20, 10, RunEnd::Blocked),
+        switch(20, 10, 30, RunEnd::Preempted),
+        switch(22, 30, 10, RunEnd::Blocked),
+        switch(30, 10, 30, RunEnd::Preempted),
+        switch(32, 30, 10, RunEnd::Blocked),
+        switch(33, 10, 30, RunEnd::Preempted),
+        switch(34, 30, 10, RunEnd::Blocked),
+        switch(35, 10, 30, RunEnd::Preempted),
+        switch(36, 30, 10, RunEnd::Blocked),
+        switch(37, 10, 30, RunEnd::Preempted),
+        switch(38, 30, 10, RunEnd::Blocked),
         wake(40, 10, 20),
         switch(42, 10, 20, RunEnd::Blocked),
     ] {

@@ -113,6 +113,8 @@ struct ClientRoot {
     client_thread_id: u64,
     client_process_id: i32,
     client_waiting: bool,
+    client_resumed: bool,
+    client_recheck_pending: bool,
     // Conflicts seen while open. Completed results use their selected path.
     ambiguous: bool,
     completed: bool,
@@ -480,6 +482,8 @@ impl GraphBuilder {
             client_thread_id,
             client_process_id,
             client_waiting: waited,
+            client_resumed: false,
+            client_recheck_pending: false,
             ambiguous: false,
             completed: false,
             fallback_completed: false,
@@ -573,7 +577,7 @@ impl GraphBuilder {
             client_run_ns: resumed.then_some(at_ns),
             client_thread_id,
             client_process_id: root.client_process_id,
-            ambiguous: candidate.ambiguous,
+            ambiguous: candidate.ambiguous || root.client_resumed,
             activation_wake_site: root.activation_wake_site,
             completion_wake_site,
             terminal: Some(PathEnd {
@@ -669,8 +673,14 @@ impl GraphBuilder {
 
     fn note_client_resume(&mut self, thread_id: u64, at_ns: u64) {
         if let Some(&root) = self.open_root_by_client.get(&thread_id) {
-            // A wake racing with its next block cannot complete the old wait.
-            self.roots[root].client_waiting = false;
+            // A recorded recheck may resume and block again; other resumes end the wait.
+            if self.roots[root].client_waiting {
+                self.roots[root].client_waiting = false;
+                if !self.roots[root].client_recheck_pending {
+                    self.roots[root].client_resumed = true;
+                }
+            }
+            self.roots[root].client_recheck_pending = false;
         }
         if let Some(trip) = self.pending_client_resumes.remove(&thread_id) {
             self.round_trips[trip].client_run_ns = Some(at_ns);
@@ -845,6 +855,12 @@ impl GraphBuilder {
         let mut wake_candidates = waker_node
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
+        if let Some(&root) = self.open_root_by_client.get(&wakee) {
+            self.roots[root].client_recheck_pending = reason == Some(WakeReason::ConditionRecheck)
+                && wake_candidates
+                    .iter()
+                    .any(|candidate| candidate.root == root);
+        }
         let episode_boundary = reason != Some(WakeReason::ConditionRecheck);
         if self.complete_client_returns(
             wakee,
