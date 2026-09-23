@@ -79,11 +79,23 @@ pub fn print_overview(
         .collect();
 
     println!("\n{}", color("LATENCY", BOLD));
-    println!("  Independent CPU and latency rankings; [detail #] marks reports below.");
+    println!(
+        "  {}",
+        color(
+            "Independent CPU and latency rankings; [detail #] marks reports below.",
+            DIM
+        )
+    );
     println!(
         "  Wake-return candidates by total time; reverse loops and timer/interrupt wakes may be unrelated to a request."
     );
-    println!("  CPU/READY/WAIT use the p95 occurrence; unmarked entries are overview-only.");
+    println!(
+        "  {}",
+        color(
+            "CPU/READY/WAIT use the p95 occurrence; unmarked entries are overview-only.",
+            DIM
+        )
+    );
     if latency.is_empty() {
         println!("  No completed wake-return path; fallback findings remain in detailed reports.");
     }
@@ -95,13 +107,19 @@ pub fn print_overview(
             if value == largest && largest > 0 {
                 color(format!("[{name} {text}]"), style)
             } else {
-                format!("{name} {text}")
+                color(format!("{name} {text}"), style)
             }
         };
         let detail = detail_rank
             .get(&row.target_pid)
-            .map_or(String::new(), |rank| format!("  [detail #{rank}]"));
-        println!("  {}. {}{detail}", index + 1, row.path);
+            .map_or(String::new(), |rank| {
+                color(format!("  [detail #{rank}]"), THREAD)
+            });
+        println!(
+            "  {} {}{detail}",
+            color(format!("{}.", index + 1), BOLD),
+            color(&row.path, THREAD)
+        );
         println!(
             "     {} · {} · {} · {}",
             latency_cell(&row),
@@ -116,12 +134,13 @@ pub fn print_overview(
         if site.is_some() || row.unlinked_wait > row.p95 / 2 {
             let mut evidence = Vec::new();
             if let Some(site) = site {
-                evidence.push(format!("largest segment: {site}"));
+                evidence.push(format!("{} {site}", color("largest segment:", DIM)));
             }
             if row.unlinked_wait > row.p95 / 2 {
-                evidence.push(
-                    "dominant wait: timer/interrupt wake; no waking thread recorded".to_owned(),
-                );
+                evidence.push(format!(
+                    "{} timer/interrupt wake; no waking thread recorded",
+                    color("dominant wait:", WAIT)
+                ));
             }
             println!("     {}", evidence.join(" · "));
         }
@@ -129,19 +148,26 @@ pub fn print_overview(
 
     println!("\n{}", color("CPU USAGE", BOLD));
     println!(
-        "  Measured CPU; burst = p95/worst work between blocks, direct = observed READY displacement. Locations are point samples."
+        "  {}",
+        color(
+            "Measured CPU; burst = p95/worst work between blocks, direct = observed READY displacement. Locations are point samples.",
+            DIM
+        )
     );
     let mut previous_process = None;
     for row in cpu.drain(..) {
         if previous_process != Some(row.pid) {
             println!(
                 "  {} (pid {}): {} total CPU{}",
-                row.process,
+                color(&row.process, BOLD),
                 row.pid,
-                short_duration(row.process_cpu),
+                color(short_duration(row.process_cpu), CPU),
                 detail_rank
                     .get(&row.pid)
-                    .map_or(String::new(), |rank| format!("  [detail #{rank}]"))
+                    .map_or(String::new(), |rank| color(
+                        format!("  [detail #{rank}]"),
+                        THREAD
+                    ))
             );
             previous_process = Some(row.pid);
         }
@@ -150,12 +176,15 @@ pub fn print_overview(
         if row.burst_worst > 0 {
             metrics.push(format!(
                 "burst p95/worst {}/{}",
-                short_duration(row.burst_p95),
-                short_duration(row.burst_worst)
+                color(short_duration(row.burst_p95), CPU),
+                color(short_duration(row.burst_worst), CPU)
             ));
         }
         if row.displaced > 0 {
-            metrics.push(format!("direct {}", short_duration(row.displaced)));
+            metrics.push(format!(
+                "direct {}",
+                color(short_duration(row.displaced), READY)
+            ));
         }
         let suffix = if metrics.is_empty() {
             String::new()
@@ -164,8 +193,8 @@ pub fn print_overview(
         };
         println!(
             "    {} — {} ({core:.1}% core){suffix}",
-            clip(&row.thread, 40),
-            short_duration(row.cpu),
+            color(clip(&row.thread, 40), THREAD),
+            color(short_duration(row.cpu), CPU),
         );
         let mut evidence = Vec::new();
         if let Some(site) = row
@@ -173,10 +202,10 @@ pub fn print_overview(
             .as_ref()
             .and_then(|site| location(site, &resolved, inventory))
         {
-            evidence.push(format!("location {site}"));
+            evidence.push(format!("{} {site}", color("location", DIM)));
         }
         if row.trigger != "—" {
-            evidence.push(format!("trigger {}", row.trigger));
+            evidence.push(format!("trigger {}", color(&row.trigger, THREAD)));
         }
         if !evidence.is_empty() {
             println!("      {}", evidence.join(" · "));
@@ -556,7 +585,7 @@ fn latency_cell(row: &LatencyRow) -> String {
     };
     format!(
         "{} total · {}× med/p95/worst {}/{}/{}{unit}",
-        short_duration(row.total),
+        color(short_duration(row.total), BOLD),
         row.count,
         short_number(row.median as f64 / scale),
         short_number(row.p95 as f64 / scale),
