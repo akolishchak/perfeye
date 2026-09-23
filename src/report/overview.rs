@@ -72,96 +72,92 @@ pub fn print_overview(
 
     println!("\n{}", color("LATENCY", BOLD));
     println!(
-        "  Completed scheduler paths, ranked by total time. latency = total · n× med/p95/worst; states describe p95."
-    );
-    let path_width = latency
-        .iter()
-        .map(|row| row.path.chars().count())
-        .max()
-        .unwrap_or(4)
-        .max(65);
-    println!(
-        "  {:<path_width$} {:>45} {:>11} {:>11} {:>11}  largest segment",
-        "path", "latency", "CPU", "READY", "WAIT"
+        "  Completed scheduler paths by total time; CPU/READY/WAIT describe the p95 occurrence."
     );
     if latency.is_empty() {
         println!(
             "  No confirmed round trip; any fallback findings remain in the detailed reports."
         );
     }
-    for row in latency.drain(..) {
+    for (index, row) in latency.drain(..).enumerate() {
         let values = [row.times.run_ns, row.times.ready_ns, row.times.wait_ns];
         let largest = values.iter().copied().max().unwrap_or(0);
-        let cell = |value, style| {
-            let text = format_duration(value);
+        let state = |name, value, style| {
+            let text = short_duration(value);
             if value == largest && largest > 0 {
-                color(format!("{:>11}", format!("[{text}]")), style)
+                color(format!("[{name} {text}]"), style)
             } else {
-                format!("{text:>11}")
+                format!("{name} {text}")
             }
         };
+        println!("  {}. {}", index + 1, row.path);
         println!(
-            "  {:<path_width$} {:>45} {} {} {}  {}",
-            row.path,
+            "     {} · {} · {} · {}",
             latency_cell(&row),
-            cell(row.times.run_ns, CPU),
-            cell(row.times.ready_ns, READY),
-            cell(row.times.wait_ns, WAIT),
-            row.site
-                .as_ref()
-                .and_then(|site| location(site, &resolved, inventory))
-                .unwrap_or_else(|| "—".to_owned()),
+            state("CPU", row.times.run_ns, CPU),
+            state("READY", row.times.ready_ns, READY),
+            state("WAIT", row.times.wait_ns, WAIT),
         );
+        if let Some(site) = row
+            .site
+            .as_ref()
+            .and_then(|site| location(site, &resolved, inventory))
+        {
+            println!("     largest segment: {site}");
+        }
     }
 
     println!("\n{}", color("CPU USAGE", BOLD));
     println!(
-        "  Measured CPU. burst = p95/worst work between blocks; direct = observed READY displacement. Locations are point samples."
-    );
-    println!(
-        "  {:<41} {:>18} {:>22} {:>12}  {:<48} trigger",
-        "thread", "CPU", "burst", "direct", "location"
+        "  Measured CPU; burst = p95/worst work between blocks, direct = observed READY displacement. Locations are point samples."
     );
     let mut previous_process = None;
     for row in cpu.drain(..) {
         if previous_process != Some(row.pid) {
             println!(
-                "  {} (pid {}) — {} total CPU",
+                "  {} (pid {}): {} total CPU",
                 row.process,
                 row.pid,
-                format_duration(row.process_cpu)
+                short_duration(row.process_cpu)
             );
             previous_process = Some(row.pid);
         }
         let core = row.cpu as f64 * 100.0 / inventory.duration_ns().max(1) as f64;
-        let burst = if row.burst_worst == 0 {
-            "—".to_owned()
+        let mut metrics = Vec::new();
+        if row.burst_worst > 0 {
+            metrics.push(format!(
+                "burst p95/worst {}/{}",
+                short_duration(row.burst_p95),
+                short_duration(row.burst_worst)
+            ));
+        }
+        if row.displaced > 0 {
+            metrics.push(format!("direct {}", short_duration(row.displaced)));
+        }
+        let suffix = if metrics.is_empty() {
+            String::new()
         } else {
-            format!(
-                "{} / {}",
-                format_duration(row.burst_p95),
-                format_duration(row.burst_worst)
-            )
+            format!(" · {}", metrics.join(" · "))
         };
         println!(
-            "  {:<41} {:>18} {:>22} {:>12}  {:<48} {}",
-            clip(&row.thread, 41),
-            format!("{} ({core:.1}%)", format_duration(row.cpu)),
-            burst,
-            if row.displaced == 0 {
-                "—".to_owned()
-            } else {
-                format_duration(row.displaced)
-            },
-            clip(
-                &row.site
-                    .as_ref()
-                    .and_then(|site| location(site, &resolved, inventory))
-                    .unwrap_or_else(|| "—".to_owned()),
-                48
-            ),
-            row.trigger,
+            "    {} — {} ({core:.1}% core){suffix}",
+            clip(&row.thread, 40),
+            short_duration(row.cpu),
         );
+        let mut evidence = Vec::new();
+        if let Some(site) = row
+            .site
+            .as_ref()
+            .and_then(|site| location(site, &resolved, inventory))
+        {
+            evidence.push(format!("location {site}"));
+        }
+        if row.trigger != "—" {
+            evidence.push(format!("trigger {}", row.trigger));
+        }
+        if !evidence.is_empty() {
+            println!("      {}", evidence.join(" · "));
+        }
     }
 }
 
@@ -503,23 +499,54 @@ fn clip(text: &str, width: usize) -> String {
     result
 }
 
-fn latency_cell(row: &LatencyRow) -> String {
-    let (unit, scale) = if row.worst >= 1_000_000_000 {
+fn short_number(value: f64) -> String {
+    let decimals = if value >= 100.0 {
+        0
+    } else if value >= 10.0 {
+        1
+    } else if value >= 1.0 {
+        2
+    } else if value >= 0.1 {
+        3
+    } else {
+        5
+    };
+    format!("{value:.decimals$}")
+}
+
+fn short_duration(ns: u64) -> String {
+    if ns == 0 {
+        return "0".to_owned();
+    }
+    let (unit, scale) = if ns >= 1_000_000_000 {
         ("s", 1_000_000_000.0)
-    } else if row.worst >= 1_000_000 {
+    } else if ns >= 1_000_000 {
         ("ms", 1_000_000.0)
-    } else if row.worst >= 1_000 {
+    } else if ns >= 1_000 {
+        ("us", 1_000.0)
+    } else {
+        ("ns", 1.0)
+    };
+    format!("{}{unit}", short_number(ns as f64 / scale))
+}
+
+fn latency_cell(row: &LatencyRow) -> String {
+    let (unit, scale) = if row.median >= 1_000_000_000 {
+        ("s", 1_000_000_000.0)
+    } else if row.median >= 1_000_000 {
+        ("ms", 1_000_000.0)
+    } else if row.median >= 1_000 {
         ("us", 1_000.0)
     } else {
         ("ns", 1.0)
     };
     format!(
-        "{} · {}× {:.3}/{:.3}/{:.3}{unit}",
-        format_duration(row.total),
+        "{} total · {}× med/p95/worst {}/{}/{}{unit}",
+        short_duration(row.total),
         row.count,
-        row.median as f64 / scale,
-        row.p95 as f64 / scale,
-        row.worst as f64 / scale
+        short_number(row.median as f64 / scale),
+        short_number(row.p95 as f64 / scale),
+        short_number(row.worst as f64 / scale)
     )
 }
 
@@ -578,9 +605,8 @@ fn location(
         return Some(clip(symbol, 65));
     }
     let kernel = lookup(&site.kernel, true);
-    let chosen = kernel
-        .iter()
-        .find(|symbol| !symbol.starts_with("ntoskrnl.exe!") && !symbol.starts_with("kernel_task!"))
-        .or_else(|| kernel.first())?;
+    let chosen = kernel.iter().find(|symbol| {
+        !symbol.starts_with("ntoskrnl.exe!") && !symbol.starts_with("kernel_task!")
+    })?;
     Some(clip(chosen, 65))
 }
