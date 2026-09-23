@@ -25,7 +25,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan ranks qualifying round trips together with leading CPU consumers; fallback waits do not raise automatic priority. --targets controls how many process reports are shown; --top controls candidates within each report."
+    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan shows latency and CPU overviews; fallback waits do not count as latency. --targets limits process shortlists and detailed reports; --top controls candidates within each detailed report."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -281,7 +281,6 @@ struct AnalysisSummary {
     round_trips: usize,
     round_trip_ns: u64,
     worst_round_trip_ns: u64,
-    automatic_priority_ns: u64,
 }
 
 struct Analysis {
@@ -297,9 +296,35 @@ struct AnalysisBatch {
 impl AnalysisBatch {
     fn insert(&mut self, analysis: Analysis, limit: usize, automatic: bool) {
         self.winners.push(analysis);
-        self.winners
-            .sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
-        self.winners.truncate(limit);
+        if automatic {
+            let mut ranked: Vec<_> = (0..self.winners.len()).collect();
+            let mut keep = vec![false; ranked.len()];
+            ranked.sort_by_key(|&index| {
+                std::cmp::Reverse(self.winners[index].summary.process.cpu_ns)
+            });
+            for &index in ranked.iter().take(limit) {
+                keep[index] = true;
+            }
+            ranked
+                .sort_by_key(|&index| std::cmp::Reverse(self.winners[index].summary.round_trip_ns));
+            for &index in ranked
+                .iter()
+                .filter(|&&index| self.winners[index].summary.round_trip_ns > 0)
+                .take(limit)
+            {
+                keep[index] = true;
+            }
+            self.winners = self
+                .winners
+                .drain(..)
+                .enumerate()
+                .filter_map(|(index, analysis)| keep[index].then_some(analysis))
+                .collect();
+        } else {
+            self.winners
+                .sort_by(|left, right| compare_analysis(&right.summary, &left.summary, false));
+            self.winners.truncate(limit);
+        }
     }
 
     fn merge(mut self, other: Self, limit: usize, automatic: bool) -> Self {
@@ -314,10 +339,10 @@ fn compare_analysis(left: &AnalysisSummary, right: &AnalysisSummary, automatic: 
     let key = |summary: &AnalysisSummary| {
         if automatic {
             (
-                summary.automatic_priority_ns,
-                summary.worst_round_trip_ns,
-                summary.round_trips,
                 summary.process.cpu_ns,
+                summary.round_trip_ns,
+                summary.round_trips,
+                summary.worst_round_trip_ns,
             )
         } else {
             (
@@ -338,7 +363,6 @@ fn analyze_target(
     inventory: &Inventory,
     target: &ProcessSummary,
     start_ns: u64,
-    automatic: bool,
 ) -> Result<Analysis, String> {
     let mut graph = GraphBuilder::new(
         target.process_id,
@@ -357,31 +381,13 @@ fn analyze_target(
     let mut round_trips = 0;
     let mut round_trip_ns = 0_u64;
     let mut worst_round_trip_ns = 0_u64;
-    let mut round_trip_non_target_cpu_ns = 0_u64;
     for trip in graph.confident_round_trips() {
         let Some(latency) = graph.critical_path_ns(trip) else {
             continue;
         };
-        let target_cpu_ns = if automatic {
-            graph
-                .critical_path(trip)
-                .iter()
-                .filter(|segment| {
-                    let node = &graph.nodes[segment.node];
-                    node.process_id == target.process_id && node.kind == graph::StateKind::Run
-                })
-                .map(graph::PathSegment::duration_ns)
-                .sum()
-        } else {
-            0
-        };
         round_trips += 1;
         round_trip_ns = round_trip_ns.saturating_add(latency);
         worst_round_trip_ns = worst_round_trip_ns.max(latency);
-        if automatic {
-            round_trip_non_target_cpu_ns =
-                round_trip_non_target_cpu_ns.saturating_add(latency.saturating_sub(target_cpu_ns));
-        }
         episodes += 1;
         latency_ns = latency_ns.saturating_add(latency);
         worst_ns = worst_ns.max(latency);
@@ -393,7 +399,6 @@ fn analyze_target(
             worst_ns = worst_ns.max(latency);
         }
     }
-    let automatic_priority_ns = target.cpu_ns.saturating_add(round_trip_non_target_cpu_ns);
     Ok(Analysis {
         summary: AnalysisSummary {
             process: target.clone(),
@@ -403,7 +408,6 @@ fn analyze_target(
             round_trips,
             round_trip_ns,
             worst_round_trip_ns,
-            automatic_priority_ns,
         },
         graph,
     })
@@ -461,7 +465,6 @@ fn run() -> Result<(), String> {
             &inventory,
             &targets[0],
             start_ns,
-            automatic,
         )?]
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -473,7 +476,7 @@ fn run() -> Result<(), String> {
                 .par_iter()
                 .try_fold(AnalysisBatch::default, |mut batch, target| {
                     batch.insert(
-                        analyze_target(&prepared, &inventory, target, start_ns, automatic)?,
+                        analyze_target(&prepared, &inventory, target, start_ns)?,
                         keep,
                         automatic,
                     );
@@ -487,18 +490,44 @@ fn run() -> Result<(), String> {
     };
     analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
 
-    if target_count > 1 {
-        print_target_ranking(&analyses, target_count, automatic_counts);
-    } else if automatic {
-        let target = &analyses[0].summary.process;
-        let (eligible, observed) = automatic_counts.unwrap();
+    if let Some((eligible, observed)) = automatic_counts {
         println!(
-            "\nAuto-selected {} (pid {}) by round-trip latency plus other CPU; {eligible} of {observed} running process(es) passed the latency candidate filter.",
-            target.process_name, target.process_id,
+            "\nAnalyzed {target_count} candidates ({eligible} of {observed} running processes passed the latency filter); showing up to {} leading CPU and latency targets.",
+            options.targets
         );
+    } else if target_count > 1 {
+        println!("\nAnalyzed {target_count} selected processes.");
+    }
+    if automatic || target_count > 1 {
+        let overview_targets: Vec<_> = analyses
+            .iter()
+            .map(|analysis| (&analysis.summary.process, &analysis.graph))
+            .collect();
+        report::print_overview(&prepared, &inventory, &overview_targets, options.targets);
     }
 
+    let detailed: HashSet<_> = if automatic {
+        let mut latency: Vec<_> = analyses.iter().collect();
+        latency.sort_by_key(|analysis| std::cmp::Reverse(analysis.summary.round_trip_ns));
+        let mut selected = HashSet::new();
+        for rank in 0..options.targets {
+            for candidate in [analyses.get(rank), latency.get(rank).copied()] {
+                if let Some(analysis) = candidate
+                    && (analysis.summary.process.cpu_ns > 0 || analysis.summary.round_trip_ns > 0)
+                    && selected.len() < options.targets
+                {
+                    selected.insert(analysis.summary.process.process_id);
+                }
+            }
+        }
+        selected
+    } else {
+        HashSet::new()
+    };
     for analysis in analyses {
+        if automatic && !detailed.contains(&analysis.summary.process.process_id) {
+            continue;
+        }
         print_analysis(
             &prepared,
             &inventory,
@@ -509,59 +538,6 @@ fn run() -> Result<(), String> {
     }
 
     Ok(())
-}
-
-fn print_target_ranking(
-    analyses: &[Analysis],
-    analyzed: usize,
-    automatic_counts: Option<(usize, usize)>,
-) {
-    println!("\nTARGET PROCESSES");
-    if let Some((eligible, observed)) = automatic_counts {
-        println!(
-            "  Analyzed {analyzed} candidate(s): {eligible} of {observed} running process(es) passed the latency filter, with leading CPU consumers added; showing the top {}.",
-            analyses.len(),
-        );
-        println!(
-            "  {:>7}  {:>10}  {:>12}  {:>12}  {:>12}  {:>12}  name",
-            "pid", "roundtrips", "RT latency", "RT worst", "CPU", "priority"
-        );
-        for analysis in analyses {
-            let summary = &analysis.summary;
-            println!(
-                "  {:>7}  {:>10}  {:>12}  {:>12}  {:>12}  {:>12}  {}",
-                summary.process.process_id,
-                summary.round_trips,
-                graph::format_duration(summary.round_trip_ns),
-                graph::format_duration(summary.worst_round_trip_ns),
-                graph::format_duration(summary.process.cpu_ns),
-                graph::format_duration(summary.automatic_priority_ns),
-                summary.process.process_name,
-            );
-        }
-        return;
-    } else {
-        println!(
-            "  Analyzed {analyzed} selected process(es); showing the top {}.",
-            analyses.len(),
-        );
-    }
-    println!(
-        "  {:>7}  {:>8}  {:>12}  {:>12}  {:>12}  name",
-        "pid", "episodes", "latency", "worst", "CPU"
-    );
-    for analysis in analyses {
-        let summary = &analysis.summary;
-        println!(
-            "  {:>7}  {:>8}  {:>12}  {:>12}  {:>12}  {}",
-            summary.process.process_id,
-            summary.episodes,
-            graph::format_duration(summary.latency_ns),
-            graph::format_duration(summary.worst_ns),
-            graph::format_duration(summary.process.cpu_ns),
-            summary.process.process_name,
-        );
-    }
 }
 
 fn print_analysis(
@@ -668,5 +644,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             [10, 20]
         );
+    }
+
+    #[test]
+    fn automatic_reports_keep_cpu_and_completed_path_leaders() {
+        let mut batch = AnalysisBatch::default();
+        for (pid, cpu, round_trip, fallback) in
+            [(10, 100, 1, 1), (20, 1, 100, 100), (30, 2, 0, 1_000)]
+        {
+            batch.insert(
+                Analysis {
+                    summary: AnalysisSummary {
+                        process: process(pid, "test", cpu),
+                        episodes: 1,
+                        latency_ns: fallback,
+                        worst_ns: fallback,
+                        round_trips: usize::from(round_trip > 0),
+                        round_trip_ns: round_trip,
+                        worst_round_trip_ns: round_trip,
+                    },
+                    graph: GraphBuilder::new(pid, "test".into(), &HashMap::new()),
+                },
+                1,
+                true,
+            );
+        }
+        let mut kept: Vec<_> = batch
+            .winners
+            .iter()
+            .map(|analysis| analysis.summary.process.process_id)
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [10, 20]);
     }
 }

@@ -9,6 +9,7 @@ use crate::reader::SymbolRequest;
 
 mod cpu;
 mod latency;
+mod overview;
 mod ready;
 mod render;
 mod stacks;
@@ -16,6 +17,7 @@ mod text;
 
 use cpu::*;
 pub use latency::*;
+pub use overview::print_overview;
 use ready::*;
 use render::*;
 use stacks::*;

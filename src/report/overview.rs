@@ -1,0 +1,586 @@
+use super::*;
+use crate::reader::PreparedTrace;
+
+#[derive(Clone)]
+struct Site {
+    pid: i32,
+    tid: u64,
+    kernel: Vec<u64>,
+    user: Vec<u64>,
+}
+
+struct LatencyRow {
+    path: String,
+    count: usize,
+    total: u64,
+    median: u64,
+    p95: u64,
+    worst: u64,
+    times: StateTimes,
+    site: Option<Site>,
+}
+
+struct CpuRow {
+    pid: i32,
+    process: String,
+    thread: String,
+    cpu: u64,
+    process_cpu: u64,
+    burst_p95: u64,
+    burst_worst: u64,
+    displaced: u64,
+    site: Option<Site>,
+    trigger: String,
+}
+
+type RouteKey = (usize, Vec<(i32, u64)>);
+type RouteSamples = Vec<(u64, usize)>;
+
+pub fn print_overview(
+    trace: &PreparedTrace,
+    inventory: &Inventory,
+    targets: &[(&ProcessSummary, &GraphBuilder)],
+    limit: usize,
+) {
+    let mut latency = latency_rows(inventory, targets, limit);
+    let mut cpu = cpu_rows(inventory, targets, limit);
+    let mut requests = Vec::new();
+    for site in latency
+        .iter()
+        .filter_map(|row| row.site.as_ref())
+        .chain(cpu.iter().filter_map(|row| row.site.as_ref()))
+    {
+        requests.extend(
+            site.kernel
+                .iter()
+                .take(18)
+                .chain(site.user.iter().take(12))
+                .map(|&address| SymbolRequest {
+                    thread_id: site.tid,
+                    process_id: site.pid,
+                    address,
+                }),
+        );
+    }
+    let mut seen = HashSet::new();
+    requests.retain(|request| seen.insert(*request));
+    let symbols = trace.symbolicate(&requests).unwrap_or_else(|error| {
+        eprintln!("perfscan: overview symbols unavailable: {error}");
+        vec![None; requests.len()]
+    });
+    let resolved: HashMap<_, _> = requests.into_iter().zip(symbols).collect();
+
+    println!("\n{}", color("LATENCY", BOLD));
+    println!(
+        "  Completed scheduler paths, ranked by total time. latency = total · n× med/p95/worst; states describe p95."
+    );
+    let path_width = latency
+        .iter()
+        .map(|row| row.path.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(65);
+    println!(
+        "  {:<path_width$} {:>45} {:>11} {:>11} {:>11}  largest segment",
+        "path", "latency", "CPU", "READY", "WAIT"
+    );
+    if latency.is_empty() {
+        println!(
+            "  No confirmed round trip; any fallback findings remain in the detailed reports."
+        );
+    }
+    for row in latency.drain(..) {
+        let values = [row.times.run_ns, row.times.ready_ns, row.times.wait_ns];
+        let largest = values.iter().copied().max().unwrap_or(0);
+        let cell = |value, style| {
+            let text = format_duration(value);
+            if value == largest && largest > 0 {
+                color(format!("{:>11}", format!("[{text}]")), style)
+            } else {
+                format!("{text:>11}")
+            }
+        };
+        println!(
+            "  {:<path_width$} {:>45} {} {} {}  {}",
+            row.path,
+            latency_cell(&row),
+            cell(row.times.run_ns, CPU),
+            cell(row.times.ready_ns, READY),
+            cell(row.times.wait_ns, WAIT),
+            row.site
+                .as_ref()
+                .and_then(|site| location(site, &resolved, inventory))
+                .unwrap_or_else(|| "—".to_owned()),
+        );
+    }
+
+    println!("\n{}", color("CPU USAGE", BOLD));
+    println!(
+        "  Measured CPU. burst = p95/worst work between blocks; direct = observed READY displacement. Locations are point samples."
+    );
+    println!(
+        "  {:<41} {:>18} {:>22} {:>12}  {:<48} trigger",
+        "thread", "CPU", "burst", "direct", "location"
+    );
+    let mut previous_process = None;
+    for row in cpu.drain(..) {
+        if previous_process != Some(row.pid) {
+            println!(
+                "  {} (pid {}) — {} total CPU",
+                row.process,
+                row.pid,
+                format_duration(row.process_cpu)
+            );
+            previous_process = Some(row.pid);
+        }
+        let core = row.cpu as f64 * 100.0 / inventory.duration_ns().max(1) as f64;
+        let burst = if row.burst_worst == 0 {
+            "—".to_owned()
+        } else {
+            format!(
+                "{} / {}",
+                format_duration(row.burst_p95),
+                format_duration(row.burst_worst)
+            )
+        };
+        println!(
+            "  {:<41} {:>18} {:>22} {:>12}  {:<48} {}",
+            clip(&row.thread, 41),
+            format!("{} ({core:.1}%)", format_duration(row.cpu)),
+            burst,
+            if row.displaced == 0 {
+                "—".to_owned()
+            } else {
+                format_duration(row.displaced)
+            },
+            clip(
+                &row.site
+                    .as_ref()
+                    .and_then(|site| location(site, &resolved, inventory))
+                    .unwrap_or_else(|| "—".to_owned()),
+                48
+            ),
+            row.trigger,
+        );
+    }
+}
+
+fn latency_rows(
+    inventory: &Inventory,
+    targets: &[(&ProcessSummary, &GraphBuilder)],
+    limit: usize,
+) -> Vec<LatencyRow> {
+    let mut groups: HashMap<RouteKey, RouteSamples> = HashMap::new();
+    for (graph_index, (_, graph)) in targets.iter().enumerate() {
+        for (index, trip) in graph.round_trips.iter().enumerate() {
+            if trip.ambiguous {
+                continue;
+            }
+            let path = graph.critical_path(trip);
+            let span: u64 = path.iter().map(PathSegment::duration_ns).sum();
+            if span > 0 {
+                let mut route = vec![(trip.client_process_id, trip.client_thread_id)];
+                for segment in &path {
+                    let node = &graph.nodes[segment.node];
+                    let thread = (node.process_id, node.thread_id);
+                    if route.last() != Some(&thread) {
+                        route.push(thread);
+                    }
+                }
+                let caller = (trip.client_process_id, trip.client_thread_id);
+                if route.last() != Some(&caller) {
+                    route.push(caller);
+                }
+                groups
+                    .entry((graph_index, route))
+                    .or_default()
+                    .push((span, index));
+            }
+        }
+    }
+    let mut selected: Vec<_> = groups
+        .into_iter()
+        .map(|((graph_index, route), mut samples)| {
+            samples.sort_unstable();
+            let count = samples.len();
+            let median = if count % 2 == 0 {
+                let a = samples[count / 2 - 1].0;
+                let b = samples[count / 2].0;
+                a + (b - a) / 2
+            } else {
+                samples[count / 2].0
+            };
+            let p95_index = ((count - 1) as f64 * 0.95).ceil() as usize;
+            let (p95, trip_index) = samples[p95_index];
+            let total = samples.iter().map(|sample| sample.0).sum::<u64>();
+            (
+                total,
+                graph_index,
+                route,
+                trip_index,
+                count,
+                median,
+                p95,
+                samples[count - 1].0,
+            )
+        })
+        .collect();
+    selected.sort_by_key(|row| std::cmp::Reverse((row.0, row.6, row.7)));
+    selected.truncate(limit);
+    let mut rows = Vec::new();
+    let mut links = HashMap::new();
+    let mut scheduling = None;
+    for (total, graph_index, route, trip_index, count, median, p95, worst) in selected {
+        let graph = targets[graph_index].1;
+        let trip = &graph.round_trips[trip_index];
+        let path = graph.critical_path(trip);
+        let mut times = StateTimes::default();
+        for segment in &path {
+            times.add(graph.nodes[segment.node].kind, segment.duration_ns());
+        }
+        let largest = path.iter().max_by_key(|segment| segment.duration_ns());
+        let site = largest.and_then(|segment| {
+            let node = &graph.nodes[segment.node];
+            match node.kind {
+                StateKind::Run if node.run_end == Some(RunEnd::Preempted) => {
+                    Some(site_from_node(node))
+                }
+                StateKind::Wait => {
+                    let links = links
+                        .entry(graph_index)
+                        .or_insert_with(|| graph_links(graph));
+                    blocking_run(graph, links, node.id).map(|id| site_from_node(&graph.nodes[id]))
+                }
+                StateKind::Ready => {
+                    let links = links
+                        .entry(graph_index)
+                        .or_insert_with(|| graph_links(graph));
+                    let previous = links.previous[node.id].map(|id| &graph.nodes[id]);
+                    let cpu = previous
+                        .filter(|run| {
+                            run.thread_id == node.thread_id
+                                && run.run_end == Some(RunEnd::Preempted)
+                        })?
+                        .cpu_id?;
+                    let index = scheduling.get_or_insert_with(|| SchedulingIndex::new(inventory));
+                    let analysis = index.analyze(
+                        inventory,
+                        &[ReadyInput {
+                            thread_id: node.thread_id,
+                            interval: ReadyInterval {
+                                start_ns: segment.start_ns,
+                                end_ns: segment.end_ns,
+                                preempted_on_cpu: Some(cpu),
+                            },
+                        }],
+                    );
+                    let competitor = analysis
+                        .threads
+                        .values()
+                        .max_by_key(|thread| thread.direct_ns)?;
+                    let stack = top_stack(&competitor.direct_stacks)?;
+                    Some(Site {
+                        pid: competitor.process_id,
+                        tid: stack.thread_id,
+                        kernel: stack.kernel_stack.clone(),
+                        user: stack.user_stack.clone(),
+                    })
+                }
+                _ => None,
+            }
+        });
+        let mut labels = Vec::new();
+        let mut seen_threads = HashSet::new();
+        let mut seen_processes = HashSet::new();
+        for (index, &(pid, tid)) in route.iter().enumerate() {
+            let label = if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
+                "↩".to_owned()
+            } else if !seen_threads.insert((pid, tid)) {
+                format!("↶{tid}")
+            } else if !seen_processes.insert(pid) {
+                format!("tid {tid}")
+            } else {
+                format!("{}({pid}/{tid})", graph.process_name(pid))
+            };
+            labels.push(label);
+        }
+        rows.push(LatencyRow {
+            path: labels.join(" → "),
+            count,
+            total,
+            median,
+            p95,
+            worst,
+            times,
+            site,
+        });
+    }
+    rows
+}
+
+fn site_from_node(node: &crate::graph::Node) -> Site {
+    Site {
+        pid: node.process_id,
+        tid: node.thread_id,
+        kernel: node.kernel_stack.clone(),
+        user: node.user_stack.clone(),
+    }
+}
+
+fn cpu_rows(
+    inventory: &Inventory,
+    targets: &[(&ProcessSummary, &GraphBuilder)],
+    limit: usize,
+) -> Vec<CpuRow> {
+    let mut by_thread: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut by_cpu_start = HashMap::new();
+    for (index, slice) in inventory.run_slices.iter().enumerate() {
+        by_thread.entry(slice.thread_id).or_default().push(index);
+        by_cpu_start.insert((slice.cpu_id, slice.start_ns), index);
+    }
+    let mut next_start = vec![None; inventory.run_slices.len()];
+    for slices in by_thread.values_mut() {
+        slices.sort_unstable_by_key(|&index| inventory.run_slices[index].start_ns);
+        for pair in slices.windows(2) {
+            next_start[pair[0]] = Some(inventory.run_slices[pair[1]].start_ns);
+        }
+    }
+    let mut displaced: HashMap<u64, u64> = HashMap::new();
+    for (index, victim) in inventory.run_slices.iter().enumerate() {
+        let Some(resume) = next_start[index].filter(|_| victim.preempted) else {
+            continue;
+        };
+        let Some(&successor) = by_cpu_start.get(&(victim.cpu_id, victim.end_ns)) else {
+            continue;
+        };
+        let successor = &inventory.run_slices[successor];
+        if successor.thread_id != victim.thread_id {
+            *displaced.entry(successor.thread_id).or_default() +=
+                successor.end_ns.min(resume).saturating_sub(victim.end_ns);
+        }
+    }
+    let mut wakes: HashMap<u64, Vec<&crate::inventory::WakeRecord>> = HashMap::new();
+    for wake in &inventory.wakes {
+        wakes.entry(wake.wakee_thread_id).or_default().push(wake);
+    }
+    for events in wakes.values_mut() {
+        events.sort_unstable_by_key(|wake| wake.timestamp_ns);
+    }
+
+    let mut processes: Vec<_> = targets.iter().map(|(summary, _)| *summary).collect();
+    processes.sort_by_key(|summary| (std::cmp::Reverse(summary.cpu_ns), summary.process_id));
+    processes.dedup_by_key(|summary| summary.process_id);
+    let mut rows = Vec::new();
+    for process in processes.into_iter().take(limit) {
+        let mut threads: Vec<_> = by_thread
+            .iter()
+            .filter(|(tid, _)| {
+                inventory
+                    .threads
+                    .get(tid)
+                    .is_some_and(|thread| thread.process_id == process.process_id)
+            })
+            .map(|(&tid, slices)| {
+                (
+                    tid,
+                    slices
+                        .iter()
+                        .map(|&index| {
+                            inventory.run_slices[index]
+                                .end_ns
+                                .saturating_sub(inventory.run_slices[index].start_ns)
+                        })
+                        .sum::<u64>(),
+                )
+            })
+            .collect();
+        threads.sort_by_key(|&(tid, cpu)| (std::cmp::Reverse(cpu), tid));
+        for (tid, cpu) in threads.into_iter().take(2) {
+            let slices = &by_thread[&tid];
+            let mut bursts = Vec::new();
+            let mut burst_cpu: u64 = 0;
+            let mut burst_start = None;
+            let mut previous_block = None;
+            let mut triggers: HashMap<u64, (u64, usize)> = HashMap::new();
+            let thread_wakes = wakes.get(&tid).map_or(&[][..], Vec::as_slice);
+            let mut wake_cursor = 0;
+            let mut sites: HashMap<u64, (usize, usize)> = HashMap::new();
+            for &index in slices {
+                let slice = &inventory.run_slices[index];
+                burst_start.get_or_insert(slice.start_ns);
+                burst_cpu = burst_cpu.saturating_add(slice.end_ns.saturating_sub(slice.start_ns));
+                if slice.preempted
+                    && let Some(signature) = slice_stack_signature(slice)
+                {
+                    let entry = sites.entry(signature).or_insert((0, index));
+                    entry.0 += 1;
+                }
+                if slice.blocked {
+                    bursts.push(burst_cpu);
+                    if let Some(blocked_at) = previous_block {
+                        while thread_wakes
+                            .get(wake_cursor)
+                            .is_some_and(|wake| wake.timestamp_ns <= blocked_at)
+                        {
+                            wake_cursor += 1;
+                        }
+                        let first_wake = wake_cursor;
+                        while thread_wakes.get(wake_cursor).is_some_and(|wake| {
+                            wake.timestamp_ns <= burst_start.unwrap_or(slice.start_ns)
+                        }) {
+                            wake_cursor += 1;
+                        }
+                        if wake_cursor == first_wake + 1
+                            && let Some(waker) = thread_wakes[first_wake].waker_thread_id
+                        {
+                            let entry = triggers.entry(waker).or_default();
+                            entry.0 += burst_cpu;
+                            entry.1 += 1;
+                        }
+                    }
+                    previous_block = Some(slice.end_ns);
+                    burst_start = None;
+                    burst_cpu = 0;
+                }
+            }
+            bursts.sort_unstable();
+            let burst_p95 = percentile_sorted(&bursts, 0.95);
+            let burst_worst = bursts.last().copied().unwrap_or(0);
+            let site = sites
+                .into_iter()
+                .max_by_key(|(_, (count, _))| *count)
+                .filter(|(_, (count, _))| *count >= 2)
+                .map(|(_, (_, index))| {
+                    let slice = &inventory.run_slices[index];
+                    Site {
+                        pid: process.process_id,
+                        tid,
+                        kernel: slice.kernel_stack.clone(),
+                        user: slice.user_stack.clone(),
+                    }
+                });
+            let trigger = triggers
+                .into_iter()
+                .max_by_key(|(_, (triggered, _))| *triggered)
+                .filter(|(_, (triggered, bursts))| *bursts >= 2 && *triggered >= cpu / 2)
+                .map(|(waker, _)| {
+                    let info = inventory.threads.get(&waker);
+                    format!(
+                        "{}({}/{waker})",
+                        info.map_or("?", |info| info.process_name.as_str()),
+                        info.map_or(0, |info| info.process_id)
+                    )
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let name = inventory
+                .thread_names
+                .get(&tid)
+                .filter(|name| !name.is_empty())
+                .map_or(format!("tid {tid}"), |name| format!("tid {tid} {name:?}"));
+            rows.push(CpuRow {
+                pid: process.process_id,
+                process: process.process_name.clone(),
+                thread: name,
+                cpu,
+                process_cpu: process.cpu_ns,
+                burst_p95,
+                burst_worst,
+                displaced: displaced.get(&tid).copied().unwrap_or(0),
+                site,
+                trigger,
+            });
+        }
+    }
+    rows
+}
+
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut result: String = text.chars().take(width - 1).collect();
+    result.push('…');
+    result
+}
+
+fn latency_cell(row: &LatencyRow) -> String {
+    let (unit, scale) = if row.worst >= 1_000_000_000 {
+        ("s", 1_000_000_000.0)
+    } else if row.worst >= 1_000_000 {
+        ("ms", 1_000_000.0)
+    } else if row.worst >= 1_000 {
+        ("us", 1_000.0)
+    } else {
+        ("ns", 1.0)
+    };
+    format!(
+        "{} · {}× {:.3}/{:.3}/{:.3}{unit}",
+        format_duration(row.total),
+        row.count,
+        row.median as f64 / scale,
+        row.p95 as f64 / scale,
+        row.worst as f64 / scale
+    )
+}
+
+fn location(
+    site: &Site,
+    resolved: &HashMap<SymbolRequest, Option<String>>,
+    inventory: &Inventory,
+) -> Option<String> {
+    let lookup = |frames: &[u64], kernel: bool| -> Vec<String> {
+        frames
+            .iter()
+            .take(if kernel { 18 } else { 12 })
+            .filter_map(|&address| {
+                let symbol = resolved
+                    .get(&SymbolRequest {
+                        thread_id: site.tid,
+                        process_id: site.pid,
+                        address,
+                    })?
+                    .as_deref()?;
+                (!symbol.is_empty()
+                    && !symbol.contains("<unresolved>")
+                    && (!kernel || display_kernel_symbol(symbol)))
+                .then(|| compact_function(symbol))
+            })
+            .collect()
+    };
+    let user = lookup(&site.user, false);
+    let stem = inventory
+        .threads
+        .get(&site.tid)
+        .map(|thread| {
+            thread
+                .process_name
+                .trim_end_matches(".exe")
+                .replace('-', "_")
+        })
+        .unwrap_or_default();
+    let chosen = user
+        .iter()
+        .find(|symbol| {
+            !symbol.ends_with("::main")
+                && !symbol.ends_with("!main")
+                && (symbol.split_once('!').is_some_and(|(module, _)| {
+                    module
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(&stem)
+                }) || symbol
+                    .split_once("::")
+                    .is_some_and(|(module, _)| module.eq_ignore_ascii_case(&stem)))
+        })
+        .or_else(|| user.first());
+    if let Some(symbol) = chosen {
+        return Some(clip(symbol, 65));
+    }
+    let kernel = lookup(&site.kernel, true);
+    let chosen = kernel
+        .iter()
+        .find(|symbol| !symbol.starts_with("ntoskrnl.exe!") && !symbol.starts_with("kernel_task!"))
+        .or_else(|| kernel.first())?;
+    Some(clip(chosen, 65))
+}
