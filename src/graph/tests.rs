@@ -360,6 +360,34 @@ fn timer_expiration_does_not_attribute_interrupted_thread_as_waker() {
 }
 
 #[test]
+fn interrupt_wait_is_identified_without_losing_a_timed_round_trip() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3)]);
+    let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        switch_with_reason(20, 10, 30, RunEnd::Blocked),
+        event(
+            120,
+            30,
+            EventKind::Wake {
+                wakee: 10,
+                waker: None,
+                reason: Some(WakeReason::InterruptContext),
+            },
+        ),
+        switch(121, 30, 10),
+        wake(122, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let trip = graph.confident_round_trips().next().unwrap();
+    let latency = graph.critical_path_ns(trip).unwrap();
+    assert!(latency > 0);
+    assert!(graph.unlinked_wait_ns(trip) > latency / 2);
+}
+
+#[test]
 fn classifies_preemption_and_gives_blocking_precedence() {
     let threads = threads(&[(10, 1), (20, 2)]);
     let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);

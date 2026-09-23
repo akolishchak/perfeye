@@ -379,14 +379,17 @@ fn analyze_target(
     let mut latency_ns = 0_u64;
     let mut worst_ns = 0_u64;
     let mut round_trips = 0;
-    let mut round_trip_ns = 0_u64;
+    let mut route_impact = HashMap::new();
     let mut worst_round_trip_ns = 0_u64;
     for trip in graph.confident_round_trips() {
         let Some(latency) = graph.critical_path_ns(trip) else {
             continue;
         };
         round_trips += 1;
-        round_trip_ns = round_trip_ns.saturating_add(latency);
+        let total = route_impact
+            .entry(graph.round_trip_route(trip))
+            .or_insert(0_u64);
+        *total = total.saturating_add(latency);
         worst_round_trip_ns = worst_round_trip_ns.max(latency);
         episodes += 1;
         latency_ns = latency_ns.saturating_add(latency);
@@ -406,7 +409,7 @@ fn analyze_target(
             latency_ns,
             worst_ns,
             round_trips,
-            round_trip_ns,
+            round_trip_ns: route_impact.into_values().max().unwrap_or(0),
             worst_round_trip_ns,
         },
         graph,
@@ -498,35 +501,52 @@ fn run() -> Result<(), String> {
     } else if target_count > 1 {
         println!("\nAnalyzed {target_count} selected processes.");
     }
+    let detailed: Vec<_> = if automatic {
+        let mut latency: Vec<_> = analyses.iter().collect();
+        latency.sort_by_key(|analysis| std::cmp::Reverse(analysis.summary.round_trip_ns));
+        let mut selected = HashSet::new();
+        let mut detailed = Vec::new();
+        for rank in 0..options.targets {
+            for candidate in [analyses.get(rank), latency.get(rank).copied()] {
+                if let Some(analysis) = candidate
+                    && (analysis.summary.process.cpu_ns > 0 || analysis.summary.round_trip_ns > 0)
+                    && selected.insert(analysis.summary.process.process_id)
+                {
+                    detailed.push(analysis);
+                    if detailed.len() == options.targets {
+                        break;
+                    }
+                }
+            }
+            if detailed.len() == options.targets {
+                break;
+            }
+        }
+        detailed
+    } else {
+        analyses.iter().collect()
+    };
     if automatic || target_count > 1 {
         let overview_targets: Vec<_> = analyses
             .iter()
             .map(|analysis| (&analysis.summary.process, &analysis.graph))
             .collect();
-        report::print_overview(&prepared, &inventory, &overview_targets, options.targets);
+        let detail_ids: Vec<_> = detailed
+            .iter()
+            .map(|analysis| analysis.summary.process.process_id)
+            .collect();
+        report::print_overview(
+            &prepared,
+            &inventory,
+            &overview_targets,
+            options.targets,
+            &detail_ids,
+        );
     }
 
-    let detailed: HashSet<_> = if automatic {
-        let mut latency: Vec<_> = analyses.iter().collect();
-        latency.sort_by_key(|analysis| std::cmp::Reverse(analysis.summary.round_trip_ns));
-        let mut selected = HashSet::new();
-        for rank in 0..options.targets {
-            for candidate in [analyses.get(rank), latency.get(rank).copied()] {
-                if let Some(analysis) = candidate
-                    && (analysis.summary.process.cpu_ns > 0 || analysis.summary.round_trip_ns > 0)
-                    && selected.len() < options.targets
-                {
-                    selected.insert(analysis.summary.process.process_id);
-                }
-            }
-        }
-        selected
-    } else {
-        HashSet::new()
-    };
-    for analysis in analyses {
-        if automatic && !detailed.contains(&analysis.summary.process.process_id) {
-            continue;
+    for (index, analysis) in detailed.into_iter().enumerate() {
+        if automatic || target_count > 1 {
+            println!("\nDETAIL #{}", index + 1);
         }
         print_analysis(
             &prepared,

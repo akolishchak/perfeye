@@ -10,12 +10,14 @@ struct Site {
 }
 
 struct LatencyRow {
+    target_pid: i32,
     path: String,
     count: usize,
     total: u64,
     median: u64,
     p95: u64,
     worst: u64,
+    unlinked_wait: u64,
     times: StateTimes,
     site: Option<Site>,
 }
@@ -41,6 +43,7 @@ pub fn print_overview(
     inventory: &Inventory,
     targets: &[(&ProcessSummary, &GraphBuilder)],
     limit: usize,
+    detail_ids: &[i32],
 ) {
     let mut latency = latency_rows(inventory, targets, limit);
     let mut cpu = cpu_rows(inventory, targets, limit);
@@ -69,15 +72,20 @@ pub fn print_overview(
         vec![None; requests.len()]
     });
     let resolved: HashMap<_, _> = requests.into_iter().zip(symbols).collect();
+    let detail_rank: HashMap<_, _> = detail_ids
+        .iter()
+        .enumerate()
+        .map(|(index, &pid)| (pid, index + 1))
+        .collect();
 
     println!("\n{}", color("LATENCY", BOLD));
+    println!("  Independent CPU and latency rankings; [detail #] marks reports below.");
     println!(
-        "  Completed scheduler paths by total time; CPU/READY/WAIT describe the p95 occurrence."
+        "  Wake-return candidates by total time; reverse loops and timer/interrupt wakes may be unrelated to a request."
     );
+    println!("  CPU/READY/WAIT use the p95 occurrence; unmarked entries are overview-only.");
     if latency.is_empty() {
-        println!(
-            "  No confirmed round trip; any fallback findings remain in the detailed reports."
-        );
+        println!("  No completed wake-return path; fallback findings remain in detailed reports.");
     }
     for (index, row) in latency.drain(..).enumerate() {
         let values = [row.times.run_ns, row.times.ready_ns, row.times.wait_ns];
@@ -90,7 +98,10 @@ pub fn print_overview(
                 format!("{name} {text}")
             }
         };
-        println!("  {}. {}", index + 1, row.path);
+        let detail = detail_rank
+            .get(&row.target_pid)
+            .map_or(String::new(), |rank| format!("  [detail #{rank}]"));
+        println!("  {}. {}{detail}", index + 1, row.path);
         println!(
             "     {} · {} · {} · {}",
             latency_cell(&row),
@@ -98,12 +109,21 @@ pub fn print_overview(
             state("READY", row.times.ready_ns, READY),
             state("WAIT", row.times.wait_ns, WAIT),
         );
-        if let Some(site) = row
+        let site = row
             .site
             .as_ref()
-            .and_then(|site| location(site, &resolved, inventory))
-        {
-            println!("     largest segment: {site}");
+            .and_then(|site| location(site, &resolved, inventory));
+        if site.is_some() || row.unlinked_wait > row.p95 / 2 {
+            let mut evidence = Vec::new();
+            if let Some(site) = site {
+                evidence.push(format!("largest segment: {site}"));
+            }
+            if row.unlinked_wait > row.p95 / 2 {
+                evidence.push(
+                    "dominant wait: timer/interrupt wake; no waking thread recorded".to_owned(),
+                );
+            }
+            println!("     {}", evidence.join(" · "));
         }
     }
 
@@ -115,10 +135,13 @@ pub fn print_overview(
     for row in cpu.drain(..) {
         if previous_process != Some(row.pid) {
             println!(
-                "  {} (pid {}): {} total CPU",
+                "  {} (pid {}): {} total CPU{}",
                 row.process,
                 row.pid,
-                short_duration(row.process_cpu)
+                short_duration(row.process_cpu),
+                detail_rank
+                    .get(&row.pid)
+                    .map_or(String::new(), |rank| format!("  [detail #{rank}]"))
             );
             previous_process = Some(row.pid);
         }
@@ -172,23 +195,10 @@ fn latency_rows(
             if trip.ambiguous {
                 continue;
             }
-            let path = graph.critical_path(trip);
-            let span: u64 = path.iter().map(PathSegment::duration_ns).sum();
+            let span = graph.critical_path_ns(trip).unwrap_or(0);
             if span > 0 {
-                let mut route = vec![(trip.client_process_id, trip.client_thread_id)];
-                for segment in &path {
-                    let node = &graph.nodes[segment.node];
-                    let thread = (node.process_id, node.thread_id);
-                    if route.last() != Some(&thread) {
-                        route.push(thread);
-                    }
-                }
-                let caller = (trip.client_process_id, trip.client_thread_id);
-                if route.last() != Some(&caller) {
-                    route.push(caller);
-                }
                 groups
-                    .entry((graph_index, route))
+                    .entry((graph_index, graph.round_trip_route(trip)))
                     .or_default()
                     .push((span, index));
             }
@@ -222,6 +232,8 @@ fn latency_rows(
         })
         .collect();
     selected.sort_by_key(|row| std::cmp::Reverse((row.0, row.6, row.7)));
+    let mut seen_processes = HashSet::new();
+    selected.retain(|row| seen_processes.insert(row.1));
     selected.truncate(limit);
     let mut rows = Vec::new();
     let mut links = HashMap::new();
@@ -301,12 +313,14 @@ fn latency_rows(
             labels.push(label);
         }
         rows.push(LatencyRow {
+            target_pid: graph.target_pid,
             path: labels.join(" → "),
             count,
             total,
             median,
             p95,
             worst,
+            unlinked_wait: graph.unlinked_wait_ns(trip),
             times,
             site,
         });

@@ -1065,6 +1065,22 @@ impl GraphBuilder {
         self.path_to(trip.terminal.as_ref())
     }
 
+    pub fn round_trip_route(&self, trip: &RoundTrip) -> Vec<(i32, u64)> {
+        let caller = (trip.client_process_id, trip.client_thread_id);
+        let mut route = vec![caller];
+        for segment in self.critical_path(trip) {
+            let node = &self.nodes[segment.node];
+            let thread = (node.process_id, node.thread_id);
+            if route.last() != Some(&thread) {
+                route.push(thread);
+            }
+        }
+        if route.last() != Some(&caller) {
+            route.push(caller);
+        }
+        route
+    }
+
     pub fn fallback_critical_path(&self, burst: &FallbackBurst) -> Vec<PathSegment> {
         self.path_to(burst.terminal.as_ref())
     }
@@ -1109,6 +1125,22 @@ impl GraphBuilder {
 
     pub fn critical_path_ns(&self, trip: &RoundTrip) -> Option<u64> {
         trip.terminal.as_ref().map(|end| end.score_ns)
+    }
+
+    /// Wait time ended by a timer or interrupt rather than an identified thread.
+    pub fn unlinked_wait_ns(&self, trip: &RoundTrip) -> u64 {
+        self.critical_path(trip)
+            .iter()
+            .filter(|segment| {
+                let node = &self.nodes[segment.node];
+                node.kind == StateKind::Wait
+                    && matches!(
+                        node.wake_reason,
+                        Some(WakeReason::TimedOut | WakeReason::InterruptContext)
+                    )
+            })
+            .map(PathSegment::duration_ns)
+            .sum()
     }
 
     pub fn fallback_critical_path_ns(&self, burst: &FallbackBurst) -> Option<u64> {
