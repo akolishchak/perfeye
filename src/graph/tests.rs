@@ -162,7 +162,7 @@ fn a_recorded_condition_recheck_can_resume_and_reblock_before_completion() {
 }
 
 #[test]
-fn unrelated_client_resume_makes_later_return_unconfirmed() {
+fn client_resume_without_new_target_activation_can_still_complete() {
     let threads = threads(&[(10, 1), (20, 2), (30, 3)]);
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
     for event in [
@@ -186,9 +186,64 @@ fn unrelated_client_resume_makes_later_return_unconfirmed() {
         graph.event(event).unwrap();
     }
     assert_eq!(graph.round_trips.len(), 1);
+    assert!(!graph.round_trips[0].ambiguous);
+    assert_eq!(graph.confident_round_trips().count(), 1);
+    assert!(graph.roots[0].client_resumed);
+}
+
+#[test]
+fn new_external_target_activation_after_client_resume_is_unconfirmed() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3)]);
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        switch_with_reason(20, 10, 30, RunEnd::Blocked),
+        wake(100, 30, 20),
+        event(
+            101,
+            0,
+            EventKind::Wake {
+                wakee: 10,
+                waker: None,
+                reason: Some(WakeReason::InterruptContext),
+            },
+        ),
+        switch(102, 30, 20),
+        switch_with_reason(110, 20, 10, RunEnd::Blocked),
+        switch_with_reason(112, 10, 30, RunEnd::Blocked),
+        wake(115, 30, 10),
+        switch(116, 30, 10),
+        wake(120, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
+    assert_eq!(graph.round_trips.len(), 1);
     assert!(graph.round_trips[0].ambiguous);
     assert_eq!(graph.confident_round_trips().count(), 0);
+}
+
+#[test]
+fn linked_target_reactivation_after_client_resume_can_still_complete() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads);
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(14, 10, 30),
+        switch_with_reason(16, 10, 20, RunEnd::Blocked),
+        switch_with_reason(20, 20, 40, RunEnd::Blocked),
+        wake(30, 40, 20),
+        switch_with_reason(32, 40, 20, RunEnd::Blocked),
+        switch_with_reason(34, 20, 30, RunEnd::Blocked),
+        wake(36, 30, 10),
+        switch_with_reason(38, 30, 10, RunEnd::Blocked),
+        wake(40, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
     assert!(graph.roots[0].client_resumed);
+    assert_eq!(graph.confident_round_trips().count(), 1);
 }
 
 #[test]

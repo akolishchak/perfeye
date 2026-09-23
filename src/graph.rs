@@ -577,7 +577,7 @@ impl GraphBuilder {
             client_run_ns: resumed.then_some(at_ns),
             client_thread_id,
             client_process_id: root.client_process_id,
-            ambiguous: candidate.ambiguous || root.client_resumed,
+            ambiguous: candidate.ambiguous,
             activation_wake_site: root.activation_wake_site,
             completion_wake_site,
             terminal: Some(PathEnd {
@@ -920,6 +920,19 @@ impl GraphBuilder {
             && reason != Some(WakeReason::ThreadExit)
             && self.is_target(wakee)
             && !self.is_target(waker);
+        if external_target_wake {
+            for candidate in &mut continuation {
+                if self.roots[candidate.root].client_resumed
+                    && !wake_candidates
+                        .iter()
+                        .any(|waker| waker.root == candidate.root)
+                {
+                    // After the caller ran, this new target activation has no
+                    // recorded link to its earlier request.
+                    candidate.ambiguous = true;
+                }
+            }
+        }
         let next_request_from_same_client = external_target_wake
             && wake_candidates.is_empty()
             && self.close_dormant_request(waker, &mut continuation);
