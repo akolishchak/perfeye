@@ -7,7 +7,9 @@
 #[derive(Clone, Debug)]
 pub struct Event {
     pub timestamp_ns: u64,
+    /// Lifetime-unique analysis key; may differ from the OS-reported TID.
     pub thread_id: u64,
+    pub native_thread_id: u64,
     pub cpu_id: u32,
     pub process_id: i32,
     pub process_name: String,
@@ -122,6 +124,7 @@ pub mod test_events {
         Event {
             timestamp_ns,
             thread_id,
+            native_thread_id: thread_id,
             kind,
             cpu_id: 0,
             process_id: if matches!(thread_id, 10 | 11) { 1 } else { 2 },

@@ -78,6 +78,7 @@ impl<T: Copy + Eq> Decoder<T> {
         let target = consumer.event(Event {
             timestamp_ns: raw.timestamp_ns,
             thread_id: raw.thread_id,
+            native_thread_id: raw.thread_id,
             cpu_id: raw.cpu_id,
             process_id: raw.process_id,
             process_name: std::mem::take(&mut raw.process_name),

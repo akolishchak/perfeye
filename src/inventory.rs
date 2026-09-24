@@ -86,6 +86,7 @@ pub struct Inventory {
     pub prefix_switches: u64,
     pub threads: HashMap<u64, ThreadInfo>,
     pub thread_names: HashMap<u64, String>,
+    native_thread_ids: HashMap<u64, u64>,
     cpu_work_by_thread: HashMap<u64, u64>,
     slices_by_thread: HashMap<u64, u64>,
     running_by_cpu: HashMap<u32, Running>,
@@ -97,6 +98,13 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    pub fn native_thread_id(&self, thread_id: u64) -> u64 {
+        self.native_thread_ids
+            .get(&thread_id)
+            .copied()
+            .unwrap_or(thread_id)
+    }
+
     fn intern_wake_stack(&mut self, frames: &[u64]) -> usize {
         let mut hasher = DefaultHasher::new();
         frames.hash(&mut hasher);
@@ -217,6 +225,10 @@ impl EventConsumer for Inventory {
 
     fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
         self.raw_events += 1;
+        if event.native_thread_id != event.thread_id {
+            self.native_thread_ids
+                .insert(event.thread_id, event.native_thread_id);
+        }
         self.first_timestamp_ns.get_or_insert(event.timestamp_ns);
         if event.timestamp_ns < self.last_timestamp_ns {
             self.timestamp_regressions += 1;

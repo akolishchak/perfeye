@@ -60,13 +60,14 @@ impl PreparedTrace {
 #[derive(Default)]
 struct Metadata {
     processes: HashMap<u32, String>,
-    threads: HashMap<u32, (u32, String)>,
+    threads: HashMap<u64, (u32, u32, String)>,
+    lifetimes: HashMap<u32, Vec<(u64, u64)>>,
 }
 
 impl Metadata {
     fn read(trace: &Trace) -> Result<Self, String> {
         let mut result = Self::default();
-        let mut exited = HashSet::new();
+        let mut next_id = 1_u64 << 32;
         for &r in &trace.records {
             let p = trace.payload(r);
             match (r.group, r.opcode) {
@@ -90,26 +91,28 @@ impl Metadata {
                     }
                     let pid = u32_at(p, 0)?;
                     let tid = u32_at(p, 4)?;
-                    if r.opcode == 1 && exited.contains(&tid) {
-                        return Err(format!(
-                            "ETL reuses thread id {tid}; timestamped thread identities are required for this recording"
-                        ));
-                    }
-                    if r.opcode == 2 {
-                        exited.insert(tid);
-                    }
                     let name = utf16(p, if r.opcode == 72 { 8 } else { 72 })?;
+                    let lifetimes = result.lifetimes.entry(tid).or_default();
+                    let reused = lifetimes
+                        .last()
+                        .is_some_and(|&(_, id)| r.opcode == 1 || result.threads[&id].0 != pid);
+                    if lifetimes.is_empty() || reused {
+                        let id = if lifetimes.is_empty() {
+                            u64::from(tid)
+                        } else {
+                            let id = next_id;
+                            next_id += 1;
+                            id
+                        };
+                        lifetimes.push((r.time, id));
+                        result.threads.insert(id, (pid, tid, String::new()));
+                    }
                     let entry = result
                         .threads
-                        .entry(tid)
-                        .or_insert_with(|| (pid, String::new()));
-                    if entry.0 != pid {
-                        return Err(format!(
-                            "ETL reuses thread id {tid} across processes; this recording cannot be analyzed safely"
-                        ));
-                    }
+                        .get_mut(&lifetimes.last().unwrap().1)
+                        .unwrap();
                     if !name.is_empty() {
-                        entry.1 = name;
+                        entry.2 = name;
                     }
                 }
                 _ => {}
@@ -118,30 +121,35 @@ impl Metadata {
         Ok(result)
     }
 
-    fn event(&self, ns: u64, cpu: u32, tid: u32, kind: EventKind) -> Event {
-        let info = self.threads.get(&tid);
+    fn id(&self, tid: u32, cpu: u32, time: u64) -> u64 {
+        if tid == 0 {
+            return u64::MAX - u64::from(cpu);
+        }
+        self.lifetimes
+            .get(&tid)
+            .map_or(u64::from(tid), |lifetimes| {
+                let index = lifetimes.partition_point(|&(start, _)| start <= time);
+                lifetimes[index.saturating_sub(1)].1
+            })
+    }
+
+    fn event(&self, ns: u64, cpu: u32, id: u64, kind: EventKind) -> Event {
+        let info = self.threads.get(&id);
         let pid = info.map_or(-1, |i| i.0 as i32);
         Event {
             timestamp_ns: ns,
             cpu_id: cpu,
-            thread_id: thread_id(tid, cpu),
+            thread_id: id,
+            native_thread_id: info.map_or(id, |i| u64::from(i.1)),
             process_id: pid,
             process_name: self
                 .processes
                 .get(&(pid as u32))
                 .cloned()
                 .unwrap_or_default(),
-            thread_name: info.map(|i| i.1.clone()).unwrap_or_default(),
+            thread_name: info.map(|i| i.2.clone()).unwrap_or_default(),
             kind,
         }
-    }
-}
-
-fn thread_id(tid: u32, cpu: u32) -> u64 {
-    if tid == 0 {
-        u64::MAX - u64::from(cpu)
-    } else {
-        u64::from(tid)
     }
 }
 
@@ -254,12 +262,12 @@ fn read_prepared<C: EventConsumer>(
     let first_ns = trace.ns(first.time)?;
     // Rundown can supply names only at the end of a file. Publish metadata
     // before scheduler replay, without extending the measured trace window.
-    for &tid in metadata.threads.keys() {
-        if tid != 0 {
-            consumer.event(metadata.event(first_ns, 0, tid, EventKind::Other))?;
+    for &id in metadata.threads.keys() {
+        if id != 0 {
+            consumer.event(metadata.event(first_ns, 0, id, EventKind::Other))?;
         }
     }
-    let mut current = HashMap::<u32, u32>::new();
+    let mut current = HashMap::<u32, u64>::new();
     let mut exiting_threads = HashSet::new();
     let mut exiting_processes = HashSet::new();
     let mut closed = HashMap::<u64, C::StackTarget>::new();
@@ -273,7 +281,7 @@ fn read_prepared<C: EventConsumer>(
         let p = trace.payload(r);
         match (r.group, r.opcode) {
             (5, 2) => {
-                exiting_threads.insert(u32_at(p, 4)?);
+                exiting_threads.insert(metadata.id(u32_at(p, 4)?, r.cpu, r.time));
             }
             (3, 2) => {
                 if r.time < first.time {
@@ -283,10 +291,14 @@ fn read_prepared<C: EventConsumer>(
                 exiting_processes.insert(pid);
                 if !current
                     .values()
-                    .any(|tid| metadata.threads.get(tid).is_some_and(|i| i.0 == pid))
+                    .any(|id| metadata.threads.get(id).is_some_and(|i| i.0 == pid))
                 {
-                    let mut event =
-                        metadata.event(trace.ns(r.time)?, r.cpu, 0, EventKind::ProcessExit);
+                    let mut event = metadata.event(
+                        trace.ns(r.time)?,
+                        r.cpu,
+                        metadata.id(0, r.cpu, r.time),
+                        EventKind::ProcessExit,
+                    );
                     event.process_id = pid as i32;
                     consumer.event(event)?;
                     exiting_processes.remove(&pid);
@@ -301,7 +313,9 @@ fn read_prepared<C: EventConsumer>(
                 }
                 let incoming = u32_at(p, 0)?;
                 let outgoing = u32_at(p, 4)?;
-                if current.get(&r.cpu).is_some_and(|&tid| tid != outgoing) {
+                let incoming_id = metadata.id(incoming, r.cpu, r.time);
+                let outgoing_id = metadata.id(outgoing, r.cpu, r.time);
+                if current.get(&r.cpu).is_some_and(|&id| id != outgoing_id) {
                     return Err(
                         "ETL context-switch continuity is broken; scheduler coverage is incomplete"
                             .into(),
@@ -312,62 +326,67 @@ fn read_prepared<C: EventConsumer>(
                     consumer.event(metadata.event(
                         ns,
                         r.cpu,
-                        0,
+                        outgoing_id,
                         EventKind::Idle { entered: false },
                     ))?;
                 }
                 // The incoming thread's stack belongs to ITS previous switch
                 // out, possibly on another CPU. Keep that exact opaque handle.
-                let previous = closed.remove(&thread_id(incoming, r.cpu));
+                let previous = closed.remove(&incoming_id);
                 let result = consumer.event(metadata.event(
                     ns,
                     r.cpu,
-                    outgoing,
+                    outgoing_id,
                     EventKind::Switch {
-                        incoming: thread_id(incoming, r.cpu),
+                        incoming: incoming_id,
                         reason: run_end(p[14], p[12]),
                         handoff: false,
                     },
                 ))?;
                 if let Some(target) = result {
-                    closed.insert(thread_id(outgoing, r.cpu), target);
+                    closed.insert(outgoing_id, target);
                 }
                 if let Some(target) = previous {
                     // ETW can supply a switch-out stack only once the thread
                     // resumes. Exiting threads never produce that later sample.
                     if metadata
                         .threads
-                        .get(&incoming)
+                        .get(&incoming_id)
                         .is_some_and(|i| !matches!(i.0, 0 | 4))
                     {
                         consumer.stack_status(
-                            u64::from(incoming),
+                            incoming_id,
                             &[target],
                             StackStatus::Expected(StackKind::User),
                         );
                     }
                     pending
-                        .entry((r.time, thread_id(incoming, r.cpu)))
+                        .entry((r.time, incoming_id))
                         .or_default()
                         .push(target);
                 }
-                current.insert(r.cpu, incoming);
+                current.insert(r.cpu, incoming_id);
                 // ProcessStop precedes the final switch out of exit cleanup.
                 // Keep that CPU interval before publishing the lifetime boundary.
-                if let Some(&(pid, _)) = metadata.threads.get(&outgoing)
+                if let Some(&(pid, _, _)) = metadata.threads.get(&outgoing_id)
                     && exiting_processes.contains(&pid)
                     && !current
                         .values()
-                        .any(|tid| metadata.threads.get(tid).is_some_and(|i| i.0 == pid))
+                        .any(|id| metadata.threads.get(id).is_some_and(|i| i.0 == pid))
                 {
-                    consumer.event(metadata.event(ns, r.cpu, outgoing, EventKind::ProcessExit))?;
+                    consumer.event(metadata.event(
+                        ns,
+                        r.cpu,
+                        outgoing_id,
+                        EventKind::ProcessExit,
+                    ))?;
                     exiting_processes.remove(&pid);
                 }
                 if incoming == 0 {
                     consumer.event(metadata.event(
                         ns,
                         r.cpu,
-                        0,
+                        incoming_id,
                         EventKind::Idle { entered: true },
                     ))?;
                 }
@@ -381,20 +400,24 @@ fn read_prepared<C: EventConsumer>(
                 let observed = owners.get(&(r.time, r.cpu)).copied().flatten();
                 let context = current.get(&r.cpu).copied();
                 if let (Some(stack), Some(running)) = (observed, context)
-                    && stack != running
+                    && metadata.id(stack, r.cpu, r.time) != running
                 {
                     return Err("ETL ready stack owner disagrees with the running thread".into());
                 }
-                let tid = observed.or(context);
+                let id = observed
+                    .map(|tid| metadata.id(tid, r.cpu, r.time))
+                    .or(context);
                 let interrupt = p[6] & 1 != 0;
                 let unknown_flags = p[6] & !7 != 0;
-                let waker = tid.filter(|&tid| tid != 0 && !interrupt && !unknown_flags);
+                let waker = id.filter(|&id| {
+                    id != metadata.id(0, r.cpu, r.time) && !interrupt && !unknown_flags
+                });
                 let kind = EventKind::Wake {
-                    wakee: u64::from(wakee),
-                    waker: waker.map(u64::from),
+                    wakee: metadata.id(wakee, r.cpu, r.time),
+                    waker,
                     reason: if interrupt {
                         Some(WakeReason::InterruptContext)
-                    } else if waker.is_some_and(|tid| exiting_threads.contains(&tid)) {
+                    } else if waker.is_some_and(|id| exiting_threads.contains(&id)) {
                         Some(WakeReason::ThreadExit)
                     } else {
                         unknown_flags.then_some(WakeReason::Other(u64::from(p[6])))
@@ -403,20 +426,18 @@ fn read_prepared<C: EventConsumer>(
                 let target = consumer.event(metadata.event(
                     trace.ns(r.time)?,
                     r.cpu,
-                    tid.unwrap_or(0),
+                    id.unwrap_or_else(|| metadata.id(0, r.cpu, r.time)),
                     kind,
                 ))?;
-                if let (Some(tid), Some(target)) = (tid, target) {
-                    pending
-                        .entry((r.time, thread_id(tid, r.cpu)))
-                        .or_default()
-                        .push(target);
+                if let (Some(id), Some(target)) = (id, target) {
+                    pending.entry((r.time, id)).or_default().push(target);
                 }
                 wakes += 1;
             }
             (24, 32) => {
-                let tid = thread_id(u32_at(p, 12)?, r.cpu);
-                let targets = pending.remove(&(u64_at(p, 0)?, tid)).unwrap_or_default();
+                let origin = u64_at(p, 0)?;
+                let tid = metadata.id(u32_at(p, 12)?, r.cpu, origin);
+                let targets = pending.remove(&(origin, tid)).unwrap_or_default();
                 let target = if targets.len() == 1 {
                     Some(targets[0])
                 } else {

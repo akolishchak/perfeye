@@ -330,14 +330,15 @@ fn latency_rows(
         let mut seen_threads = HashSet::new();
         let mut seen_processes = HashSet::new();
         for (index, &(pid, tid)) in route.iter().enumerate() {
+            let native_tid = inventory.native_thread_id(tid);
             let label = if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
                 "↩".to_owned()
             } else if !seen_threads.insert((pid, tid)) {
-                format!("↶{tid}")
+                format!("↶{native_tid}")
             } else if !seen_processes.insert(pid) {
-                format!("tid {tid}")
+                format!("tid {native_tid}")
             } else {
-                format!("{}({pid}/{tid})", graph.process_name(pid))
+                format!("{}({pid}/{native_tid})", graph.process_name(pid))
             };
             labels.push(label);
         }
@@ -504,8 +505,9 @@ fn cpu_rows(
                 .filter(|(_, (triggered, bursts))| *bursts >= 2 && *triggered >= cpu / 2)
                 .map(|(waker, _)| {
                     let info = inventory.threads.get(&waker);
+                    let native_waker = inventory.native_thread_id(waker);
                     format!(
-                        "{}({}/{waker})",
+                        "{}({}/{native_waker})",
                         info.map_or("?", |info| info.process_name.as_str()),
                         info.map_or(0, |info| info.process_id)
                     )
@@ -515,7 +517,10 @@ fn cpu_rows(
                 .thread_names
                 .get(&tid)
                 .filter(|name| !name.is_empty())
-                .map_or(format!("tid {tid}"), |name| format!("tid {tid} {name:?}"));
+                .map_or_else(
+                    || format!("tid {}", inventory.native_thread_id(tid)),
+                    |name| format!("tid {} {name:?}", inventory.native_thread_id(tid)),
+                );
             rows.push(CpuRow {
                 pid: process.process_id,
                 process: process.process_name.clone(),

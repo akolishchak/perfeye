@@ -329,6 +329,7 @@ impl<C: EventConsumer> Decoder<'_, C> {
             self.consumer.event(Event {
                 timestamp_ns: sample.time,
                 thread_id: idle_tid(0, sample.cpu),
+                native_thread_id: idle_tid(0, sample.cpu),
                 cpu_id: sample.cpu,
                 process_id: 0,
                 process_name: "idle".into(),
@@ -460,6 +461,7 @@ impl Metadata {
         Event {
             timestamp_ns: sample.time,
             thread_id: idle_tid(tid, sample.cpu),
+            native_thread_id: idle_tid(tid, sample.cpu),
             cpu_id: sample.cpu,
             process_id: pid,
             process_name: if tid == 0 {

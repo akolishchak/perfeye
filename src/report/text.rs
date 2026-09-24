@@ -34,13 +34,14 @@ pub(super) fn thread_label(
     thread_id: u64,
 ) -> String {
     let process = graph.process_name(process_id);
+    let native_id = inventory.native_thread_id(thread_id);
     match inventory
         .thread_names
         .get(&thread_id)
         .filter(|name| !name.is_empty() && name.as_str() != process)
     {
-        Some(name) => format!("{process} (pid {process_id}), tid {thread_id} {name:?}"),
-        None => format!("{process} (pid {process_id}), tid {thread_id}"),
+        Some(name) => format!("{process} (pid {process_id}), tid {native_id} {name:?}"),
+        None => format!("{process} (pid {process_id}), tid {native_id}"),
     }
 }
 

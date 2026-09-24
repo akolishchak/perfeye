@@ -178,6 +178,7 @@ pub(super) fn read<C: EventConsumer>(file: File, consumer: &mut C) -> Result<(),
                 target = consumer.event(Event {
                     timestamp_ns,
                     thread_id,
+                    native_thread_id: thread_id,
                     cpu_id,
                     process_id,
                     process_name,

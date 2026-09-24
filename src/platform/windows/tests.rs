@@ -58,6 +58,13 @@ fn thread_exit(t: u64, pid: u32, tid: u32) -> Vec<u8> {
     perf(5, 2, 3, t, p)
 }
 
+fn thread_start(t: u64, pid: u32, tid: u32) -> Vec<u8> {
+    let mut p = vec![0; 74];
+    put32(&mut p, 0, pid);
+    put32(&mut p, 4, tid);
+    perf(5, 1, 3, t, p)
+}
+
 fn process_exit(t: u64, pid: u32) -> Vec<u8> {
     let mut p = vec![0; 41];
     put32(&mut p, 8, pid);
@@ -172,6 +179,52 @@ fn windows_round_trip_and_incoming_stack_belong_to_previous_outgoing_run() {
         .find(|n| n.thread_id == 10 && n.start_ns == 3000)
         .unwrap();
     assert_eq!(preempted.user_stack, [0x4000]);
+}
+
+#[test]
+fn reused_windows_tid_has_distinct_lifetimes_and_native_display_id() {
+    let trace = Trace::parse(buffer(
+        0,
+        vec![
+            header(1),
+            thread(8, 10),
+            thread(16, 20),
+            switch(10, 0, 10, 1, 0),
+            wake(15, 20, 0),
+            switch(20, 10, 0, 5, 6),
+            thread_exit(21, 8, 10),
+            thread_start(30, 16, 10),
+            stack(31, 15, 8, 10, 0xffff_8000_0000_0100),
+            switch(40, 0, 10, 1, 0),
+            switch(50, 10, 0, 5, 6),
+            thread_exit(51, 16, 10),
+            thread_start(60, 16, 10),
+            switch(70, 0, 10, 1, 0),
+            switch(80, 10, 0, 5, 6),
+        ],
+    ))
+    .unwrap();
+    let mut inventory = crate::inventory::Inventory::default();
+    read(&trace, &mut inventory).unwrap();
+    assert_eq!(inventory.switch_events, 6);
+    let ids: Vec<_> = inventory
+        .run_slices
+        .iter()
+        .filter(|slice| slice.thread_id != u64::MAX)
+        .map(|slice| slice.thread_id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], 10);
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    assert_eq!(
+        ids.iter()
+            .map(|&id| inventory.threads[&id].process_id)
+            .collect::<Vec<_>>(),
+        [8, 16, 16]
+    );
+    assert!(ids.iter().all(|&id| inventory.native_thread_id(id) == 10));
+    assert_eq!(inventory.wake_stacks(0).0, &[0xffff_8000_0000_0100]);
 }
 
 #[test]
@@ -488,14 +541,14 @@ fn windows_lab_analysis_boundaries() {
                 callers: metadata
                     .threads
                     .iter()
-                    .filter(|(_, (pid, _))| caller_pids.contains(pid))
-                    .map(|(&tid, _)| u64::from(tid))
+                    .filter(|(_, (pid, _, _))| caller_pids.contains(pid))
+                    .map(|(&tid, _)| tid)
                     .collect(),
                 entries: metadata
                     .threads
                     .iter()
-                    .filter(|(_, (_, name))| name.starts_with("lab-entry-"))
-                    .map(|(&tid, _)| u64::from(tid))
+                    .filter(|(_, (_, _, name))| name.starts_with("lab-entry-"))
+                    .map(|(&tid, _)| tid)
                     .collect(),
                 first: None,
             };
