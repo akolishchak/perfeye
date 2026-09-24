@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 pub use crate::event::RunEnd;
 use crate::event::{
@@ -224,6 +225,7 @@ pub struct GraphBuilder {
     pub integrity: GraphIntegrity,
     active_by_thread: HashMap<u64, usize>,
     pending_block: HashSet<u64>,
+    recurring_waits: Arc<HashSet<(u64, u64)>>,
     // Coverage notifications can refer to a thread after its RUN has closed.
     last_closed_run: HashMap<u64, usize>,
     total_cpu_work_ns: u64,
@@ -275,6 +277,7 @@ impl GraphBuilder {
             integrity: GraphIntegrity::default(),
             active_by_thread: HashMap::new(),
             pending_block: HashSet::new(),
+            recurring_waits: Arc::new(HashSet::new()),
             last_closed_run: HashMap::new(),
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
@@ -287,6 +290,11 @@ impl GraphBuilder {
             internal_wakes: 0,
             last_timestamp_ns: 0,
         }
+    }
+
+    pub fn with_recurring_waits(mut self, waits: Arc<HashSet<(u64, u64)>>) -> Self {
+        self.recurring_waits = waits;
+        self
     }
 
     fn is_target(&self, thread_id: u64) -> bool {
@@ -412,6 +420,12 @@ impl GraphBuilder {
         };
         if previous_is_target {
             for candidate in &candidates {
+                if explicit_paths
+                    .as_ref()
+                    .is_some_and(|paths| !paths.iter().any(|path| path.root == candidate.root))
+                {
+                    continue;
+                }
                 let terminal = &mut self.roots[candidate.root].target_terminal;
                 if terminal
                     .as_ref()
@@ -899,6 +913,22 @@ impl GraphBuilder {
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
         if has_waker
+            && old.is_some_and(|node| {
+                self.recurring_waits
+                    .contains(&(wakee, self.nodes[node].start_ns))
+            })
+        {
+            // A known waker cannot establish a link to an unrelated path
+            // through a recurring wait. Keep an otherwise unambiguous target
+            // path: a repeated I/O wait may still belong to that request.
+            continuation.retain(|candidate| {
+                let linked = wake_candidates
+                    .iter()
+                    .any(|waker| waker.root == candidate.root);
+                linked || (self.is_target(wakee) && !candidate.ambiguous)
+            });
+        }
+        if has_waker
             && episode_boundary
             && reason != Some(WakeReason::ThreadExit)
             && !self.is_target(wakee)
@@ -965,6 +995,11 @@ impl GraphBuilder {
         }
         if !self.is_target(wakee) {
             if chosen.is_empty() || self.process_id_for_thread(wakee) <= 0 {
+                if let Some(previous) = self.active_by_thread.remove(&wakee) {
+                    self.finish_node(previous, at_ns);
+                }
+                self.dependency_threads.remove(&wakee);
+                self.pending_block.remove(&wakee);
                 return wake_site.map(StackTarget::Wake);
             }
             self.dependency_threads.insert(wakee);

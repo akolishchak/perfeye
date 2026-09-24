@@ -327,14 +327,11 @@ fn latency_rows(
             }
         });
         let mut labels = Vec::new();
-        let mut seen_threads = HashSet::new();
         let mut seen_processes = HashSet::new();
         for (index, &(pid, tid)) in route.iter().enumerate() {
             let native_tid = inventory.native_thread_id(tid);
             let label = if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
                 "↩".to_owned()
-            } else if !seen_threads.insert((pid, tid)) {
-                format!("↶{native_tid}")
             } else if !seen_processes.insert(pid) {
                 format!("tid {native_tid}")
             } else {

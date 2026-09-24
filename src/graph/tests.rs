@@ -362,7 +362,8 @@ fn timer_expiration_does_not_attribute_interrupted_thread_as_waker() {
 #[test]
 fn interrupt_wait_is_identified_without_losing_a_timed_round_trip() {
     let threads = threads(&[(10, 1), (20, 2), (30, 3)]);
-    let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
+    let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads)
+        .with_recurring_waits(Arc::new(HashSet::from([(10, 20)])));
     for event in [
         wake(10, 20, 10),
         switch_with_reason(12, 20, 10, RunEnd::Blocked),
@@ -543,6 +544,73 @@ fn uncorrelated_wake_of_a_dependency_makes_its_return_ambiguous() {
     assert_eq!(graph.round_trips.len(), 1);
     assert!(graph.round_trips[0].ambiguous);
     assert_eq!(graph.confident_round_trips().count(), 0);
+}
+
+#[test]
+fn unrelated_wake_at_repeated_wait_site_does_not_carry_old_request() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
+    let waits = Arc::new(HashSet::from([(30, 25), (10, 20)]));
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads).with_recurring_waits(waits);
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 30),
+        switch_with_reason(20, 10, 30, RunEnd::Blocked),
+        switch_with_reason(25, 30, 40, RunEnd::Blocked),
+        wake(30, 40, 30),
+    ] {
+        graph.event(event).unwrap();
+    }
+    assert_eq!(graph.client_roots, 1);
+    assert!(!graph.active_by_thread.contains_key(&30));
+}
+
+#[test]
+fn ambiguous_target_path_stops_at_unlinked_repeated_wait() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads)
+        .with_recurring_waits(Arc::new(HashSet::from([(10, 20)])));
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        switch_with_reason(20, 10, 40, RunEnd::Blocked),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let wait = graph.active_by_thread[&10];
+    graph.nodes[wait].paths[0].ambiguous = true;
+    graph.event(wake(30, 30, 10)).unwrap();
+    let ready = graph.active_by_thread[&10];
+    assert_eq!(graph.nodes[ready].paths.len(), 1);
+    assert_eq!(
+        graph.roots[graph.nodes[ready].paths[0].root].client_thread_id,
+        30
+    );
+    assert_eq!(
+        graph.roots[0].target_terminal.as_ref().unwrap().score_ns,
+        10
+    );
+}
+
+#[test]
+fn unambiguous_target_path_survives_repeated_io_wait() {
+    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads)
+        .with_recurring_waits(Arc::new(HashSet::from([(10, 20)])));
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        switch_with_reason(20, 10, 40, RunEnd::Blocked),
+        wake(30, 30, 10),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let ready = graph.active_by_thread[&10];
+    assert_eq!(graph.nodes[ready].paths.len(), 1);
+    assert_eq!(
+        graph.roots[graph.nodes[ready].paths[0].root].client_thread_id,
+        20
+    );
 }
 
 #[test]

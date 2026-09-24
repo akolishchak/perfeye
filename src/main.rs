@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use graph::GraphBuilder;
 use inventory::{Inventory, ProcessSummary, StackTarget};
@@ -363,12 +364,14 @@ fn analyze_target(
     inventory: &Inventory,
     target: &ProcessSummary,
     start_ns: u64,
+    recurring_waits: &Arc<HashSet<(u64, u64)>>,
 ) -> Result<Analysis, String> {
     let mut graph = GraphBuilder::new(
         target.process_id,
         target.process_name.clone(),
         &inventory.threads,
-    );
+    )
+    .with_recurring_waits(Arc::clone(recurring_waits));
     if start_ns == 0 {
         trace.read(&mut graph)?;
     } else {
@@ -462,12 +465,14 @@ fn run() -> Result<(), String> {
         )
     });
     let keep = options.targets.min(target_count);
+    let recurring_waits = Arc::new(inventory.recurring_waits());
     let mut analyses = if target_count == 1 {
         vec![analyze_target(
             &prepared,
             &inventory,
             &targets[0],
             start_ns,
+            &recurring_waits,
         )?]
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -479,7 +484,7 @@ fn run() -> Result<(), String> {
                 .par_iter()
                 .try_fold(AnalysisBatch::default, |mut batch, target| {
                     batch.insert(
-                        analyze_target(&prepared, &inventory, target, start_ns)?,
+                        analyze_target(&prepared, &inventory, target, start_ns, &recurring_waits)?,
                         keep,
                         automatic,
                     );

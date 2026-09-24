@@ -130,6 +130,39 @@ impl Inventory {
         (stack(wake.kernel_stack), stack(wake.user_stack))
     }
 
+    /// Repeated blocking at the same stack does not by itself connect the
+    /// work on either side of a different thread's wake.
+    pub fn recurring_waits(&self) -> HashSet<(u64, u64)> {
+        fn stack(slice: &RunSlice) -> (bool, &[u64]) {
+            if slice.user_stack.is_empty() {
+                (false, slice.kernel_stack.as_slice())
+            } else {
+                (true, slice.user_stack.as_slice())
+            }
+        }
+        let mut counts = HashMap::new();
+        for slice in self.run_slices.iter().filter(|slice| slice.blocked) {
+            let (user, frames) = stack(slice);
+            if !frames.is_empty() {
+                *counts
+                    .entry((slice.thread_id, user, frames))
+                    .or_insert(0_u32) += 1;
+            }
+        }
+        self.run_slices
+            .iter()
+            .filter(|slice| slice.blocked)
+            .filter(|slice| {
+                let (user, frames) = stack(slice);
+                !frames.is_empty()
+                    && counts
+                        .get(&(slice.thread_id, user, frames))
+                        .is_some_and(|&count| count > 1)
+            })
+            .map(|slice| (slice.thread_id, slice.end_ns))
+            .collect()
+    }
+
     /// Clip measured CPU and idle intervals to a selected analysis window.
     /// Keep full-file metadata and integrity findings, including earlier loss.
     pub fn retain_from(&mut self, start_ns: u64) {
@@ -544,5 +577,32 @@ mod tests {
         );
         assert_eq!(inventory.wakes.len(), 1);
         assert_eq!(inventory.wake_stacks(0), (&[1, 2][..], &[3, 4][..]));
+    }
+
+    #[test]
+    fn repeated_blocking_stacks_identify_wait_loop_iterations() {
+        let mut inventory = Inventory::default();
+        for (thread_id, end_ns, stack) in [
+            (10, 10, vec![1, 2]),
+            (10, 20, vec![1, 2]),
+            (10, 30, vec![3, 4]),
+            (11, 40, vec![1, 2]),
+        ] {
+            inventory.run_slices.push(RunSlice {
+                thread_id,
+                cpu_id: 0,
+                start_ns: end_ns - 1,
+                end_ns,
+                preempted: false,
+                blocked: true,
+                kernel_stack: Vec::new(),
+                user_stack: stack,
+                user_stack_timing: Some(StackTiming::AtEvent),
+            });
+        }
+        assert_eq!(
+            inventory.recurring_waits(),
+            HashSet::from([(10, 10), (10, 20)])
+        );
     }
 }
