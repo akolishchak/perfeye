@@ -95,7 +95,11 @@ fn is_etw_capture_frame(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> {
+fn read_public_pdb(
+    id: &PdbId,
+    cache: &Path,
+    diagnostic: &mut dyn FnMut(&str),
+) -> Result<Option<Symbols>, String> {
     #[link(name = "urlmon")]
     unsafe extern "system" {
         fn URLDownloadToFileW(
@@ -134,7 +138,7 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
         std::process::id(),
         DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    eprintln!("perfscan: downloading Microsoft symbols: {}", id.name);
+    diagnostic(&format!("downloading Microsoft symbols: {}", id.name));
     let url: Vec<_> = OsStr::new(&url).encode_wide().chain(Some(0)).collect();
     let file: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let result = unsafe {
@@ -152,7 +156,7 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
     {
         match std::fs::rename(&temporary, &target) {
             Ok(()) => {
-                eprintln!("perfscan: cached {} at {}", id.name, target.display());
+                diagnostic(&format!("cached {} at {}", id.name, target.display()));
                 return Ok(Some(symbols));
             }
             Err(_) if target.is_file() => {
@@ -166,7 +170,7 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
         }
     }
     let _ = std::fs::remove_file(&temporary);
-    eprintln!("perfscan: Microsoft symbols unavailable for {}", id.name);
+    diagnostic(&format!("Microsoft symbols unavailable for {}", id.name));
     UNAVAILABLE_PDBS
         .lock()
         .map_err(|_| "unavailable-symbol cache lock was poisoned".to_owned())?
@@ -175,7 +179,11 @@ fn read_public_pdb(id: &PdbId, cache: &Path) -> Result<Option<Symbols>, String> 
 }
 
 #[cfg(not(windows))]
-fn read_public_pdb(_id: &PdbId, _cache: &Path) -> Result<Option<Symbols>, String> {
+fn read_public_pdb(
+    _id: &PdbId,
+    _cache: &Path,
+    _diagnostic: &mut dyn FnMut(&str),
+) -> Result<Option<Symbols>, String> {
     Ok(None)
 }
 
@@ -364,6 +372,7 @@ pub(super) fn symbolicate_trace(
     path: &Path,
     trace: &Trace,
     requests: &[SymbolRequest],
+    diagnostic: &mut dyn FnMut(&str),
 ) -> Result<Vec<Option<String>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -428,24 +437,24 @@ pub(super) fn symbolicate_trace(
                 match Symbols::read(candidate, id) {
                     Ok(symbols) => {
                         if !candidate.starts_with(&public_cache) {
-                            eprintln!("perfscan: loaded local symbols: {}", candidate.display());
+                            diagnostic(&format!("loaded local symbols: {}", candidate.display()));
                         }
                         found = Some(symbols);
                         break;
                     }
                     Err(e) => {
                         if !candidate.starts_with(&public_cache) {
-                            eprintln!(
-                                "perfscan: rejected local symbols {}: {e}",
+                            diagnostic(&format!(
+                                "rejected local symbols {}: {e}",
                                 candidate.display()
-                            );
+                            ));
                         }
                         rejected = Some(e);
                     }
                 }
             }
             if found.is_none() {
-                found = read_public_pdb(id, &public_cache)?;
+                found = read_public_pdb(id, &public_cache, diagnostic)?;
             }
             if found.is_none()
                 && let Some(e) = rejected
@@ -465,19 +474,19 @@ pub(super) fn symbolicate_trace(
         ));
     }
     for ((module, pdb), count) in uncovered {
-        eprintln!(
-            "perfscan: {pdb} loaded, but no function covers {count} selected stack address(es) in {module}"
-        );
+        diagnostic(&format!(
+            "{pdb} loaded, but no function covers {count} selected stack address(es) in {module}"
+        ));
     }
     for (module, count) in no_pdb {
-        eprintln!(
-            "perfscan: no PDB identity was recorded for {module}; {count} selected stack address(es) remain unresolved"
-        );
+        diagnostic(&format!(
+            "no PDB identity was recorded for {module}; {count} selected stack address(es) remain unresolved"
+        ));
     }
     for (module, count) in ambiguous_pdb {
-        eprintln!(
-            "perfscan: conflicting image or PDB metadata for {module}; {count} selected stack address(es) remain unresolved"
-        );
+        diagnostic(&format!(
+            "conflicting image or PDB metadata for {module}; {count} selected stack address(es) remain unresolved"
+        ));
     }
     if !no_image.is_empty() {
         let examples = no_image
@@ -485,9 +494,9 @@ pub(super) fn symbolicate_trace(
             .map(|request| format!("pid {} at {:#018x}", request.process_id, request.address))
             .collect::<Vec<_>>()
             .join(", ");
-        eprintln!(
-            "perfscan: no recorded image mapping for selected stack address(es); examples: {examples}"
-        );
+        diagnostic(&format!(
+            "no recorded image mapping for selected stack address(es); examples: {examples}"
+        ));
     }
     Ok(output)
 }

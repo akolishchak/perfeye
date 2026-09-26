@@ -1,4 +1,6 @@
-pub use crate::platform::{PreparedTrace, prepare_trace, read_trace, symbolicate_trace};
+pub use crate::platform::{
+    PreparedTrace, prepare_trace, read_trace, symbolicate_trace, symbolicate_trace_with,
+};
 
 use crate::event::{Event, EventConsumer, StackKind, StackStatus, StackTiming};
 use std::path::Path;

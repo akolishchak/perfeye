@@ -48,12 +48,13 @@ impl PreparedTrace {
         read_prepared(&self.0.trace, &self.0.metadata, &self.0.owners, consumer)
     }
 
-    pub fn symbolicate(
+    pub fn symbolicate_with(
         &self,
         path: &Path,
         requests: &[crate::reader::SymbolRequest],
+        diagnostic: &mut dyn FnMut(&str),
     ) -> Result<Vec<Option<String>>, String> {
-        symbols::symbolicate_trace(path, &self.0.trace, requests)
+        symbols::symbolicate_trace(path, &self.0.trace, requests, diagnostic)
     }
 }
 
@@ -197,9 +198,10 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
     prepare_trace(path, consumer).map(drop)
 }
 
-pub fn symbolicate_trace(
+pub fn symbolicate_trace_with(
     path: &Path,
     requests: &[crate::reader::SymbolRequest],
+    diagnostic: &mut dyn FnMut(&str),
 ) -> Result<Vec<Option<String>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -210,11 +212,11 @@ pub fn symbolicate_trace(
             .borrow()
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, trace)| trace.symbolicate(path, requests))
+            .map(|(_, trace)| trace.symbolicate_with(path, requests, diagnostic))
     }) {
         return result;
     }
-    symbols::symbolicate_trace(path, &Trace::open(path)?, requests)
+    symbols::symbolicate_trace(path, &Trace::open(path)?, requests, diagnostic)
 }
 
 fn stack_owners(trace: &Trace) -> Result<HashMap<(u64, u32), Option<u32>>, String> {

@@ -2,6 +2,24 @@
 name = "perfscan"
 version = "0.1.0"
 edition = "2024"
+description = "Scheduler-trace analysis for CPU usage and causal latency paths"
+readme = "README.md"
+keywords = ["profiling", "tracing", "latency", "scheduler"]
+categories = ["development-tools::profiling"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "build.rs",
+    "docs/*.md",
+    "src/**/*.rs",
+    "src/bin/lab/mach_ipc.c",
+    "src/platform/macos/ktrace.c",
+    "src/platform/macos/events.codes",
+]
+
+[lib]
+name = "perfscan"
+path = "src/lib.rs"
 
 [dependencies]
 rayon = "1"

@@ -6,6 +6,22 @@ The process being investigated is called the **target**.
 
 An external thread whose wake starts new target work is called a **client**. The work followed from one such activation to its completion is an **episode**.
 
+## Use as a library
+
+The `perfscan` package also provides a library. `Trace::open` reads a recording once; `Trace::analyze_target` can then analyze a chosen PID without reparsing it. The returned measurements and scheduler graph are available to other Rust programs without parsing CLI text. Automatic target selection, ranking, and terminal reporting belong to the binary.
+
+```rust,no_run
+use perfscan::Trace;
+use std::path::Path;
+
+let trace = Trace::open(Path::new("trace.data"), 0)?;
+let target = trace.analyze_target(1234)?;
+assert_eq!(target.summary.process.process_id, 1234);
+# Ok::<(), String>(())
+```
+
+For custom processing, `event`, `reader`, `inventory`, and `graph` expose lower-level normalized events and analysis structures. Platform-specific decoders remain internal. Library calls do not print; symbol-resolution diagnostics can be delivered to a caller-provided callback.
+
 ## Build and run
 
 ```sh

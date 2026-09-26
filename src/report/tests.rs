@@ -1,8 +1,32 @@
 use super::*;
-use crate::event::test_events::{event, wake};
 use crate::event::{Event, EventConsumer, EventKind};
 use crate::graph::{GraphBuilder, WakeSite};
 use crate::inventory::{CpuInterval, RunSlice, ThreadInfo};
+
+fn event(timestamp_ns: u64, thread_id: u64, kind: EventKind) -> Event {
+    Event {
+        timestamp_ns,
+        thread_id,
+        native_thread_id: thread_id,
+        kind,
+        cpu_id: 0,
+        process_id: if matches!(thread_id, 10 | 11) { 1 } else { 2 },
+        process_name: String::new(),
+        thread_name: String::new(),
+    }
+}
+
+fn wake(time: u64, waker: u64, wakee: u64) -> Event {
+    event(
+        time,
+        waker,
+        EventKind::Wake {
+            wakee,
+            waker: Some(waker),
+            reason: Some(crate::event::WakeReason::Awakened),
+        },
+    )
+}
 
 fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: RunEnd) -> Event {
     event(

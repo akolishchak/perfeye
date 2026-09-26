@@ -1,0 +1,247 @@
+//! Trace inventory and analysis for an explicitly chosen target.
+
+use crate::event::{
+    Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
+};
+use crate::graph::GraphBuilder;
+use crate::inventory::{Inventory, ProcessSummary, StackTarget};
+use crate::reader::{self, PreparedTrace};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+/// A prepared recording. Multiple target processes can be analyzed without
+/// reopening or reinventorying the trace.
+pub struct Trace {
+    prepared: PreparedTrace,
+    inventory: Inventory,
+    processes: Vec<ProcessSummary>,
+    eligible: HashSet<i32>,
+    recurring_waits: OnceLock<Arc<HashSet<(u64, u64)>>>,
+    start_ns: u64,
+}
+
+/// Aggregate measurements for one target. Round-trip impact is the largest
+/// total from a single completed caller/target route.
+pub struct AnalysisSummary {
+    pub process: ProcessSummary,
+    pub episodes: usize,
+    pub latency_ns: u64,
+    pub worst_ns: u64,
+    pub round_trips: usize,
+    pub round_trip_ns: u64,
+    pub worst_round_trip_ns: u64,
+}
+
+/// Measurements and reconstructed scheduler graph for one process.
+pub struct TargetAnalysis {
+    pub summary: AnalysisSummary,
+    pub graph: GraphBuilder,
+}
+
+impl Trace {
+    /// Read a recording and select an optional analysis start offset from its
+    /// first event. No output is written; failures are returned.
+    pub fn open(path: &Path, from_ns: u64) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("trace file does not exist: {}", path.display()));
+        }
+        let mut discovery = Discovery::new(from_ns);
+        let prepared = reader::prepare_trace(path, &mut discovery)?;
+        let start_ns = if from_ns == 0 {
+            0
+        } else {
+            if from_ns >= discovery.inventory.duration_ns() {
+                return Err("--from is at or beyond the end of this trace".to_owned());
+            }
+            let start = discovery.inventory.first_timestamp_ns.unwrap() + from_ns;
+            discovery.inventory.retain_from(start);
+            start
+        };
+        let eligible = discovery.eligible_processes();
+        let inventory = discovery.inventory;
+        let processes = inventory.process_summaries();
+        Ok(Self {
+            prepared,
+            inventory,
+            processes,
+            eligible,
+            recurring_waits: OnceLock::new(),
+            start_ns,
+        })
+    }
+
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    pub fn prepared_trace(&self) -> &PreparedTrace {
+        &self.prepared
+    }
+
+    pub fn processes(&self) -> &[ProcessSummary] {
+        &self.processes
+    }
+
+    /// Processes observed receiving a cross-process wake and subsequently
+    /// running with user-stack evidence. This is evidence, not a ranking.
+    pub fn eligible_processes(&self) -> &HashSet<i32> {
+        &self.eligible
+    }
+
+    /// Reconstruct one process. Selection and ranking belong to the caller.
+    pub fn analyze_target(&self, pid: i32) -> Result<TargetAnalysis, String> {
+        let target = self
+            .processes
+            .iter()
+            .find(|process| process.process_id == pid)
+            .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"))?;
+        let recurring_waits = self
+            .recurring_waits
+            .get_or_init(|| Arc::new(self.inventory.recurring_waits()));
+        let mut graph = GraphBuilder::new(
+            target.process_id,
+            target.process_name.clone(),
+            &self.inventory.threads,
+        )
+        .with_recurring_waits(Arc::clone(recurring_waits));
+        if self.start_ns == 0 {
+            self.prepared.read(&mut graph)?;
+        } else {
+            reader::read_prepared_from(&self.prepared, &mut graph, self.start_ns)?;
+        }
+        graph.finalize();
+        let mut episodes = 0;
+        let mut latency_ns = 0_u64;
+        let mut worst_ns = 0_u64;
+        let mut round_trips = 0;
+        let mut route_impact = HashMap::new();
+        let mut worst_round_trip_ns = 0_u64;
+        for trip in graph.confident_round_trips() {
+            let Some(latency) = graph.critical_path_ns(trip) else {
+                continue;
+            };
+            round_trips += 1;
+            let total = route_impact
+                .entry(graph.round_trip_route(trip))
+                .or_insert(0_u64);
+            *total = total.saturating_add(latency);
+            worst_round_trip_ns = worst_round_trip_ns.max(latency);
+            episodes += 1;
+            latency_ns = latency_ns.saturating_add(latency);
+            worst_ns = worst_ns.max(latency);
+        }
+        for burst in graph.confident_fallback_bursts() {
+            if let Some(latency) = graph.fallback_critical_path_ns(burst) {
+                episodes += 1;
+                latency_ns = latency_ns.saturating_add(latency);
+                worst_ns = worst_ns.max(latency);
+            }
+        }
+        Ok(TargetAnalysis {
+            summary: AnalysisSummary {
+                process: target.clone(),
+                episodes,
+                latency_ns,
+                worst_ns,
+                round_trips,
+                round_trip_ns: route_impact.into_values().max().unwrap_or(0),
+                worst_round_trip_ns,
+            },
+            graph,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Discovery {
+    inventory: Inventory,
+    from_ns: u64,
+    first_ns: Option<u64>,
+    external_wakes: HashMap<(u64, u64), u64>,
+}
+
+impl Discovery {
+    fn new(from_ns: u64) -> Self {
+        Self {
+            from_ns,
+            ..Self::default()
+        }
+    }
+
+    fn eligible_processes(&self) -> HashSet<i32> {
+        let user_processes: HashSet<_> = self
+            .inventory
+            .run_slices
+            .iter()
+            .filter(|slice| !slice.user_stack.is_empty())
+            .filter_map(|slice| self.inventory.threads.get(&slice.thread_id))
+            .map(|thread| thread.process_id)
+            .collect();
+        let last_run: HashMap<_, _> =
+            self.inventory
+                .run_slices
+                .iter()
+                .fold(HashMap::new(), |mut runs, slice| {
+                    runs.entry(slice.thread_id)
+                        .and_modify(|end: &mut u64| *end = (*end).max(slice.end_ns))
+                        .or_insert(slice.end_ns);
+                    runs
+                });
+        self.external_wakes
+            .iter()
+            .filter_map(|(&(waker_tid, wakee_tid), &at_ns)| {
+                let waker = self.inventory.threads.get(&waker_tid)?;
+                let wakee = self.inventory.threads.get(&wakee_tid)?;
+                (waker.process_id > 0
+                    && wakee.process_id > 0
+                    && waker.process_id != wakee.process_id
+                    && user_processes.contains(&wakee.process_id)
+                    && last_run.get(&wakee_tid).is_some_and(|end| *end > at_ns))
+                .then_some(wakee.process_id)
+            })
+            .collect()
+    }
+}
+
+impl EventConsumer for Discovery {
+    type StackTarget = StackTarget;
+
+    fn event(&mut self, event: Event) -> Result<Option<Self::StackTarget>, String> {
+        let first = *self.first_ns.get_or_insert(event.timestamp_ns);
+        if event.timestamp_ns >= first.saturating_add(self.from_ns)
+            && let EventKind::Wake {
+                wakee,
+                waker: Some(waker),
+                reason,
+            } = event.kind
+            && !matches!(
+                reason,
+                Some(
+                    WakeReason::ConditionRecheck
+                        | WakeReason::ThreadExit
+                        | WakeReason::InterruptContext
+                )
+            )
+        {
+            self.external_wakes
+                .entry((waker, wakee))
+                .or_insert(event.timestamp_ns);
+        }
+        self.inventory.event(event)
+    }
+
+    fn stack(
+        &mut self,
+        targets: &[Self::StackTarget],
+        kind: StackKind,
+        frames: Vec<u64>,
+        timing: StackTiming,
+    ) {
+        self.inventory.stack(targets, kind, frames, timing);
+    }
+
+    fn stack_status(&mut self, thread_id: u64, targets: &[Self::StackTarget], status: StackStatus) {
+        self.inventory.stack_status(thread_id, targets, status);
+    }
+}

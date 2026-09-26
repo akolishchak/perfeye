@@ -67,10 +67,14 @@ pub fn print_overview(
     }
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(*request));
-    let symbols = trace.symbolicate(&requests).unwrap_or_else(|error| {
-        eprintln!("perfscan: overview symbols unavailable: {error}");
-        vec![None; requests.len()]
-    });
+    let symbols = trace
+        .symbolicate_with(&requests, &mut |message| {
+            eprintln!("perfscan: {message}");
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("perfscan: overview symbols unavailable: {error}");
+            vec![None; requests.len()]
+        });
     let resolved: HashMap<_, _> = requests.into_iter().zip(symbols).collect();
     let detail_rank: HashMap<_, _> = detail_ids
         .iter()

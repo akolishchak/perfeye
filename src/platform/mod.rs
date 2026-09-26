@@ -47,8 +47,19 @@ impl PreparedTrace {
         &self,
         requests: &[crate::reader::SymbolRequest],
     ) -> Result<Vec<Option<String>>, String> {
+        self.symbolicate_with(requests, &mut |_| {})
+    }
+
+    /// Deliver optional progress and diagnostics to the caller; never print.
+    pub fn symbolicate_with(
+        &self,
+        requests: &[crate::reader::SymbolRequest],
+        diagnostic: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Option<String>>, String> {
         match &self.source {
-            PreparedSource::Windows(trace) => trace.symbolicate(&self.path, requests),
+            PreparedSource::Windows(trace) => {
+                trace.symbolicate_with(&self.path, requests, diagnostic)
+            }
             PreparedSource::Native(trace) => trace.symbolicate(requests),
         }
     }
@@ -76,11 +87,19 @@ pub fn symbolicate_trace(
     path: &std::path::Path,
     requests: &[crate::reader::SymbolRequest],
 ) -> Result<Vec<Option<String>>, String> {
+    symbolicate_trace_with(path, requests, &mut |_| {})
+}
+
+pub fn symbolicate_trace_with(
+    path: &std::path::Path,
+    requests: &[crate::reader::SymbolRequest],
+    diagnostic: &mut dyn FnMut(&str),
+) -> Result<Vec<Option<String>>, String> {
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("etl"))
     {
-        return windows::symbolicate_trace(path, requests);
+        return windows::symbolicate_trace_with(path, requests, diagnostic);
     }
     native::symbolicate_trace(path, requests)
 }
