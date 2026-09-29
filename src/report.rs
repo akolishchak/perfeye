@@ -13,6 +13,7 @@ mod overview;
 mod ready;
 mod render;
 mod stacks;
+pub(crate) mod subpaths;
 mod text;
 
 use cpu::*;
@@ -28,6 +29,7 @@ const REPORTED_SYMBOL_CHARS: usize = 140;
 const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
 const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
+const MIN_EXPANDED_CANDIDATE_PERCENT: u64 = 10;
 
 const BOLD: &str = "1";
 const DIM: &str = "2";
@@ -124,7 +126,7 @@ struct LatencyWork {
 struct ThreadRoute {
     count: usize,
     boundaries: Vec<BoundaryEvidence>,
-    visits: Vec<(i32, u64)>,
+    visits: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +211,7 @@ pub fn print_analysis(
     prepared: &PreparedReport,
     symbol_requests: &[SymbolRequest],
     symbols: &[Option<String>],
+    cpu_first: bool,
 ) {
     let runs: Vec<_> = graph
         .complete_nodes(StateKind::Run)
@@ -264,8 +267,12 @@ pub fn print_analysis(
     }
     println!();
 
-    print_latency_diagnoses(inventory, graph, prepared, symbol_requests, symbols);
-    print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+    if cpu_first {
+        print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+    } else {
+        print_latency_diagnoses(inventory, graph, prepared, symbol_requests, symbols);
+        print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+    }
 }
 
 #[cfg(test)]

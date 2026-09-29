@@ -1,3 +1,4 @@
+use crate::report::subpaths::{Finding, SubpathAccumulator};
 use perfscan::{AnalysisSummary, TargetAnalysis, Trace, inventory::ProcessSummary};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -25,11 +26,24 @@ impl Default for SelectionOptions {
 
 pub struct SelectionResult {
     pub analyses: Vec<TargetAnalysis>,
-    pub details: Vec<usize>,
+    pub subpaths: Vec<Finding>,
+    pub details: Vec<DetailSelection>,
     pub automatic: bool,
     pub candidate_count: usize,
     pub eligible_count: usize,
     pub observed_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailKind {
+    Latency,
+    Cpu,
+}
+
+#[derive(Clone, Copy)]
+pub struct DetailSelection {
+    pub index: usize,
+    pub kind: DetailKind,
 }
 
 pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResult, String> {
@@ -37,8 +51,10 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
     let (targets, automatic) = select_processes(options, processes, scan.eligible_processes())?;
     let candidate_count = targets.len();
     let keep = options.targets.min(candidate_count);
-    let mut analyses = if candidate_count == 1 {
-        vec![scan.analyze_target(targets[0].process_id)?]
+    let batch = if candidate_count == 1 {
+        let mut batch = AnalysisBatch::default();
+        batch.insert(scan.analyze_target(targets[0].process_id)?, keep, automatic);
+        batch
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.jobs.min(candidate_count))
@@ -55,38 +71,20 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
                     Ok::<_, String>(left.merge(right, keep, automatic))
                 })
         })?
-        .winners
     };
+    let mut analyses = batch.winners;
+    let subpaths = batch.subpaths.findings(scan.inventory(), options.targets);
     analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
 
-    let details = if automatic {
-        let mut latency: Vec<_> = (0..analyses.len()).collect();
-        latency.sort_by_key(|&index| std::cmp::Reverse(analyses[index].summary.round_trip_ns));
-        let mut selected = HashSet::new();
-        let mut details = Vec::new();
-        for rank in 0..options.targets {
-            for index in [analyses.get(rank).map(|_| rank), latency.get(rank).copied()] {
-                if let Some(index) = index
-                    && (analyses[index].summary.process.cpu_ns > 0
-                        || analyses[index].summary.round_trip_ns > 0)
-                    && selected.insert(analyses[index].summary.process.process_id)
-                {
-                    details.push(index);
-                    if details.len() == options.targets {
-                        break;
-                    }
-                }
-            }
-            if details.len() == options.targets {
-                break;
-            }
-        }
-        details
-    } else {
-        (0..analyses.len()).collect()
-    };
+    let details = choose_details(
+        &analyses,
+        options.targets,
+        automatic,
+        scan.inventory().duration_ns() / 100,
+    );
     Ok(SelectionResult {
         analyses,
+        subpaths,
         details,
         automatic,
         candidate_count,
@@ -99,6 +97,60 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
             .filter(|process| process.process_id > 0)
             .count(),
     })
+}
+
+fn choose_details(
+    analyses: &[TargetAnalysis],
+    limit: usize,
+    automatic: bool,
+    min_cpu_ns: u64,
+) -> Vec<DetailSelection> {
+    if automatic {
+        let mut latency: Vec<_> = (0..analyses.len()).collect();
+        latency.sort_by_key(|&index| std::cmp::Reverse(analyses[index].summary.round_trip_ns));
+        let mut selected = HashSet::new();
+        let mut details = Vec::new();
+        for rank in 0..limit {
+            for (index, kind) in [
+                (analyses.get(rank).map(|_| rank), DetailKind::Cpu),
+                (latency.get(rank).copied(), DetailKind::Latency),
+            ] {
+                if let Some(index) = index
+                    && match kind {
+                        DetailKind::Cpu => {
+                            analyses[index].summary.process.cpu_ns > 0
+                                && analyses[index].summary.process.cpu_ns >= min_cpu_ns
+                        }
+                        DetailKind::Latency => analyses[index].summary.round_trip_ns > 0,
+                    }
+                    && selected.insert(analyses[index].summary.process.process_id)
+                {
+                    details.push(DetailSelection { index, kind });
+                    if details.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if details.len() == limit {
+                break;
+            }
+        }
+        details.sort_by_key(|detail| {
+            let summary = &analyses[detail.index].summary;
+            match detail.kind {
+                DetailKind::Latency => (0, std::cmp::Reverse(summary.round_trip_ns)),
+                DetailKind::Cpu => (1, std::cmp::Reverse(summary.process.cpu_ns)),
+            }
+        });
+        details
+    } else {
+        (0..analyses.len())
+            .map(|index| DetailSelection {
+                index,
+                kind: DetailKind::Latency,
+            })
+            .collect()
+    }
 }
 
 fn select_processes<'a>(
@@ -162,11 +214,17 @@ fn select_processes<'a>(
 #[derive(Default)]
 struct AnalysisBatch {
     winners: Vec<TargetAnalysis>,
+    subpaths: SubpathAccumulator,
 }
 
 impl AnalysisBatch {
     fn insert(&mut self, analysis: TargetAnalysis, limit: usize, automatic: bool) {
+        self.subpaths.add_graph(&analysis.graph);
         self.winners.push(analysis);
+        self.trim(limit, automatic);
+    }
+
+    fn trim(&mut self, limit: usize, automatic: bool) {
         if automatic {
             let mut ranked: Vec<_> = (0..self.winners.len()).collect();
             let mut keep = vec![false; ranked.len()];
@@ -199,9 +257,9 @@ impl AnalysisBatch {
     }
 
     fn merge(mut self, other: Self, limit: usize, automatic: bool) -> Self {
-        for analysis in other.winners {
-            self.insert(analysis, limit, automatic);
-        }
+        self.subpaths.merge(other.subpaths);
+        self.winners.extend(other.winners);
+        self.trim(limit, automatic);
         self
     }
 }
@@ -320,5 +378,39 @@ mod tests {
             .collect();
         kept.sort_unstable();
         assert_eq!(kept, [10, 20]);
+    }
+
+    #[test]
+    fn automatic_details_follow_overview_sections() {
+        let analyses: Vec<_> = [(10, 100, 1), (20, 50, 200), (30, 30, 0)]
+            .into_iter()
+            .map(|(pid, cpu, round_trip)| TargetAnalysis {
+                summary: AnalysisSummary {
+                    process: process(pid, "test", cpu),
+                    episodes: 0,
+                    latency_ns: 0,
+                    worst_ns: 0,
+                    round_trips: usize::from(round_trip > 0),
+                    round_trip_ns: round_trip,
+                    worst_round_trip_ns: round_trip,
+                },
+                graph: perfscan::graph::GraphBuilder::new(pid, "test".into(), &Default::default()),
+            })
+            .collect();
+        let details = choose_details(&analyses, 3, true, 0);
+        assert_eq!(
+            details
+                .iter()
+                .map(|detail| (
+                    analyses[detail.index].summary.process.process_id,
+                    detail.kind
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (20, DetailKind::Latency),
+                (10, DetailKind::Cpu),
+                (30, DetailKind::Cpu),
+            ]
+        );
     }
 }

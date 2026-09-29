@@ -348,6 +348,29 @@ fn dpc_wake_keeps_kernel_stack_without_inventing_a_waker() {
 }
 
 #[test]
+fn direct_handoff_keeps_the_waking_thread() {
+    for (flags, expected) in [(0, Some(20)), (8, Some(20)), (9, None), (0x40, None)] {
+        let mut data = buffer(0, vec![header(2), thread(8, 10), thread(16, 20)]);
+        data.extend(buffer(
+            0,
+            vec![
+                switch(10, 0, 20, 1, 0),
+                wake(20, 10, flags),
+                stack(21, 20, 16, 20, 0xffff_8000_0000_0300),
+                switch(30, 20, 10, 5, 6),
+            ],
+        ));
+        let trace = Trace::parse(data).unwrap();
+        let mut inventory = crate::inventory::Inventory::default();
+        read(&trace, &mut inventory).unwrap();
+        assert_eq!(
+            inventory.wakes[0].waker_thread_id, expected,
+            "flags {flags}"
+        );
+    }
+}
+
+#[test]
 fn truncated_corrupt_compressed_and_lossy_etl_is_rejected() {
     let original = fixture();
     let first_buffer = u32_at(&original, 0).unwrap() as usize;

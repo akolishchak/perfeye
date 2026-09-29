@@ -4,7 +4,7 @@ mod report;
 mod selection;
 
 use inventory::Inventory;
-use selection::SelectionOptions;
+use selection::{DetailKind, SelectionOptions};
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -150,26 +150,36 @@ fn run() -> Result<(), String> {
         let detail_ids: Vec<_> = result
             .details
             .iter()
-            .map(|&index| result.analyses[index].summary.process.process_id)
+            .map(|detail| result.analyses[detail.index].summary.process.process_id)
             .collect();
         report::print_overview(
             scan.prepared_trace(),
             scan.inventory(),
             &overview_targets,
+            &result.subpaths,
             options.analysis.targets,
             &detail_ids,
         );
     }
-    for (rank, &index) in result.details.iter().enumerate() {
+    for (rank, detail) in result.details.iter().enumerate() {
         if result.automatic || result.candidate_count > 1 {
-            println!("\nDETAIL #{}", rank + 1);
+            let reason = if result.automatic {
+                match detail.kind {
+                    DetailKind::Latency => " — selected for latency",
+                    DetailKind::Cpu => " — selected for CPU",
+                }
+            } else {
+                ""
+            };
+            println!("\nDETAIL #{}{reason}", rank + 1);
         }
         print_analysis(
             scan.prepared_trace(),
             scan.inventory(),
-            &result.analyses[index].graph,
+            &result.analyses[detail.index].graph,
             options.top,
             result.automatic,
+            detail.kind == DetailKind::Cpu,
         );
     }
     Ok(())
@@ -181,9 +191,12 @@ fn print_analysis(
     graph: &graph::GraphBuilder,
     top: usize,
     automatic: bool,
+    cpu_first: bool,
 ) {
-    let prepared = if automatic {
-        report::prepare_automatic_analysis(inventory, graph, top)
+    let prepared = if automatic && cpu_first {
+        report::prepare_automatic_cpu_analysis(inventory, graph, top)
+    } else if automatic {
+        report::prepare_automatic_latency_analysis(inventory, graph, top)
     } else {
         report::prepare_analysis(inventory, graph, top)
     };
@@ -197,7 +210,14 @@ fn print_analysis(
             vec![None; symbol_requests.len()]
         }
     };
-    report::print_analysis(inventory, graph, &prepared, &symbol_requests, &symbols);
+    report::print_analysis(
+        inventory,
+        graph,
+        &prepared,
+        &symbol_requests,
+        &symbols,
+        cpu_first,
+    );
 }
 
 fn main() {

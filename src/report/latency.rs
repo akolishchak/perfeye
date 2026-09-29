@@ -18,36 +18,68 @@ pub fn prepare_analysis(
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
-    prepare_analysis_for_mode(inventory, graph, limit, false)
+    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Explicit)
 }
 
-pub fn prepare_automatic_analysis(
+pub fn prepare_automatic_latency_analysis(
     inventory: &Inventory,
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
-    prepare_analysis_for_mode(inventory, graph, limit, true)
+    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Latency)
+}
+
+pub fn prepare_automatic_cpu_analysis(
+    inventory: &Inventory,
+    graph: &GraphBuilder,
+    limit: usize,
+) -> PreparedReport {
+    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Cpu)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportMode {
+    Explicit,
+    Latency,
+    Cpu,
 }
 
 fn prepare_analysis_for_mode(
     inventory: &Inventory,
     graph: &GraphBuilder,
     limit: usize,
-    automatic: bool,
+    mode: ReportMode,
 ) -> PreparedReport {
-    let latency = latency_candidates(graph);
-    let selected_patterns = diagnosis_pattern_indices(&latency.patterns, limit, automatic);
-    let index = SchedulingIndex::new(inventory);
+    let latency = if mode == ReportMode::Cpu {
+        LatencyCandidates::default()
+    } else {
+        latency_candidates(graph)
+    };
+    let selected_patterns = match mode {
+        ReportMode::Explicit => diagnosis_pattern_indices(&latency.patterns, limit, false),
+        ReportMode::Latency => {
+            let mut selected: Vec<_> = (0..latency.patterns.len())
+                .filter(|&index| latency.patterns[index].round_trip)
+                .collect();
+            selected.sort_by_key(|&index| std::cmp::Reverse(latency.patterns[index].total_span_ns));
+            selected.truncate(limit);
+            selected
+        }
+        ReportMode::Cpu => Vec::new(),
+    };
     let mut scheduling = HashMap::new();
-    for &pattern_index in &selected_patterns {
-        let pattern = &latency.patterns[pattern_index];
-        for visit_index in diagnosed_visits(pattern) {
-            let visit = &pattern.visits[visit_index];
-            if material_states(visit).contains(&StateKind::Ready) {
-                scheduling.insert(
-                    (pattern_index, visit_index),
-                    index.analyze(inventory, &ready_inputs(visit)),
-                );
+    if !selected_patterns.is_empty() {
+        let index = SchedulingIndex::new(inventory);
+        for &pattern_index in &selected_patterns {
+            let pattern = &latency.patterns[pattern_index];
+            for visit_index in expanded_visits(pattern) {
+                let visit = &pattern.visits[visit_index];
+                if material_states(visit).contains(&StateKind::Ready) {
+                    scheduling.insert(
+                        (pattern_index, visit_index),
+                        index.analyze(inventory, &ready_inputs(visit)),
+                    );
+                }
             }
         }
     }
@@ -56,7 +88,7 @@ fn prepare_analysis_for_mode(
         selected_patterns,
         scheduling,
         cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
-        automatic,
+        automatic: mode != ReportMode::Explicit,
     }
 }
 
@@ -89,7 +121,7 @@ pub(super) fn append_diagnosis_stack_requests(
 ) {
     for &index in &prepared.selected_patterns {
         let group = &prepared.latency.patterns[index];
-        for visit in diagnosed_visits(group) {
+        for visit in expanded_visits(group) {
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
                 let node = &graph.nodes[stack_node];
@@ -146,15 +178,6 @@ pub(super) fn append_diagnosis_stack_requests(
             }
         }
     }
-}
-
-pub(super) fn diagnosed_visits(pattern: &LatencyPattern) -> Vec<usize> {
-    let omit_small = representative_route(pattern).is_some_and(|route| route.visits.len() > 32);
-    let displayed = displayed_visits(pattern, omit_small);
-    expanded_visits(pattern)
-        .into_iter()
-        .filter(|visit| displayed.contains(visit))
-        .collect()
 }
 
 pub(super) fn boundary_stack(
@@ -339,7 +362,7 @@ pub(super) fn latency_patterns(
                 .sum()
         };
         let boundary_path = path_boundaries(graph, &links, &path, activation, completion);
-        let visit_threads = path_visit_threads(graph, &path);
+        let visit_nodes = path_visit_nodes(graph, &path);
         let thread_path = boundary_thread_path(graph, &boundary_path);
         let Some(key) = path_key(graph, source_process_id, returns_to_source, &boundary_path)
         else {
@@ -351,7 +374,7 @@ pub(super) fn latency_patterns(
         let route = pattern.routes.entry(thread_path).or_default();
         route.count += 1;
         route.boundaries = boundary_path;
-        route.visits = visit_threads;
+        route.visits = visit_nodes;
         pattern.count += 1;
         pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
         pattern.spans.push(span_ns);
@@ -404,15 +427,18 @@ pub(super) fn starts_new_visit(
     let previous = &graph.nodes[previous.node];
     let next = &graph.nodes[next.node];
     previous.thread_id != next.thread_id
+        || (next.kind == StateKind::Ready
+            && graph
+                .thread_wake_site_for_ready(next.id)
+                .is_some_and(|site| graph.wake_sites[site].thread_id != next.thread_id))
 }
 
-pub(super) fn path_visit_threads(graph: &GraphBuilder, path: &[PathSegment]) -> Vec<(i32, u64)> {
+pub(super) fn path_visit_nodes(graph: &GraphBuilder, path: &[PathSegment]) -> Vec<usize> {
     let mut visits = Vec::new();
     let mut previous = None;
     for segment in path {
         if previous.is_none_or(|previous| starts_new_visit(graph, previous, segment)) {
-            let node = &graph.nodes[segment.node];
-            visits.push((node.process_id, node.thread_id));
+            visits.push(segment.node);
         }
         previous = Some(segment);
     }

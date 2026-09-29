@@ -29,6 +29,17 @@ pub(super) fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSamp
         .max_by_key(|site| (site.observations, std::cmp::Reverse(site.node)))
 }
 
+fn observed_cpu_site<'a>(thread: &'a CpuThreadWork, graph: &GraphBuilder) -> Option<&'a CpuSample> {
+    strongest_repeated_site(thread).or_else(|| {
+        thread.raw_sites.values().max_by_key(|site| {
+            (
+                graph.nodes[site.node].duration_ns().unwrap_or(0),
+                std::cmp::Reverse(site.node),
+            )
+        })
+    })
+}
+
 pub(super) fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
     trace_ns > 0
         && cpu_ns.saturating_mul(100) >= trace_ns.saturating_mul(MIN_TARGET_CPU_CORE_PERCENT)
@@ -84,7 +95,7 @@ pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Ve
         .threads
         .iter()
         .filter_map(|thread| {
-            strongest_repeated_site(thread).map(|sample| {
+            observed_cpu_site(thread, graph).map(|sample| {
                 let node = &graph.nodes[sample.node];
                 let mut requests = Vec::new();
                 append_stack_requests(
@@ -148,22 +159,21 @@ pub(super) fn print_target_cpu_usage(
             ),
             color(format_duration(thread.cpu_ns), CPU),
         );
-        if let Some(site) = strongest_repeated_site(thread) {
+        if let Some(site) = observed_cpu_site(thread, graph) {
             let node = &graph.nodes[site.node];
-            if !has_resolved_stack(
-                node.thread_id,
-                node.process_id,
-                &node.kernel_stack,
-                &node.user_stack,
-                &resolved,
-            ) {
-                println!("      code not localized: no resolved stack repeated at preemption");
-                continue;
+            if site.observations >= 2 {
+                println!(
+                    "      most common exact preemption stack: {} of {} samples ({:.1}%)",
+                    site.observations,
+                    thread.preemptions,
+                    site.observations as f64 * 100.0 / thread.preemptions.max(1) as f64,
+                );
+            } else {
+                println!(
+                    "      one preemption stack observation; total preemptions: {}",
+                    thread.preemptions,
+                );
             }
-            println!(
-                "      repeated preemption site: {} of {} sample(s)",
-                site.observations, thread.preemptions,
-            );
             print_compact_stack(
                 thread.thread_id,
                 thread.process_id,
@@ -173,7 +183,7 @@ pub(super) fn print_target_cpu_usage(
                 "      ",
             );
         } else {
-            println!("      code not localized: no resolved stack repeated at preemption");
+            println!("      code not localized: no preemption stack was captured");
         }
     }
     println!();

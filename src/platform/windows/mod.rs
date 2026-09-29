@@ -410,7 +410,9 @@ fn read_prepared<C: EventConsumer>(
                     .map(|tid| metadata.id(tid, r.cpu, r.time))
                     .or(context);
                 let interrupt = p[6] & 1 != 0;
-                let unknown_flags = p[6] & !7 != 0;
+                // 0x08 also occurs on direct thread handoffs (KiDirectSwitchThread),
+                // including ALPC replies. It does not invalidate the recorded caller.
+                let unknown_flags = p[6] & !0x0f != 0;
                 let waker = id.filter(|&id| {
                     id != metadata.id(0, r.cpu, r.time) && !interrupt && !unknown_flags
                 });

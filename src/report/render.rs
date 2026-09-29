@@ -29,32 +29,6 @@ pub(super) fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn displayed_visits(pattern: &LatencyPattern, omit_small: bool) -> Vec<usize> {
-    let populated: Vec<_> = pattern
-        .visits
-        .iter()
-        .enumerate()
-        .filter(|(_, work)| work.times.total_ns() > 0)
-        .map(|(index, _)| index)
-        .collect();
-    if !omit_small || populated.len() <= 2 {
-        return populated;
-    }
-    let first = populated[0];
-    let last = *populated.last().expect("populated visits are not empty");
-    populated
-        .into_iter()
-        .filter(|&index| {
-            index == first
-                || index == last
-                || pattern.visits[index].times.total_ns().saturating_mul(100)
-                    >= pattern
-                        .total_span_ns
-                        .saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
-        })
-        .collect()
-}
-
 pub(super) fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
     pattern
         .routes
@@ -101,7 +75,7 @@ pub(super) fn print_latency_diagnoses(
         "{}",
         color(
             if prepared.automatic {
-                "TOP PERFORMANCE CANDIDATES"
+                "COMPLETED LATENCY PATHS"
             } else {
                 "TOP LATENCY CANDIDATES"
             },
@@ -125,6 +99,16 @@ pub(super) fn print_latency_diagnoses(
             format_duration(pattern.max_span_ns),
             format_duration(pattern.total_span_ns),
         );
+        if prepared.automatic
+            && rank > 0
+            && pattern.total_span_ns.saturating_mul(100)
+                < prepared.latency.patterns[prepared.selected_patterns[0]]
+                    .total_span_ns
+                    .saturating_mul(MIN_EXPANDED_CANDIDATE_PERCENT)
+        {
+            println!("      Smaller than 10% of the leading path; step detail omitted.");
+            continue;
+        }
         if prepared.automatic && !pattern.round_trip {
             println!(
                 "      Automatic fallback priority: {} total CPU; WAIT and READY do not affect selection.",
@@ -136,7 +120,10 @@ pub(super) fn print_latency_diagnoses(
         };
         println!(
             "      {}",
-            color("Step contributions are averages per occurrence.", DIM)
+            color(
+                "Step contributions are averages per occurrence. Untimed steps are recorded waking threads.",
+                DIM
+            )
         );
         if route.count != pattern.count {
             println!(
@@ -173,25 +160,18 @@ pub(super) fn print_latency_diagnoses(
             )
         };
         println!("      {}", label(caller));
-        let expanded = diagnosed_visits(pattern);
-        let displayed = displayed_visits(pattern, route.visits.len() > 32);
-        let mut next_visit = 0;
-        for &visit in &displayed {
-            let Some((&receiver, work)) = route.visits.get(visit).zip(pattern.visits.get(visit))
-            else {
-                continue;
-            };
-            if visit > next_visit {
-                let omitted_ns: u64 = pattern.visits[next_visit..visit]
-                    .iter()
-                    .map(|work| work.times.total_ns())
-                    .sum();
-                println!(
-                    "      {} … {} smaller phase(s) omitted — {} per occurrence …",
-                    color("→", THREAD),
-                    visit - next_visit,
-                    format_duration(omitted_ns / pattern.count.max(1) as u64),
-                );
+        let expanded = expanded_visits(pattern);
+        let mut last_thread = caller;
+        for (visit, (&node_id, work)) in route.visits.iter().zip(&pattern.visits).enumerate() {
+            let node = &graph.nodes[node_id];
+            let receiver = (node.process_id, node.thread_id);
+            // A wait can be the selected timed branch even though another thread ends it.
+            if let Some(site) = graph.thread_wake_site_for_ready(node_id) {
+                let site = &graph.wake_sites[site];
+                let waker = (site.process_id, site.thread_id);
+                if waker != last_thread {
+                    println!("      {} {}", color("→", THREAD), label(waker));
+                }
             }
             println!(
                 "      {} {} — {}",
@@ -212,24 +192,16 @@ pub(super) fn print_latency_diagnoses(
                     prepared.scheduling.get(&(index, visit)),
                 );
             }
-            next_visit = visit + 1;
-        }
-        if next_visit < pattern.visits.len() {
-            let omitted_ns: u64 = pattern.visits[next_visit..]
-                .iter()
-                .map(|work| work.times.total_ns())
-                .sum();
-            println!(
-                "      {} … {} smaller phase(s) omitted — {} per occurrence …",
-                color("→", THREAD),
-                pattern.visits.len() - next_visit,
-                format_duration(omitted_ns / pattern.count.max(1) as u64),
-            );
+            last_thread = receiver;
         }
         if let Some((_, completion)) = wakes
             .iter()
             .find(|(kind, _)| *kind == BoundaryKind::Completion)
         {
+            let waker = (completion.process_id, completion.thread_id);
+            if waker != last_thread {
+                println!("      {} {}", color("→", THREAD), label(waker));
+            }
             println!(
                 "      {} {} — completion",
                 color("→", THREAD),

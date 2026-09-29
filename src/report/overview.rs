@@ -19,6 +19,8 @@ struct LatencyRow {
     worst: u64,
     unlinked_wait: u64,
     times: StateTimes,
+    dominant: Option<String>,
+    largest_segment: Option<String>,
     site: Option<Site>,
 }
 
@@ -32,6 +34,8 @@ struct CpuRow {
     burst_worst: u64,
     displaced: u64,
     site: Option<Site>,
+    site_samples: usize,
+    preemptions: usize,
     trigger: String,
 }
 
@@ -42,6 +46,7 @@ pub fn print_overview(
     trace: &PreparedTrace,
     inventory: &Inventory,
     targets: &[(&ProcessSummary, &GraphBuilder)],
+    repeated: &[subpaths::Finding],
     limit: usize,
     detail_ids: &[i32],
 ) {
@@ -82,16 +87,38 @@ pub fn print_overview(
         .map(|(index, &pid)| (pid, index + 1))
         .collect();
 
-    println!("\n{}", color("LATENCY", BOLD));
+    println!("\n{}", color("FIRST-RETURN LINKED SUBPATHS", BOLD));
+    println!(
+        "  Each route ends at its first return to the starting thread; ranked by summed CPU + READY + linked WAIT time."
+    );
+    println!("  Routes show one occurrence; CPU/READY/WAIT describe the p95 occurrence.");
+    println!("  Nested routes can cover the same work; totals across rows are not additive.");
+    if repeated.is_empty() {
+        println!("  No linked subpath found.");
+    }
+    for (index, finding) in repeated.iter().enumerate() {
+        println!("  {}. {}", index + 1, color(&finding.route, THREAD));
+        println!(
+            "     {} total · {}× p95 {} · CPU {} · READY {} · WAIT {}",
+            short_duration(finding.total),
+            finding.count,
+            short_duration(finding.p95),
+            short_duration(finding.times.run_ns),
+            short_duration(finding.times.ready_ns),
+            short_duration(finding.times.wait_ns)
+        );
+    }
+
+    println!("\n{}", color("FULL-PATH LATENCY (CONTEXT)", BOLD));
     println!(
         "  {}",
         color(
-            "Independent CPU and latency rankings; [detail #] marks reports below.",
+            "[detail #] marks per-target reports below; these are not linked-subpath detail numbers.",
             DIM
         )
     );
     println!(
-        "  Wake-return candidates by total time; reverse loops and timer/interrupt wakes may be unrelated to a request."
+        "  Enclosing wake-return paths may overlap each other or include waits unrelated to a request."
     );
     println!(
         "  {}",
@@ -135,10 +162,17 @@ pub fn print_overview(
             .site
             .as_ref()
             .and_then(|site| location(site, &resolved, inventory));
-        if site.is_some() || row.unlinked_wait > row.p95 / 2 {
+        if row.largest_segment.is_some() || row.unlinked_wait > row.p95 / 2 {
             let mut evidence = Vec::new();
-            if let Some(site) = site {
-                evidence.push(format!("{} {site}", color("largest segment:", DIM)));
+            if let Some(dominant) = row.dominant {
+                evidence.push(format!("{} {dominant}", color("most time:", DIM)));
+            }
+            if let Some(segment) = row.largest_segment {
+                evidence.push(format!(
+                    "{} {segment}{}",
+                    color("largest single segment:", DIM),
+                    site.map_or(String::new(), |site| format!(" at {site}")),
+                ));
             }
             if row.unlinked_wait > row.p95 / 2 {
                 evidence.push(format!(
@@ -146,7 +180,9 @@ pub fn print_overview(
                     color("dominant wait:", WAIT)
                 ));
             }
-            println!("     {}", evidence.join(" · "));
+            for item in evidence {
+                println!("     {item}");
+            }
         }
     }
 
@@ -206,7 +242,12 @@ pub fn print_overview(
             .as_ref()
             .and_then(|site| location(site, &resolved, inventory))
         {
-            evidence.push(format!("{} {site}", color("location", DIM)));
+            evidence.push(format!(
+                "{} {site} ({}/{} samples)",
+                color("location", DIM),
+                row.site_samples,
+                row.preemptions
+            ));
         }
         if row.trigger != "—" {
             evidence.push(format!("trigger {}", color(&row.trigger, THREAD)));
@@ -276,10 +317,51 @@ fn latency_rows(
         let trip = &graph.round_trips[trip_index];
         let path = graph.critical_path(trip);
         let mut times = StateTimes::default();
+        let mut by_process: HashMap<(StateKind, i32), u64> = HashMap::new();
         for segment in &path {
-            times.add(graph.nodes[segment.node].kind, segment.duration_ns());
+            let node = &graph.nodes[segment.node];
+            times.add(node.kind, segment.duration_ns());
+            let entry = by_process.entry((node.kind, node.process_id)).or_default();
+            *entry = entry.saturating_add(segment.duration_ns());
         }
+        let (largest_kind, _) = [
+            (StateKind::Run, times.run_ns),
+            (StateKind::Ready, times.ready_ns),
+            (StateKind::Wait, times.wait_ns),
+        ]
+        .into_iter()
+        .max_by_key(|(_, duration)| *duration)
+        .unwrap();
+        let dominant = by_process
+            .into_iter()
+            .filter(|((kind, _), _)| *kind == largest_kind)
+            .max_by_key(|((_, pid), duration)| (*duration, std::cmp::Reverse(*pid)))
+            .map(|((kind, pid), duration)| {
+                format!(
+                    "{} {} in {} (pid {pid})",
+                    if kind == StateKind::Run {
+                        "CPU"
+                    } else {
+                        kind.label()
+                    },
+                    short_duration(duration),
+                    graph.process_name(pid),
+                )
+            });
         let largest = path.iter().max_by_key(|segment| segment.duration_ns());
+        let largest_segment = largest.map(|segment| {
+            let node = &graph.nodes[segment.node];
+            format!(
+                "{} {} {}",
+                graph.process_name(node.process_id),
+                if node.kind == StateKind::Run {
+                    "CPU"
+                } else {
+                    node.kind.label()
+                },
+                short_duration(segment.duration_ns())
+            )
+        });
         let site = largest.and_then(|segment| {
             let node = &graph.nodes[segment.node];
             match node.kind {
@@ -330,22 +412,29 @@ fn latency_rows(
                 _ => None,
             }
         });
-        let mut labels = Vec::new();
-        let mut seen_processes = HashSet::new();
-        for (index, &(pid, tid)) in route.iter().enumerate() {
-            let native_tid = inventory.native_thread_id(tid);
-            let label = if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
+        let label = |index: usize| {
+            let (pid, tid) = route[index];
+            if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
                 "↩".to_owned()
-            } else if !seen_processes.insert(pid) {
-                format!("tid {native_tid}")
             } else {
-                format!("{}({pid}/{native_tid})", graph.process_name(pid))
-            };
-            labels.push(label);
-        }
+                format!(
+                    "{}({pid}/{})",
+                    graph.process_name(pid),
+                    inventory.native_thread_id(tid)
+                )
+            }
+        };
+        let path = if route.len() > 8 {
+            let mut labels: Vec<_> = (0..3).map(&label).collect();
+            labels.push(format!("… {} thread hops …", route.len() - 5));
+            labels.extend((route.len() - 2..route.len()).map(label));
+            labels.join(" → ")
+        } else {
+            (0..route.len()).map(label).collect::<Vec<_>>().join(" → ")
+        };
         rows.push(LatencyRow {
             target_pid: graph.target_pid,
-            path: labels.join(" → "),
+            path,
             count,
             total,
             median,
@@ -353,6 +442,8 @@ fn latency_rows(
             worst,
             unlinked_wait: graph.unlinked_wait_ns(trip),
             times,
+            dominant,
+            largest_segment,
             site,
         });
     }
@@ -446,10 +537,12 @@ fn cpu_rows(
             let thread_wakes = wakes.get(&tid).map_or(&[][..], Vec::as_slice);
             let mut wake_cursor = 0;
             let mut sites: HashMap<u64, (usize, usize)> = HashMap::new();
+            let mut preemptions = 0;
             for &index in slices {
                 let slice = &inventory.run_slices[index];
                 burst_start.get_or_insert(slice.start_ns);
                 burst_cpu = burst_cpu.saturating_add(slice.end_ns.saturating_sub(slice.start_ns));
+                preemptions += usize::from(slice.preempted);
                 if slice.preempted
                     && let Some(signature) = slice_stack_signature(slice)
                 {
@@ -487,9 +580,9 @@ fn cpu_rows(
             bursts.sort_unstable();
             let burst_p95 = percentile_sorted(&bursts, 0.95);
             let burst_worst = bursts.last().copied().unwrap_or(0);
-            let site = sites
-                .into_iter()
-                .max_by_key(|(_, (count, _))| *count)
+            let strongest = sites.into_iter().max_by_key(|(_, (count, _))| *count);
+            let site_samples = strongest.as_ref().map_or(0, |(_, (count, _))| *count);
+            let site = strongest
                 .filter(|(_, (count, _))| *count >= 2)
                 .map(|(_, (_, index))| {
                     let slice = &inventory.run_slices[index];
@@ -532,6 +625,8 @@ fn cpu_rows(
                 burst_worst,
                 displaced: displaced.get(&tid).copied().unwrap_or(0),
                 site,
+                site_samples,
+                preemptions,
                 trigger,
             });
         }
@@ -652,6 +747,18 @@ fn location(
         .or_else(|| user.first());
     if let Some(symbol) = chosen {
         return Some(clip(symbol, 65));
+    }
+    if let Some(symbol) = site.user.iter().find_map(|&address| {
+        resolved
+            .get(&SymbolRequest {
+                thread_id: site.tid,
+                process_id: site.pid,
+                address,
+            })
+            .and_then(|symbol| symbol.as_deref())
+            .filter(|symbol| symbol.contains("+0x") && !symbol.starts_with("0x"))
+    }) {
+        return Some(clip(&compact_function(symbol), 65));
     }
     let kernel = lookup(&site.kernel, true);
     let chosen = kernel.iter().find(|symbol| {

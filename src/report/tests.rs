@@ -442,50 +442,14 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
     let route = representative_route(pattern).unwrap();
     assert!(route.boundaries.len() > 40);
     assert_eq!(route.visits.len(), 41);
-    assert_eq!(route.visits[0], (1, 10));
-    assert_eq!(route.visits[1], (1, 11));
-    assert_eq!(route.visits[2], (1, 10));
-}
-
-#[test]
-fn long_path_omits_only_small_intermediate_visits() {
-    let pattern = LatencyPattern {
-        total_span_ns: 103,
-        visits: vec![
-            LatencyWork {
-                times: StateTimes {
-                    run_ns: 1,
-                    ..StateTimes::default()
-                },
-                ..LatencyWork::default()
-            },
-            LatencyWork {
-                times: StateTimes {
-                    run_ns: 1,
-                    ..StateTimes::default()
-                },
-                ..LatencyWork::default()
-            },
-            LatencyWork {
-                times: StateTimes {
-                    run_ns: 100,
-                    ..StateTimes::default()
-                },
-                ..LatencyWork::default()
-            },
-            LatencyWork {
-                times: StateTimes {
-                    run_ns: 1,
-                    ..StateTimes::default()
-                },
-                ..LatencyWork::default()
-            },
-        ],
-        ..LatencyPattern::default()
-    };
-
-    assert_eq!(displayed_visits(&pattern, true), [0, 2, 3]);
-    assert_eq!(displayed_visits(&pattern, false), [0, 1, 2, 3]);
+    let threads: Vec<_> = route
+        .visits
+        .iter()
+        .map(|&id| (graph.nodes[id].process_id, graph.nodes[id].thread_id))
+        .collect();
+    assert_eq!(threads[..3], [(1, 10), (1, 11), (1, 10)]);
+    // Every step is retained; only significant steps need expanded stack detail.
+    assert_eq!(expanded_visits(pattern).len(), 1);
 }
 
 #[test]
@@ -570,7 +534,7 @@ fn visit_contributions_split_returns_and_aggregate_across_pool_workers() {
 }
 
 #[test]
-fn repeated_wakes_remain_one_visit_on_the_same_thread() {
+fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
     let threads = [(10, 1), (20, 2), (70, 7)]
         .into_iter()
         .map(|(tid, pid)| {
@@ -614,7 +578,7 @@ fn repeated_wakes_remain_one_visit_on_the_same_thread() {
     let result = latency_candidates(&graph);
     let group = &result.patterns[0];
     assert_eq!(group.total_span_ns, 25);
-    assert_eq!(group.visits.len(), 1);
+    assert_eq!(group.visits.len(), 3);
     assert_eq!(
         group
             .visits
@@ -623,21 +587,94 @@ fn repeated_wakes_remain_one_visit_on_the_same_thread() {
             .sum::<u64>(),
         25
     );
-    assert_eq!(group.visits[0].times.wait_ns, 10);
-    let waits = material_contributors(&group.visits[0], StateKind::Wait);
-    assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].1.total_ns, 10);
-    assert_eq!(waits[0].1.intervals, 2);
     assert_eq!(
-        graph.wake_sites[waits[0].1.wake_site.unwrap()].thread_id,
-        70
+        group
+            .visits
+            .iter()
+            .map(|work| work.times.total_ns())
+            .collect::<Vec<_>>(),
+        [11, 10, 4]
     );
-    // Thread 70 ended the waits, but no request handoff to it was observed.
-    // Its independent history must not add path steps or symbol requests.
+    let route = representative_route(group).unwrap();
+    let wakers: Vec<_> = route
+        .visits
+        .iter()
+        .map(|&node| {
+            assert_eq!(graph.nodes[node].thread_id, 10);
+            let site = graph.thread_wake_site_for_ready(node).unwrap();
+            graph.wake_sites[site].thread_id
+        })
+        .collect();
+    assert_eq!(wakers, [20, 70, 70]);
+    for work in &group.visits[..2] {
+        let waits = material_contributors(work, StateKind::Wait);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].1.total_ns, 5);
+        assert_eq!(waits[0].1.intervals, 1);
+        assert_eq!(
+            graph.wake_sites[waits[0].1.wake_site.unwrap()].thread_id,
+            70
+        );
+    }
+    // Thread 70 appears before each resumed target step, but its unrelated CPU
+    // and wake stacks are not added to this path's times or symbol requests.
     let prepared = prepare_analysis(&inventory, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 2));
     assert!(requests.iter().all(|request| request.address != 1));
+}
+
+#[test]
+#[ignore = "requires PERFSCAN_REPORT_TRACE with a captured recording"]
+fn recorded_report_routes_match_their_timed_steps() {
+    let path = std::env::var_os("PERFSCAN_REPORT_TRACE").expect("PERFSCAN_REPORT_TRACE");
+    let trace = perfscan::Trace::open(std::path::Path::new(&path), 0).unwrap();
+    let mut checked = 0;
+    for process in trace.processes() {
+        if !trace.eligible_processes().contains(&process.process_id) {
+            continue;
+        }
+        let analysis = trace.analyze_target(process.process_id).unwrap();
+        let graph = &analysis.graph;
+        for pattern in latency_candidates(graph).patterns {
+            assert_eq!(
+                pattern
+                    .visits
+                    .iter()
+                    .map(|work| work.times.total_ns())
+                    .sum::<u64>(),
+                pattern.total_span_ns
+            );
+            for route in pattern.routes.values() {
+                assert_eq!(route.visits.len(), pattern.visits.len());
+                for (&id, work) in route.visits.iter().zip(&pattern.visits) {
+                    assert!(
+                        work.contributors
+                            .keys()
+                            .all(|key| { key.process_id == graph.nodes[id].process_id })
+                    );
+                }
+                for boundary in &route.boundaries {
+                    if let BoundaryEvidence::Wake {
+                        kind: BoundaryKind::Wake,
+                        site,
+                    } = *boundary
+                        && graph.wake_sites[site].thread_id
+                            != graph.wake_sites[site].wakee_thread_id
+                    {
+                        assert!(
+                            route
+                                .visits
+                                .iter()
+                                .any(|&id| { graph.thread_wake_site_for_ready(id) == Some(site) })
+                        );
+                    }
+                }
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("Checked timings and waking threads in {checked} report groups");
 }
 
 #[test]
