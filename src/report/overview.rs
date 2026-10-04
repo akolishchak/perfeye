@@ -250,41 +250,26 @@ fn latency_rows(
         let boundary_links = links
             .entry(graph_index)
             .or_insert_with(|| graph_links(graph));
-        let Some(trip) = graph
-            .completed_call_paths()
-            .filter(|trip| {
-                trip.start_ns == finding.start
-                    && trip.response_wake_ns == finding.end
-                    && trip.client_thread_id == finding.caller
-                    && graph.wake_sites[trip.activation_wake_site].wakee_thread_id == finding.worker
-                    && path_key(
-                        graph,
-                        trip.client_process_id,
-                        true,
-                        &path_boundaries(
-                            graph,
-                            boundary_links,
-                            &graph.critical_path(trip),
-                            trip.activation_wake_site,
-                            Some(trip.completion_wake_site),
-                        ),
-                    )
-                    .as_ref()
-                        == Some(&finding.key)
-            })
-            .max_by_key(|trip| graph.critical_path_ns(trip))
-        else {
+        let Some((trip, path, _)) = finding_path(graph, boundary_links, finding) else {
             continue;
         };
-        let path = graph.critical_path(trip);
         let activation = &graph.wake_sites[trip.activation_wake_site];
         let mut times = StateTimes::default();
         let mut by_process: HashMap<(StateKind, i32), u64> = HashMap::new();
+        let mut unlinked_wait = 0;
         for segment in &path {
             let node = &graph.nodes[segment.node];
             times.add(node.kind, segment.duration_ns());
             let entry = by_process.entry((node.kind, node.process_id)).or_default();
             *entry = entry.saturating_add(segment.duration_ns());
+            if node.kind == StateKind::Wait
+                && matches!(
+                    node.wake_reason,
+                    Some(WakeReason::TimedOut | WakeReason::InterruptContext)
+                )
+            {
+                unlinked_wait += segment.duration_ns();
+            }
         }
         let (largest_kind, _) = [
             (StateKind::Run, times.run_ns),
@@ -369,13 +354,27 @@ fn latency_rows(
         });
         rows.push(LatencyRow {
             target_pid: graph.target_pid,
-            path: finding.route.clone(),
+            path: finding
+                .route
+                .iter()
+                .map(|&(pid, tid)| {
+                    format!(
+                        "{}({pid}/{})",
+                        inventory
+                            .threads
+                            .get(&tid)
+                            .map_or("<unknown>", |info| info.process_name.as_str()),
+                        inventory.native_thread_id(tid)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" → "),
             count: finding.count,
             total: finding.total,
             median: finding.median,
             p95: finding.p95,
             worst: finding.worst,
-            unlinked_wait: graph.unlinked_wait_ns(trip),
+            unlinked_wait,
             times: finding.times,
             dominant,
             largest_segment,

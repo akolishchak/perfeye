@@ -29,7 +29,6 @@ const REPORTED_SYMBOL_CHARS: usize = 140;
 const REPORTED_CONTRIBUTOR_COUNT: usize = 3;
 const MATERIAL_CONTRIBUTOR_PERCENT: u64 = 20;
 const MIN_TARGET_CPU_CORE_PERCENT: u64 = 1;
-const MIN_EXPANDED_CANDIDATE_PERCENT: u64 = 10;
 
 const BOLD: &str = "1";
 const DIM: &str = "2";
@@ -105,11 +104,6 @@ struct LatencyPattern {
     spans: Vec<u64>,
     p95_span_ns: u64,
     max_span_ns: u64,
-    automatic_total_ns: u64,
-    automatic_spans: Vec<u64>,
-    automatic_p95_ns: u64,
-    automatic_max_ns: u64,
-    round_trip: bool,
     routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
     visits: Vec<LatencyWork>,
 }
@@ -169,7 +163,6 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
-    automatic: bool,
     latency_only: bool,
 }
 
@@ -226,21 +219,17 @@ pub fn print_analysis(
         format_duration(inventory.duration_ns())
     );
     if !prepared.latency_only {
-        let runs: Vec<_> = graph
+        let (expected_user, user_stacks, kernel_only_stacks) = graph
             .complete_nodes(StateKind::Run)
             .filter(|node| graph.is_target_node(node))
-            .collect();
-        let expected_user = runs.iter().filter(|run| run.user_stack_expected).count();
-        let user_stacks = runs
-            .iter()
-            .filter(|run| run.user_stack_expected && !run.user_stack.is_empty())
-            .count();
-        let kernel_only_stacks = runs
-            .iter()
-            .filter(|run| {
-                run.user_stack_expected && run.user_stack.is_empty() && !run.kernel_stack.is_empty()
-            })
-            .count();
+            .filter(|node| node.user_stack_expected)
+            .fold((0, 0, 0), |(expected, user, kernel), run| {
+                (
+                    expected + 1,
+                    user + usize::from(!run.user_stack.is_empty()),
+                    kernel + usize::from(run.user_stack.is_empty() && !run.kernel_stack.is_empty()),
+                )
+            });
         if graph.ambiguous_root_count() > 0 {
             println!(
                 "{} {} ambiguous episode path(s) excluded",

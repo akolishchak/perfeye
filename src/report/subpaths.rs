@@ -104,7 +104,7 @@ mod tests {
             accumulator.add_graph(&graph);
             accumulator.add_graph(&graph);
         }
-        let findings = accumulator.findings(&Inventory::default(), 3);
+        let findings = accumulator.findings(3);
         assert_eq!(findings.len(), 1);
         assert_eq!((findings[0].count, findings[0].total), (2, 20));
     }
@@ -115,7 +115,7 @@ mod tests {
         for (base, pid, stack) in [(0, 2, 0x101), (100, 2, 0x102), (200, 3, 0x101)] {
             accumulator.add_graph(&graph(base, pid, 20, vec![0x100, stack]));
         }
-        let findings = accumulator.findings(&Inventory::default(), 3);
+        let findings = accumulator.findings(3);
         assert_eq!(findings.len(), 3);
         assert!(findings.iter().all(|finding| finding.count == 1));
     }
@@ -139,7 +139,7 @@ mod tests {
                 ..StateTimes::default()
             },
         });
-        let finding = accumulator.findings(&Inventory::default(), 3).remove(0);
+        let finding = accumulator.findings(3).remove(0);
         assert_eq!(
             (
                 finding.target_pid,
@@ -150,7 +150,7 @@ mod tests {
             (1, 2, 40, 30)
         );
         assert_eq!(finding.caller, 21);
-        assert!(finding.route.contains("2/21"));
+        assert!(finding.route.contains(&(2, 21)));
     }
 }
 
@@ -161,7 +161,7 @@ pub(crate) struct Finding {
     pub(super) end: u64,
     pub(super) caller: u64,
     pub(super) worker: u64,
-    pub(super) route: String,
+    pub(super) route: Vec<(i32, u64)>,
     pub(super) count: usize,
     pub(super) total: u64,
     pub(super) p95: u64,
@@ -212,7 +212,7 @@ impl SubpathAccumulator {
         }
     }
 
-    pub(crate) fn findings(self, inventory: &Inventory, limit: usize) -> Vec<Finding> {
+    pub(crate) fn findings(self, limit: usize) -> Vec<Finding> {
         let mut findings = Vec::new();
         for (key, mut samples) in self.groups {
             // Target graphs are different views of the recording. Keep the
@@ -255,7 +255,9 @@ impl SubpathAccumulator {
                     sample.worker,
                 )
             });
-            let sample = &samples[((samples.len() - 1) * 95).div_ceil(100)];
+            let p95 = ((samples.len() - 1) * 95).div_ceil(100);
+            let route = std::mem::take(&mut samples[p95].route);
+            let sample = &samples[p95];
             findings.push(Finding {
                 key,
                 target_pid: sample.target_pid,
@@ -263,21 +265,7 @@ impl SubpathAccumulator {
                 end: sample.end,
                 caller: sample.caller,
                 worker: sample.worker,
-                route: sample
-                    .route
-                    .iter()
-                    .map(|&(pid, tid)| {
-                        format!(
-                            "{}({pid}/{})",
-                            inventory
-                                .threads
-                                .get(&tid)
-                                .map_or("<unknown>", |info| info.process_name.as_str()),
-                            inventory.native_thread_id(tid),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" → "),
+                route,
                 count: samples.len(),
                 total: samples.iter().map(|sample| sample.times.total_ns()).sum(),
                 p95: sample.times.total_ns(),

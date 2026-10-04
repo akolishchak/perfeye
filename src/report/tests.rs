@@ -40,6 +40,20 @@ fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: RunEnd) -> Ev
     )
 }
 
+fn patterns_from_paths(
+    graph: &GraphBuilder,
+    paths: impl IntoIterator<Item = (Vec<PathSegment>, i32, bool, usize, Option<usize>)>,
+) -> LatencyCandidates {
+    let links = graph_links(graph);
+    let paths = paths
+        .into_iter()
+        .map(|(path, pid, completed, activation, completion)| {
+            let boundaries = path_boundaries(graph, &links, &path, activation, completion);
+            (path, pid, completed, boundaries)
+        });
+    latency_patterns(graph, &links, paths)
+}
+
 #[test]
 fn equal_cpu_competitors_have_stable_order() {
     for ids in [[30, 10, 20], [20, 10, 30]] {
@@ -367,7 +381,7 @@ fn involuntary_preemption_does_not_fragment_path_grouping() {
     for site in &mut graph.wake_sites {
         site.user_stack = vec![0xaaaa, 0xbbbb];
     }
-    let patterns = latency_patterns(
+    let patterns = patterns_from_paths(
         &graph,
         graph.confident_round_trips().map(|trip| {
             (
@@ -652,23 +666,12 @@ fn recorded_summary_and_details_use_the_same_calls() {
                 pattern.max_span_ns
             ),
             (finding.count, finding.total, finding.p95, finding.worst),
-            "summary/detail disagreement for {}",
+            "summary/detail disagreement for {:?}",
             finding.route
         );
         assert_eq!(pattern.routes.len(), 1);
         let route = pattern.routes.keys().next().unwrap();
-        let rendered = route
-            .iter()
-            .map(|&(pid, tid)| {
-                format!(
-                    "{}({pid}/{})",
-                    graph.process_name(pid),
-                    trace.inventory().native_thread_id(tid)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" → ");
-        assert_eq!(rendered, finding.route);
+        assert_eq!(route, &finding.route);
         let BoundaryEvidence::Wake { site, .. } =
             representative_route(pattern).unwrap().boundaries[0]
         else {
@@ -815,7 +818,7 @@ fn different_blocking_stacks_form_different_path_groups() {
         .iter()
         .position(|node| node.thread_id == 11 && node.kind == StateKind::Wait)
         .unwrap();
-    let patterns = latency_patterns(
+    let patterns = patterns_from_paths(
         &graph,
         [
             (
@@ -887,7 +890,7 @@ fn diagnosis_selection_keeps_cumulative_p95_and_max_outliers() {
         },
     ];
 
-    assert_eq!(diagnosis_pattern_indices(&patterns, 3, false), [0, 1, 2]);
+    assert_eq!(diagnosis_pattern_indices(&patterns, 3), [0, 1, 2]);
 }
 
 #[test]
@@ -909,27 +912,45 @@ fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
         },
     ];
 
-    assert_eq!(diagnosis_pattern_indices(&patterns, 2, false), [0, 1]);
+    assert_eq!(diagnosis_pattern_indices(&patterns, 2), [0, 1]);
 }
 
 #[test]
-fn automatic_selection_uses_cpu_for_fallbacks_and_skips_idle_waits() {
-    let patterns = vec![
-        LatencyPattern {
-            total_span_ns: 1_000,
-            automatic_total_ns: 0,
-            ..LatencyPattern::default()
-        },
-        LatencyPattern {
-            total_span_ns: 100,
-            automatic_total_ns: 20,
-            automatic_p95_ns: 20,
-            automatic_max_ns: 20,
-            ..LatencyPattern::default()
-        },
-    ];
-
-    assert_eq!(diagnosis_pattern_indices(&patterns, 3, true), [1]);
+fn automatic_cpu_analysis_skips_latency_and_scheduling() {
+    let mut inventory = Inventory::default();
+    for (tid, pid) in [(10, 1), (20, 2)] {
+        inventory.threads.insert(
+            tid,
+            ThreadInfo {
+                process_id: pid,
+                process_name: "test".into(),
+            },
+        );
+    }
+    let mut graph = GraphBuilder::new(1, "target".into(), &inventory.threads);
+    for event in [
+        switch(1, 10, 20, RunEnd::Blocked),
+        wake(10, 20, 10),
+        switch(12, 20, 10, RunEnd::Blocked),
+        switch(20, 10, 20, RunEnd::Blocked),
+        wake(22, 20, 10),
+    ] {
+        inventory.event(event.clone()).unwrap();
+        if let Some(target) = graph.event(event).unwrap() {
+            graph.stack(
+                &[target],
+                crate::event::StackKind::User,
+                vec![100],
+                crate::event::StackTiming::AtEvent,
+            );
+        }
+    }
+    graph.finalize();
+    assert!(!graph.fallback_bursts.is_empty());
+    let prepared = prepare_automatic_cpu_analysis(&inventory, &graph, 3);
+    assert!(prepared.latency.patterns.is_empty());
+    assert!(prepared.selected_patterns.is_empty());
+    assert!(prepared.scheduling.is_empty());
 }
 
 #[test]
@@ -1146,7 +1167,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     // heading, target role and CPU statistics must not come from that graph.
     let mut accumulator = subpaths::SubpathAccumulator::default();
     accumulator.add_graph(&graph);
-    let finding = accumulator.findings(&inventory, 1).remove(0);
+    let finding = accumulator.findings(1).remove(0);
     graph.target_pid = 3;
     graph.target_name = "unrelated".into();
     let prepared = prepare_latency_finding(&inventory, &graph, &finding);

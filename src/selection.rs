@@ -74,7 +74,7 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
         })?
     };
     let mut analyses = batch.winners;
-    let subpaths = batch.subpaths.findings(scan.inventory(), options.targets);
+    let subpaths = batch.subpaths.findings(options.targets);
     analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
 
     if automatic {
