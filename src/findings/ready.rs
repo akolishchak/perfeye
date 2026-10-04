@@ -1,45 +1,75 @@
 use super::*;
 
 #[derive(Clone, Copy)]
+/// A half-open interval when a thread was runnable but not executing.
+/// Bounds are absolute recording timestamps in nanoseconds.
 pub struct ReadyInterval {
+    /// Inclusive start timestamp.
     pub start_ns: u64,
+    /// Exclusive end timestamp.
     pub end_ns: u64,
+    /// Previous CPU only when READY began with a confirmed preemption.
     pub preempted_on_cpu: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
+/// Thread identity and READY interval to examine for competing CPU activity.
 pub struct ReadyInput {
+    /// Internal identity of the waiting runnable thread.
     pub thread_id: u64,
+    /// Interval being examined.
     pub interval: ReadyInterval,
 }
 
 #[derive(Default)]
+/// Observed CPU activity during READY intervals, not proof of avoidable delay.
+/// Direct displacement and all-CPU-busy observations can overlap and are not additive.
 pub struct ReadyEvidence {
+    /// Idle records were available to identify all-observed-CPUs-busy windows.
     pub idle_events_seen: bool,
+    /// Summed READY nanoseconds with no observed CPU idle; overlapping inputs count separately.
     pub saturated_ready_ns: u64,
+    /// CPU activity of competing threads, keyed by internal thread identity.
     pub threads: HashMap<u64, ReadyThread>,
+    /// Preemption stacks in busy windows, keyed by `(process_id, full_stack_signature)`.
     pub saturated_sites: HashMap<(i32, u64), CompetitorStack>,
 }
 
 #[derive(Default)]
+/// One thread's measured CPU activity during the examined READY intervals.
 pub struct ReadyThread {
+    /// Owning process ID, or zero if unavailable.
     pub process_id: i32,
+    /// CPU nanoseconds immediately after displacing the examined thread,
+    /// clipped to its READY interval. Overlapping inputs may count the same CPU work.
     pub direct_ns: u64,
+    /// Observed immediate displacements attributed to this thread.
     pub direct_preemptions: usize,
+    /// CPU nanoseconds overlapping the union of all-CPU-busy READY windows.
     pub saturated_cpu_ns: u64,
+    /// Full-stack signatures observed after direct displacement.
     pub direct_stacks: HashMap<u64, CompetitorStack>,
 }
 
 #[derive(Default)]
+/// Matching raw preemption stacks of a competing thread or process.
+/// Captures locate observed code, not the duration of that code's execution.
 pub struct CompetitorStack {
+    /// Number of matching full-stack observations.
     pub snapshots: usize,
+    /// Thread context supplying the stored frames.
     pub thread_id: u64,
+    /// Internal identities of all threads contributing matching observations.
     pub thread_ids: HashSet<u64>,
+    /// Representative raw leaf-first kernel frames.
     pub kernel_stack: Vec<u64>,
+    /// Representative raw leaf-first user frames.
     pub user_stack: Vec<u64>,
     first_slice: usize,
 }
 
+/// Reusable CPU and idle-interval index for optional READY analysis.
+/// The source inventory must remain unchanged while this index is used.
 pub struct SchedulingIndex {
     idle_events_seen: bool,
     idle_ranges: Vec<(u64, u64)>,
@@ -48,6 +78,7 @@ pub struct SchedulingIndex {
 }
 
 impl SchedulingIndex {
+    /// Index one inventory's execution slices and merge its CPU idle intervals.
     pub fn new(inventory: &Inventory) -> Self {
         let cpu_count = inventory
             .run_slices
@@ -91,6 +122,9 @@ impl SchedulingIndex {
         segment.ready = Some(Box::new(self.analyze(inventory, &ready_inputs(segment))));
     }
 
+    /// Measure direct displacement and CPU occupancy during the supplied intervals.
+    /// Use the unchanged inventory passed to [`Self::new`]. Without idle records,
+    /// only direct displacement is measured; saturation remains unknown.
     pub fn analyze(&self, inventory: &Inventory, ready_inputs: &[ReadyInput]) -> ReadyEvidence {
         scheduling_analysis_with_index(inventory, ready_inputs, self)
     }
@@ -117,6 +151,8 @@ pub(super) fn scheduling_analysis_with_index(
             })
             .collect::<Vec<_>>()
     };
+    // Keep per-input READY durations, but scan competing CPU work over their union
+    // so overlapping READY intervals do not multiply the same execution slice.
     let occupancy_windows = merge_intervals(saturated_windows.clone());
     let mut analysis = ReadyEvidence {
         idle_events_seen: index.idle_events_seen,

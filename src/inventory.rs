@@ -1,3 +1,9 @@
+//! Recording-wide thread metadata, measured CPU intervals, and wake events.
+//!
+//! Thread keys identify individual lifetimes; [`Inventory::native_thread_id`]
+//! gives the OS ID for display. Interval bounds are nanoseconds on the recording's
+//! clock. Stack addresses are leaf-first observations, not CPU-time attribution.
+
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -6,8 +12,11 @@ use crate::event::{
 };
 
 #[derive(Clone, Debug, Default)]
+/// Process identity recorded for a thread.
 pub struct ThreadInfo {
+    /// OS process ID.
     pub process_id: i32,
+    /// Recorded process name; empty if unavailable.
     pub process_name: String,
 }
 
@@ -18,76 +27,133 @@ struct Running {
 }
 
 #[derive(Clone, Debug)]
+/// CPU execution between an observed switch-in and switch-out.
+/// Stacks describe the switch-out, not every instruction executed in the interval.
 pub struct RunSlice {
+    /// Internal thread identity.
     pub thread_id: u64,
+    /// Logical CPU used by the thread.
     pub cpu_id: u32,
+    /// Inclusive start timestamp.
     pub start_ns: u64,
+    /// Exclusive end timestamp.
     pub end_ns: u64,
+    /// The matching outgoing thread was involuntarily displaced while runnable.
     pub preempted: bool,
+    /// The thread could not run again until it was woken.
     pub blocked: bool,
+    /// Raw kernel addresses at switch-out; empty if not captured.
     pub kernel_stack: Vec<u64>,
+    /// Raw user addresses associated with switch-out; empty if not captured.
     pub user_stack: Vec<u64>,
+    /// Capture timing of the user stack, when available.
     pub user_stack_timing: Option<StackTiming>,
 }
 
 #[derive(Clone, Debug)]
+/// A recorded wake and its stack context. Use [`Inventory::wake_stacks`] for frames.
 pub struct WakeRecord {
+    /// Timestamp at which the recipient was made runnable.
     pub timestamp_ns: u64,
+    /// Internal identity of the recipient.
     pub wakee_thread_id: u64,
+    /// Internal identity of the thread causing the wake, if known.
     pub waker_thread_id: Option<u64>,
+    /// Thread context used to interpret captured addresses; may not be the waker.
     pub stack_thread_id: u64,
+    /// Process owning the captured stack context.
     pub stack_process_id: i32,
+    /// Recorded wake reason, if available.
     pub reason: Option<WakeReason>,
     pub(crate) kernel_stack: Option<usize>,
     pub(crate) user_stack: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Destination for a stack capture delivered to an [`Inventory`].
 pub enum StackTarget {
+    /// Index into [`Inventory::run_slices`].
     Run(usize),
+    /// Index into [`Inventory::wakes`].
     Wake(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
+/// A half-open interval on one logical CPU, with bounds in nanoseconds.
 pub struct CpuInterval {
+    /// Logical CPU index.
     pub cpu_id: u32,
+    /// Inclusive start timestamp.
     pub start_ns: u64,
+    /// Exclusive end timestamp.
     pub end_ns: u64,
 }
 
 #[derive(Clone, Debug)]
+/// Process CPU totals from complete recorded execution intervals.
 pub struct ProcessSummary {
+    /// OS process ID.
     pub process_id: i32,
+    /// Recorded name, or `<unknown>` if unavailable.
     pub process_name: String,
+    /// CPU nanoseconds summed across threads and CPUs, not elapsed wall time.
     pub cpu_ns: u64,
+    /// Number of complete execution intervals measured.
     pub run_slices: u64,
+    /// Number of distinct thread lifetimes with measured CPU time.
     pub threads: usize,
 }
 
 #[derive(Default)]
+/// Collects recording-wide measurements by implementing [`EventConsumer`].
+/// Incomplete CPU intervals are excluded; quality counters retain full-file coverage
+/// even when [`Self::retain_from`] selects a smaller analysis window.
 pub struct Inventory {
+    /// Number of normalized events received.
     pub raw_events: u64,
+    /// First event timestamp, or the selected window's start after clipping.
     pub first_timestamp_ns: Option<u64>,
+    /// Greatest recorded event timestamp; zero for an empty recording.
     pub last_timestamp_ns: u64,
+    /// Events with timestamps earlier than the greatest timestamp already received.
     pub timestamp_regressions: u64,
+    /// Lost-event markers.
     pub loss_markers: u64,
+    /// Reader-reported out-of-order markers.
     pub retrograde_markers: u64,
+    /// Reader-reported out-of-range time markers.
     pub past_event_markers: u64,
+    /// Stack-capture error markers.
     pub stack_errors: u64,
+    /// All context-switch records, including self-switches.
     pub switch_events: u64,
+    /// Switch records naming the same outgoing and incoming thread.
     pub self_switch_events: u64,
+    /// Recorded kernel-stack headers.
     pub kernel_stack_headers: u64,
+    /// Recorded user-stack headers.
     pub user_stack_headers: u64,
+    /// Explicit pre-switch blocking announcements.
     pub block_events: u64,
+    /// Recorded wake events.
     pub runnable_events: u64,
+    /// CPU idle-entry and idle-exit records.
     pub idle_events: u64,
+    /// Complete CPU intervals, appended in switch-out order.
     pub run_slices: Vec<RunSlice>,
+    /// Wake records in event order.
     pub wakes: Vec<WakeRecord>,
+    /// Idle intervals with both entry and exit recorded.
     pub idle_intervals: Vec<CpuInterval>,
+    /// Switch-outs whose outgoing thread differs from the CPU's tracked thread.
     pub switch_continuity_mismatches: u64,
+    /// Dispatch records inconsistent with the preceding switch-in.
     pub dispatch_target_mismatches: u64,
+    /// Switch-outs lacking a recorded switch-in, so CPU duration is unknown.
     pub prefix_switches: u64,
+    /// Internal thread identity to recorded process metadata.
     pub threads: HashMap<u64, ThreadInfo>,
+    /// Recorded thread names, indexed by internal thread identity.
     pub thread_names: HashMap<u64, String>,
     native_thread_ids: HashMap<u64, u64>,
     cpu_work_by_thread: HashMap<u64, u64>,
@@ -101,6 +167,8 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Return the OS thread ID for display, or `thread_id` if no remapping was recorded.
+    /// Reused OS IDs can correspond to several distinct internal identities.
     pub fn native_thread_id(&self, thread_id: u64) -> u64 {
         self.native_thread_ids
             .get(&thread_id)
@@ -112,6 +180,7 @@ impl Inventory {
         let mut hasher = DefaultHasher::new();
         frames.hash(&mut hasher);
         let hash = hasher.finish();
+        // Equal hashes only narrow the search; compare all frames before sharing storage.
         if let Some(stack) = self
             .wake_stack_ids
             .get(&hash)
@@ -127,14 +196,17 @@ impl Inventory {
         stack
     }
 
+    /// Return the kernel and user frames for an index into [`Self::wakes`].
+    /// Missing captures are empty slices; an invalid index panics.
     pub fn wake_stacks(&self, wake: usize) -> (&[u64], &[u64]) {
         let wake = &self.wakes[wake];
         let stack = |id: Option<usize>| id.map_or(&[][..], |id| self.wake_stacks[id].as_slice());
         (stack(wake.kernel_stack), stack(wake.user_stack))
     }
 
-    /// Repeated blocking at the same stack does not by itself connect the
-    /// work on either side of a different thread's wake.
+    /// Return `(thread_id, wait_start_ns)` for repeated blocking at the same full stack.
+    /// Matches are within one thread; user frames are preferred, otherwise kernel frames.
+    /// The graph uses these sites to recognize waits that may separate independent jobs.
     pub fn recurring_waits(&self) -> HashSet<(u64, u64)> {
         fn stack(slice: &RunSlice) -> (bool, &[u64]) {
             if slice.user_stack.is_empty() {
@@ -166,7 +238,8 @@ impl Inventory {
             .collect()
     }
 
-    /// Clip measured CPU and idle intervals to a selected analysis window.
+    /// Keep wakes and measured intervals at or after the absolute timestamp `start_ns`.
+    /// Intervals crossing the start are clipped rather than discarded.
     /// Keep full-file metadata and integrity findings, including earlier loss.
     pub fn retain_from(&mut self, start_ns: u64) {
         self.first_timestamp_ns = Some(start_ns);
@@ -192,6 +265,7 @@ impl Inventory {
         }
     }
 
+    /// Processes with measured CPU, sorted by decreasing CPU time, then increasing PID.
     pub fn process_summaries(&self) -> Vec<ProcessSummary> {
         #[derive(Default)]
         struct Aggregate {
@@ -233,12 +307,15 @@ impl Inventory {
         summaries
     }
 
+    /// Time from the first retained timestamp to the last event; zero when empty.
     pub fn duration_ns(&self) -> u64 {
         self.first_timestamp_ns
             .map(|first| self.last_timestamp_ns.saturating_sub(first))
             .unwrap_or(0)
     }
 
+    /// Return idle intervals in timestamp order, ending still-open intervals at the
+    /// last event. That final bound is the recording's end, not a recorded idle exit.
     pub fn complete_idle_intervals(&self) -> Vec<CpuInterval> {
         let mut intervals = self.idle_intervals.clone();
         intervals.extend(

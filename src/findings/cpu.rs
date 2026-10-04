@@ -3,27 +3,37 @@ use super::*;
 #[derive(Default)]
 /// Measured target CPU work and raw preemption observations for one thread.
 pub struct CpuThreadWork {
+    /// CPU nanoseconds in complete target RUN states.
     pub cpu_ns: u64,
+    /// Recorded preemptions, including those without captured stacks.
     pub preemptions: usize,
+    /// Internal thread identity.
     pub thread_id: u64,
+    /// Owning process ID.
     pub process_id: i32,
+    /// Full-stack signatures mapped to captured preemption observations.
     pub raw_sites: HashMap<u64, CpuSample>,
 }
 
 #[derive(Default)]
 /// A preemption stack observation. `node` indexes the supplied graph.
 pub struct CpuSample {
+    /// Number of matching full-stack captures.
     pub observations: usize,
+    /// RUN node supplying representative frames.
     pub node: usize,
 }
 
 #[derive(Default)]
 /// Complete measured target CPU usage, without report thresholds or thread limits.
 pub struct CpuFindings {
+    /// Summed measured CPU nanoseconds across target threads.
     pub total_ns: u64,
+    /// All measured target threads, ordered by decreasing CPU time, then thread ID.
     pub threads: Vec<CpuThreadWork>,
 }
 
+/// Most frequent full stack captured at least twice; ties prefer the earlier graph node.
 pub fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSample> {
     thread
         .raw_sites
@@ -32,6 +42,8 @@ pub fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSample> {
         .max_by_key(|site| (site.observations, std::cmp::Reverse(site.node)))
 }
 
+/// Prefer a repeated stack; otherwise use the captured stack from the longest RUN.
+/// `graph` must be the graph used to compute `thread`.
 pub fn observed_cpu_site<'a>(
     thread: &'a CpuThreadWork,
     graph: &GraphBuilder,
@@ -79,22 +91,32 @@ pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
 
 /// Per-thread measurements in nanoseconds; stack indices refer to inventory.run_slices.
 pub struct ThreadCpuUsage {
+    /// Owning process ID.
     pub process_id: i32,
+    /// Internal thread identity.
     pub thread_id: u64,
+    /// Measured CPU nanoseconds across all complete execution intervals.
     pub cpu: u64,
+    /// 95th percentile of CPU work accumulated up to each blocking switch.
     pub burst_p95: u64,
+    /// Largest such CPU burst; work with no ending block is excluded.
     pub burst_worst: u64,
+    /// CPU time this thread used immediately after displacing runnable threads,
+    /// clipped when each displaced thread resumed. Summed across those observations.
     pub displaced: u64,
     /// Strongest recorded preemption stack, including single or unresolved observations.
     pub sample_slice: Option<usize>,
+    /// Number of captures matching the selected full preemption stack.
     pub site_samples: usize,
+    /// All recorded preemptions of this thread, including missing stacks.
     pub preemptions: usize,
     /// Observed waker for at least two bursts accounting for at least half the thread's CPU.
     pub trigger: Option<u64>,
 }
 
 /// Compute CPU bursts, observed displacement, and wake triggers for the requested processes.
-/// Use usize::MAX to include every thread. Durations are nanoseconds.
+/// `max_threads` limits each process separately; use `usize::MAX` for all threads.
+/// Results follow `pids` order, with threads ranked by CPU time within each process.
 pub fn thread_cpu_usage(
     inventory: &Inventory,
     pids: &[i32],
@@ -114,6 +136,8 @@ pub fn thread_cpu_usage(
         }
     }
     let mut displaced: HashMap<u64, u64> = HashMap::new();
+    // Credit only the immediate successor on the same CPU, until the victim
+    // runs again. This measures observed displacement, not all later competition.
     for (index, victim) in inventory.run_slices.iter().enumerate() {
         let Some(resume) = next_start[index].filter(|_| victim.preempted) else {
             continue;
@@ -197,6 +221,8 @@ pub fn thread_cpu_usage(
                         }) {
                             wake_cursor += 1;
                         }
+                        // A single recorded wake between blocking and running
+                        // identifies a trigger; several wakes leave it undecided.
                         if wake_cursor == first_wake + 1
                             && let Some(waker) = thread_wakes[first_wake].waker_thread_id
                         {

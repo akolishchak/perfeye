@@ -48,8 +48,9 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
     latency
 }
 
-// Select the same p95 occurrence for the overview and its detailed route.
-// Reconstruct each matching candidate once, retaining the fullest target view.
+/// Reconstruct the p95 occurrence identified by a collected finding.
+/// `graph` must match `finding.target_pid`, and `links` must index that graph.
+/// Returns the completed call, its timed states, and its ordered wake/block evidence.
 pub fn finding_path<'a>(
     graph: &'a GraphBuilder,
     links: &GraphLinks,
@@ -204,6 +205,8 @@ pub(super) fn path_key(
     returns_to_source: bool,
     evidence: &[BoundaryEvidence],
 ) -> Option<PathKey> {
+    // Every boundary needs a captured stack. A missing capture cannot serve as
+    // a common grouping key for otherwise unrelated calls.
     Some(PathKey {
         source_process_id,
         returns_to_source,
@@ -290,6 +293,8 @@ pub(super) fn starts_new_visit(
 ) -> bool {
     let previous = &graph.nodes[previous.node];
     let next = &graph.nodes[next.node];
+    // A wake from B back to A starts another visit to A even if the timed states
+    // happen to omit B. The route still records B as the waking thread.
     previous.thread_id != next.thread_id
         || (next.kind == StateKind::Ready
             && graph
@@ -309,6 +314,7 @@ pub(super) fn path_visit_nodes(graph: &GraphBuilder, path: &[PathSegment]) -> Ve
     visits
 }
 
+/// Index preceding and following states of each thread, excluding wake edges.
 pub fn graph_links(graph: &GraphBuilder) -> GraphLinks {
     let mut links = GraphLinks {
         previous: vec![None; graph.nodes.len()],
@@ -447,6 +453,8 @@ pub(super) fn add_contributor(
     }
 }
 
+/// Find the preceding RUN containing a WAIT node's blocking stack.
+/// `wait_node` and `links` must belong to `graph`; the caller supplies a WAIT node.
 pub fn blocking_run(graph: &GraphBuilder, links: &GraphLinks, wait_node: usize) -> Option<usize> {
     links
         .previous
@@ -468,6 +476,7 @@ pub(super) fn wait_wake_site(
     graph.wake_site_for_ready(resumed)
 }
 
+/// Extract each contributing READY interval and its internal thread identity.
 pub fn ready_inputs(pattern: &LatencySegment) -> Vec<ReadyInput> {
     pattern
         .contributors
@@ -487,6 +496,8 @@ pub fn ready_inputs(pattern: &LatencySegment) -> Vec<ReadyInput> {
         .collect()
 }
 
+/// Select the most frequent full preemption stack for one thread in a visit.
+/// Counts include missing captures; stack selection includes single observations.
 pub fn preemption_assessment(
     pattern: &LatencySegment,
     process_id: i32,

@@ -1,3 +1,6 @@
+//! Identify repeated receive waits, then delimit jobs and their delegated replies.
+//! All matches use recorded thread identities, timestamps, and raw stack addresses.
+
 use crate::event::WakeReason;
 use crate::inventory::{Inventory, RunSlice};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +28,8 @@ fn wait_stack(slice: &RunSlice) -> (bool, &[u64]) {
 
 impl Workers {
     pub fn discover(inventory: &Inventory) -> Self {
+        // First identify receive loops from repeated blocking stacks and recorded
+        // replies. A repeated wait alone could be a client waiting on a service.
         let mut blocked = HashMap::<u64, Vec<&RunSlice>>::new();
         let mut incoming = HashMap::<u64, Vec<usize>>::new();
         let mut outgoing = HashMap::<u64, Vec<usize>>::new();
@@ -254,6 +259,8 @@ impl Workers {
         let mut active = HashMap::<u64, usize>::new();
         let mut waiting = HashSet::new();
         let mut slices = inventory.run_slices.iter().peekable();
+        // Replay the known receive sites in time order. Keep ordinary waits inside
+        // a job, but end that job when its thread returns to receiving new work.
         for wake in &inventory.wakes {
             while slices
                 .peek()
@@ -339,6 +346,8 @@ impl Workers {
                 }
             }
         }
+        // Save only demonstrated delegated returns. They let the graph distinguish
+        // an early dispatcher acknowledgement from the worker's final reply.
         workers.returns = activations
             .iter()
             .enumerate()

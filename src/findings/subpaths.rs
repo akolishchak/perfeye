@@ -172,16 +172,27 @@ mod tests {
 /// `target_pid` identifies the graph supplying this view, not necessarily the first recipient.
 pub struct LatencyFinding {
     pub(crate) key: PathKey,
+    /// Target graph to use when reconstructing this finding's detailed evidence.
     pub target_pid: i32,
+    /// Activation timestamp of the p95 occurrence.
     pub start: u64,
+    /// Reply-wake timestamp of the p95 occurrence.
     pub end: u64,
+    /// Internal identity of the p95 occurrence's starting thread.
     pub caller: u64,
+    /// Internal identity of its first recipient, which need not be a worker thread.
     pub worker: u64,
+    /// Full ordered `(process_id, internal_thread_id)` route of the p95 occurrence.
     pub route: Vec<(i32, u64)>,
+    /// Distinct occurrences in the selected target view.
     pub count: usize,
+    /// Summed CPU + READY + WAIT path time over those occurrences.
     pub total: u64,
+    /// 95th percentile of accumulated path times, not reply timestamp minus activation.
     pub p95: u64,
+    /// Median accumulated path time; averages the middle pair for an even count.
     pub median: u64,
+    /// Longest accumulated path time in the group.
     pub worst: u64,
     /// CPU/READY/WAIT of the same p95 occurrence described by route, start and end.
     pub times: StateTimes,
@@ -194,6 +205,8 @@ pub struct LatencyCollector {
 }
 
 impl LatencyCollector {
+    /// Collect completed calls using full wake/block stacks and process identities.
+    /// Calls missing a boundary stack are skipped; duplicate views are removed by [`Self::findings`].
     pub fn add_graph(&mut self, graph: &GraphBuilder) {
         let links = graph_links(graph);
         for trip in graph.completed_call_paths() {
@@ -224,12 +237,16 @@ impl LatencyCollector {
         }
     }
 
+    /// Combine collectors from the same recording, deferring duplicate removal until ranking.
     pub fn merge(&mut self, other: Self) {
         for (key, samples) in other.groups {
             self.groups.entry(key).or_default().extend(samples);
         }
     }
 
+    /// Keep each group's fullest target view, remove duplicate occurrences, and return
+    /// up to `limit` groups ranked by summed path time. Nested groups can overlap,
+    /// so totals across findings must not be added together.
     pub fn findings(self, limit: usize) -> Vec<LatencyFinding> {
         let mut findings = Vec::new();
         for (key, mut samples) in self.groups {

@@ -10,8 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// A prepared recording. Multiple target processes can be analyzed without
-/// reopening or reinventorying the trace.
+/// A recording whose events and metadata can be reused to analyze several processes.
 pub struct Trace {
     prepared: PreparedTrace,
     inventory: Inventory,
@@ -22,27 +21,39 @@ pub struct Trace {
     start_ns: u64,
 }
 
-/// Aggregate measurements for one target. Round-trip impact is the largest
-/// total from a single completed caller/target route.
+/// Measurements for one target's outer requests. A round trip ends with a reply
+/// waking its starting thread; a fallback ends at a blocking boundary without a reply.
+/// Path time is accumulated CPU + READY + WAIT along the longest saved linked
+/// sequence. Separate requests can overlap, so summed time is not wall time.
 pub struct AnalysisSummary {
+    /// Target identity and measured CPU usage in the selected window.
     pub process: ProcessSummary,
+    /// Outer round trips and fallback bursts with a saved sequence of timed states.
     pub episodes: usize,
+    /// Sum of those episodes' longest saved path times, in nanoseconds.
     pub latency_ns: u64,
+    /// Longest individual saved path time, in nanoseconds.
     pub worst_ns: u64,
+    /// Completed outer round trips with a saved path.
     pub round_trips: usize,
+    /// Largest summed path time among completed calls with the same ordered thread route.
     pub round_trip_ns: u64,
+    /// Longest individual completed round-trip path time, in nanoseconds.
     pub worst_round_trip_ns: u64,
 }
 
 /// Measurements and reconstructed scheduler graph for one process.
 pub struct TargetAnalysis {
+    /// Aggregate measurements before grouping or report thresholds.
     pub summary: AnalysisSummary,
+    /// Target states, linked dependencies, stacks, and completed paths.
     pub graph: GraphBuilder,
 }
 
 impl Trace {
-    /// Read a recording and select an optional analysis start offset from its
-    /// first event. No output is written; failures are returned.
+    /// Read a recording, starting analysis `from_ns` nanoseconds after its first event.
+    /// Zero selects the whole recording. Returns an error for an unreadable trace
+    /// or an offset at or beyond its end; no symbols are resolved.
     pub fn open(path: &Path, from_ns: u64) -> Result<Self, String> {
         if !path.is_file() {
             return Err(format!("trace file does not exist: {}", path.display()));
@@ -73,14 +84,17 @@ impl Trace {
         })
     }
 
+    /// Recorded CPU slices, wakes, metadata, and integrity counters for the window.
     pub fn inventory(&self) -> &Inventory {
         &self.inventory
     }
 
+    /// Reusable full recording for event replay or explicit symbol resolution.
     pub fn prepared_trace(&self) -> &PreparedTrace {
         &self.prepared
     }
 
+    /// Processes with measured CPU, ordered by descending CPU time, then PID.
     pub fn processes(&self) -> &[ProcessSummary] {
         &self.processes
     }
@@ -91,13 +105,17 @@ impl Trace {
         &self.eligible
     }
 
-    /// Reconstruct one process. Selection and ranking belong to the caller.
+    /// Reconstruct one process and other threads connected by recorded wakes in the window.
+    /// Returns an error if `pid` has no complete RUN slices or replay fails.
+    /// Selection and ranking belong to the caller; symbols remain unresolved.
     pub fn analyze_target(&self, pid: i32) -> Result<TargetAnalysis, String> {
         let target = self
             .processes
             .iter()
             .find(|process| process.process_id == pid)
             .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"))?;
+        // Worker boundaries depend on the recording, not the chosen target.
+        // Discover them once and share them across target replays.
         let recurring_waits = self
             .recurring_waits
             .get_or_init(|| Arc::new(self.inventory.recurring_waits()));

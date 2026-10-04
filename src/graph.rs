@@ -1,3 +1,11 @@
+//! Thread states and recorded wake links for one target process and its dependencies.
+//!
+//! RUN means executing, READY means able to run but waiting for CPU time, and
+//! WAIT means unable to run until woken. Times use the recording's clock in
+//! nanoseconds; thread IDs identify lifetimes rather than reusable OS IDs.
+//! A critical path is the linked sequence with the greatest accumulated state time
+//! for a request. Separate requests retain separate histories when they share a thread.
+
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
@@ -8,13 +16,18 @@ use crate::event::{
 use crate::inventory::ThreadInfo;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Whether a thread is executing, waiting for CPU time, or waiting to be woken.
 pub enum StateKind {
+    /// Executing on a CPU.
     Run,
+    /// Runnable but not executing.
     Ready,
+    /// Blocked until a wake makes it runnable.
     Wait,
 }
 
 impl StateKind {
+    /// Uppercase state name: `RUN`, `READY`, or `WAIT`.
     pub fn label(self) -> &'static str {
         match self {
             Self::Run => "RUN",
@@ -25,29 +38,46 @@ impl StateKind {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Relationship between two recorded thread states.
 pub enum EdgeKind {
+    /// Consecutive states of the same thread.
     Continuation,
+    /// A recorded wake, indexed into [`GraphBuilder::wake_sites`].
     Wake(usize),
 }
 
 #[derive(Clone, Debug)]
+/// A directed link between indices in [`GraphBuilder::nodes`].
 pub struct Edge {
+    /// Source node index.
     pub from: usize,
+    /// Destination node index.
     pub to: usize,
+    /// Timestamp of the transition or wake.
     pub at_ns: u64,
+    /// Same-thread transition or recorded wake.
     pub kind: EdgeKind,
 }
 
 #[derive(Clone, Debug)]
+/// Stack context and recipient of a wake relevant to this graph.
 pub struct WakeSite {
     /// Identity of the recorded context, also used for symbol lookup.
     pub thread_id: u64,
+    /// Process owning the recorded stack context.
     pub process_id: i32,
+    /// True when `thread_id` identifies the thread that caused the wake.
+    /// False for a recording context with no identified waking thread.
     pub has_waker: bool,
+    /// Internal identity of the thread made runnable.
     pub wakee_thread_id: u64,
+    /// Process owning the recipient.
     pub wakee_process_id: i32,
+    /// Raw leaf-first kernel frames; empty if unavailable.
     pub kernel_stack: Vec<u64>,
+    /// Raw leaf-first user frames; retained only for an identified waking thread.
     pub user_stack: Vec<u64>,
+    /// Capture timing of the user frames, if available.
     pub user_stack_timing: Option<StackTiming>,
 }
 
@@ -73,24 +103,40 @@ struct PathInfo {
 }
 
 #[derive(Clone, Debug)]
+/// One uninterrupted scheduler state of a thread.
+/// Stacks belong to RUN switch-outs; WAIT stacks are found on the preceding RUN.
 pub struct Node {
+    /// Index in [`GraphBuilder::nodes`].
     pub id: usize,
+    /// Internal thread identity.
     pub thread_id: u64,
+    /// Owning process, or a negative value if unknown.
     pub process_id: i32,
+    /// Scheduler state during this interval.
     pub kind: StateKind,
+    /// Start timestamp.
     pub start_ns: u64,
+    /// End timestamp, or `None` if the state has not ended in the recording.
     pub end_ns: Option<u64>,
+    /// Logical CPU for RUN states, otherwise `None`.
     pub cpu_id: Option<u32>,
+    /// Raw leaf-first kernel frames associated with this state's switch-out.
     pub kernel_stack: Vec<u64>,
+    /// Raw leaf-first user frames associated with this state's switch-out.
     pub user_stack: Vec<u64>,
+    /// Capture timing of the user frames, if available.
     pub user_stack_timing: Option<StackTiming>,
+    /// A user capture was expected, even if no frames arrived.
     pub user_stack_expected: bool,
+    /// Why a RUN state ended; absent for other states or an unfinished RUN.
     pub run_end: Option<RunEnd>,
+    /// Recorded cause of the wake ending a WAIT, if available.
     pub wake_reason: Option<WakeReason>,
     paths: Vec<PathInfo>,
 }
 
 impl Node {
+    /// State duration, or `None` if its end was not recorded.
     pub fn duration_ns(&self) -> Option<u64> {
         self.end_ns.map(|end| end.saturating_sub(self.start_ns))
     }
@@ -140,26 +186,39 @@ struct ClientRoot {
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
+/// A linked call ending when a reply wakes its starting thread.
+/// Stored timestamps measure wall time; [`GraphBuilder::critical_path_ns`]
+/// measures the accumulated state time of the selected linked sequence.
 pub struct RoundTrip {
+    /// Timestamp of the wake starting the call.
     pub start_ns: u64,
+    /// Timestamp of the reply waking the caller.
     pub response_wake_ns: u64,
+    /// Timestamp when the caller next ran, if observed.
     pub client_run_ns: Option<u64>,
+    /// Internal identity of the starting thread.
     pub client_thread_id: u64,
+    /// Process owning the starting thread.
     pub client_process_id: i32,
+    /// The saved history was marked ambiguous during reconstruction.
     pub ambiguous: bool,
     /// The recorded wake history stays within the call's worker jobs.
     pub request_scoped: bool,
+    /// Index of the starting wake in [`GraphBuilder::wake_sites`].
     pub activation_wake_site: usize,
+    /// Index of the reply wake in [`GraphBuilder::wake_sites`].
     pub completion_wake_site: usize,
     terminal: Option<PathEnd>,
 }
 
 #[allow(dead_code)]
 impl RoundTrip {
+    /// Elapsed nanoseconds from activation to reply wake, unlike the timestamp field.
     pub fn response_wake_ns(&self) -> u64 {
         self.response_wake_ns.saturating_sub(self.start_ns)
     }
 
+    /// Elapsed nanoseconds until the caller ran again, including its post-reply READY time.
     pub fn client_resume_ns(&self) -> Option<u64> {
         self.client_run_ns
             .map(|at_ns| at_ns.saturating_sub(self.start_ns))
@@ -168,58 +227,99 @@ impl RoundTrip {
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
+/// Target activity without a confirmed reply, ending at its saved blocking boundary.
 pub struct FallbackBurst {
+    /// Timestamp of the wake starting the activity.
     pub start_ns: u64,
+    /// Timestamp of the saved end boundary.
     pub end_ns: u64,
+    /// Internal identity of the thread starting the activity.
     pub client_thread_id: u64,
+    /// Process owning that starting thread.
     pub client_process_id: i32,
+    /// The saved history was marked ambiguous during reconstruction.
     pub ambiguous: bool,
+    /// Index of the starting wake in [`GraphBuilder::wake_sites`].
     pub activation_wake_site: usize,
     terminal: Option<PathEnd>,
 }
 
 #[allow(dead_code)]
 impl FallbackBurst {
+    /// Wall time between activation and the saved end boundary, in nanoseconds.
     pub fn elapsed_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
     }
 }
 
 #[derive(Default, Clone, Debug)]
+/// Recording-quality counters and unusual transitions encountered while building the graph.
+/// Counts describe observed records, not inferred performance problems.
 pub struct GraphIntegrity {
+    /// Lost-event markers received.
     pub loss_markers: u64,
+    /// Reader-reported out-of-order markers.
     pub retrograde_markers: u64,
+    /// Reader-reported out-of-range time markers.
     pub past_event_markers: u64,
+    /// Stack-capture error markers.
     pub stack_errors: u64,
+    /// Non-self switch-outs of target threads.
     pub target_switches: u64,
+    /// Target switch records with identical outgoing and incoming threads.
     pub target_self_switches: u64,
+    /// Kernel-stack headers matched to target RUN nodes.
     pub target_kernel_headers: u64,
+    /// User-stack headers matched to target RUN nodes.
     pub target_user_headers: u64,
+    /// Unmatched kernel-stack headers for target threads.
     pub orphan_kernel_headers: u64,
+    /// Unmatched user-stack headers for target threads.
     pub orphan_user_headers: u64,
+    /// New captures replacing unfinished stack blocks.
     pub replaced_stack_blocks: u64,
+    /// Stack blocks ending before all frames arrived.
     pub incomplete_stack_blocks: u64,
+    /// Repeated state endings or transitions inconsistent with the tracked state.
     pub unexpected_state_transitions: u64,
+    /// Wakes received while a tracked thread was already READY.
     pub duplicate_runnable_events: u64,
+    /// Wakes received while a tracked thread was already RUN.
     pub runnable_while_running: u64,
+    /// Kernel-stack handoff switches involving a tracked thread.
     pub target_stack_handoff_switches: u64,
+    /// Target wakes explicitly marked as timeout expiration.
     pub target_timer_expirations: u64,
+    /// Tracked wakes between different processes, including completed client returns.
     pub cross_process_wakes: u64,
+    /// Attempts to start a request with an unknown or ineligible caller process.
     pub unattributed_target_activations: u64,
+    /// Possible replies whose caller had no open waiting request.
     pub unconfirmed_client_returns: u64,
+    /// Meetings of separate request histories, which remain separate candidates.
     pub root_merges: u64,
+    /// Switch-outs of tracked threads whose prior state was not RUN.
     pub switch_out_not_running: u64,
+    /// Switch-ins without a preceding READY state for the tracked thread.
     pub implicit_ready_switches: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Destination for a stack capture delivered to a [`GraphBuilder`].
 pub enum StackTarget {
+    /// RUN node index in [`GraphBuilder::nodes`].
     Run(usize),
+    /// Wake index in [`GraphBuilder::wake_sites`].
     Wake(usize),
 }
 
+/// Builds target states and request paths from ordered events via [`EventConsumer`].
+/// Prefer [`crate::Trace::analyze_target`] for analysis with automatically discovered
+/// worker-job boundaries. Node and wake indices belong only to this graph.
 pub struct GraphBuilder {
+    /// Process selected for analysis.
     pub target_pid: i32,
+    /// Recorded target name.
     pub target_name: String,
     target_threads: HashSet<u64>,
     thread_process: HashMap<u64, i32>,
@@ -230,13 +330,20 @@ pub struct GraphBuilder {
     roots: Vec<ClientRoot>,
     open_root_by_client: HashMap<u64, Vec<usize>>,
     pending_client_resumes: HashMap<u64, Vec<usize>>,
+    /// Recorded thread-state intervals, indexed by [`Node::id`].
     pub nodes: Vec<Node>,
+    /// Same-thread transitions and recorded wake links.
     pub edges: Vec<Edge>,
+    /// Stack contexts for relevant wakes.
     pub wake_sites: Vec<WakeSite>,
     wake_site_by_ready: HashMap<usize, usize>,
+    /// Completed outer calls started by another process waking the target.
     pub round_trips: Vec<RoundTrip>,
+    /// Nested, target-initiated, and provisional local returns.
     pub call_paths: Vec<RoundTrip>,
+    /// Activity ended at a blocking boundary without a confirmed reply.
     pub fallback_bursts: Vec<FallbackBurst>,
+    /// Recording quality and transition counters.
     pub integrity: GraphIntegrity,
     active_by_thread: HashMap<u64, usize>,
     pending_block: HashSet<u64>,
@@ -249,16 +356,25 @@ pub struct GraphBuilder {
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
     target_exited: bool,
+    /// Additional wait markers for target threads.
     pub target_wait_events: u64,
+    /// Explicit blocking announcements for target threads.
     pub target_block_events: u64,
+    /// Wake events naming a target thread as recipient.
     pub target_runnable_events: u64,
+    /// Outer requests started for the target.
     pub client_roots: u64,
+    /// Wake edges connecting threads of the same process.
     pub internal_wakes: u64,
+    /// Greatest event timestamp accepted before target termination.
     pub last_timestamp_ns: u64,
 }
 
 #[allow(dead_code)]
 impl GraphBuilder {
+    /// Create a low-level event consumer using known thread-to-process identities.
+    /// Feed ordered events, then call [`Self::finalize`]. Worker discovery is provided
+    /// by [`crate::Trace::analyze_target`], rather than this constructor.
     pub fn new(target_pid: i32, target_name: String, threads: &HashMap<u64, ThreadInfo>) -> Self {
         let target_threads = threads
             .iter()
@@ -313,6 +429,8 @@ impl GraphBuilder {
         }
     }
 
+    /// Supply repeated blocking sites as `(internal_thread_id, wait_start_ns)`.
+    /// Obtain these from [`crate::inventory::Inventory::recurring_waits`].
     pub fn with_recurring_waits(mut self, waits: Arc<HashSet<(u64, u64)>>) -> Self {
         self.recurring_waits = waits;
         self
@@ -336,6 +454,7 @@ impl GraphBuilder {
         self.thread_process.get(&thread_id).copied().unwrap_or(-1)
     }
 
+    /// Recorded process name, or `<unknown>` when unavailable.
     pub fn process_name(&self, process_id: i32) -> &str {
         self.process_names
             .get(&process_id)
@@ -343,6 +462,7 @@ impl GraphBuilder {
             .unwrap_or("<unknown>")
     }
 
+    /// Whether a state belongs to the selected target process.
     pub fn is_target_node(&self, node: &Node) -> bool {
         node.process_id == self.target_pid
     }
@@ -596,6 +716,9 @@ impl GraphBuilder {
             return left;
         }
         let mut by_root: HashMap<(usize, bool), Candidate> = HashMap::new();
+        // Only competing branches of the same request can replace each other.
+        // Keep distinct requests, and keep linked and unlinked histories separate
+        // when call tracking needs that distinction.
         for candidate in left.into_iter().chain(right) {
             match by_root.entry((candidate.root, self.track_calls && candidate.linked)) {
                 Entry::Vacant(entry) => {
@@ -1263,37 +1386,46 @@ impl GraphBuilder {
         wake_site.map(StackTarget::Wake)
     }
 
+    /// Mark requests with no runnable target branch at the final recorded timestamp.
+    /// Unfinished states remain open; no missing switch or reply is invented.
     pub fn finalize(&mut self) {
         self.update_dormant_roots(self.last_timestamp_ns);
     }
 
+    /// States of `kind` with a recorded end, in node insertion order.
     pub fn complete_nodes(&self, kind: StateKind) -> impl Iterator<Item = &Node> {
         self.nodes
             .iter()
             .filter(move |node| node.kind == kind && node.end_ns.is_some())
     }
 
+    /// CPU nanoseconds in all closed target and tracked dependency RUN states.
     pub fn total_cpu_work_ns(&self) -> u64 {
         self.total_cpu_work_ns
     }
 
+    /// CPU nanoseconds in closed RUN states of the target process.
     pub fn target_cpu_work_ns(&self) -> u64 {
         self.target_cpu_work_ns
     }
 
+    /// CPU nanoseconds in closed RUN states of tracked non-target threads.
     pub fn dependency_cpu_work_ns(&self) -> u64 {
         self.dependency_cpu_work_ns
     }
 
+    /// Number of known thread identities belonging to the target process.
     pub fn target_thread_count(&self) -> usize {
         self.target_threads.len()
     }
 
+    /// Completed outer calls whose saved histories are not marked ambiguous.
     pub fn confident_round_trips(&self) -> impl Iterator<Item = &RoundTrip> {
         self.round_trips.iter().filter(|trip| !trip.ambiguous)
     }
 
-    /// Completed worker and wake-linked calls, including nested and target-initiated calls.
+    /// Completed calls whose histories stay within recorded worker jobs and wake links.
+    /// Includes nested and target-initiated calls; excludes histories marked ambiguous.
     pub fn completed_call_paths(&self) -> impl Iterator<Item = &RoundTrip> {
         self.round_trips
             .iter()
@@ -1301,10 +1433,12 @@ impl GraphBuilder {
             .filter(|trip| !trip.ambiguous && trip.request_scoped)
     }
 
+    /// Fallback bursts whose saved histories are not marked ambiguous.
     pub fn confident_fallback_bursts(&self) -> impl Iterator<Item = &FallbackBurst> {
         self.fallback_bursts.iter().filter(|burst| !burst.ambiguous)
     }
 
+    /// Outer requests with neither a completed reply nor a saved fallback end.
     pub fn unmatched_root_count(&self) -> usize {
         self.roots
             .iter()
@@ -1312,6 +1446,7 @@ impl GraphBuilder {
             .count()
     }
 
+    /// Unmatched outer requests that have been closed and cannot receive more events.
     pub fn abandoned_root_count(&self) -> usize {
         self.roots
             .iter()
@@ -1321,6 +1456,7 @@ impl GraphBuilder {
             .count()
     }
 
+    /// Outer requests still open when the recording ends.
     pub fn censored_root_count(&self) -> usize {
         self.roots
             .iter()
@@ -1328,6 +1464,7 @@ impl GraphBuilder {
             .count()
     }
 
+    /// Completed outer calls and fallback bursts marked ambiguous.
     pub fn ambiguous_root_count(&self) -> usize {
         self.round_trips
             .iter()
@@ -1340,10 +1477,14 @@ impl GraphBuilder {
                 .count()
     }
 
+    /// Reconstruct this graph's longest saved sequence for `trip`, in forward order.
+    /// Each segment ends where its request continued; no saved sequence yields an empty vector.
     pub fn critical_path(&self, trip: &RoundTrip) -> Vec<PathSegment> {
         self.path_to(trip.terminal.as_ref())
     }
 
+    /// Ordered `(process_id, internal_thread_id)` route of the saved timed states.
+    /// Includes the starting caller at both ends and combines consecutive identical threads.
     pub fn round_trip_route(&self, trip: &RoundTrip) -> Vec<(i32, u64)> {
         let caller = (trip.client_process_id, trip.client_thread_id);
         let mut route = vec![caller];
@@ -1360,15 +1501,17 @@ impl GraphBuilder {
         route
     }
 
+    /// Reconstruct this graph's longest saved fallback sequence, in forward order.
     pub fn fallback_critical_path(&self, burst: &FallbackBurst) -> Vec<PathSegment> {
         self.path_to(burst.terminal.as_ref())
     }
 
+    /// Wake-site index that began this READY node, if it began with a recorded wake.
     pub fn wake_site_for_ready(&self, node: usize) -> Option<usize> {
         self.wake_site_by_ready.get(&node).copied()
     }
 
-    /// Only thread-caused wakes participate in the causal thread route.
+    /// Wake-site index for a READY node only when a waking thread was identified.
     pub fn thread_wake_site_for_ready(&self, node: usize) -> Option<usize> {
         self.wake_site_for_ready(node)
             .filter(|&site| self.wake_sites[site].has_waker)
@@ -1383,6 +1526,8 @@ impl GraphBuilder {
         let root = terminal.root;
         let mut path_index = terminal.path;
         let mut path = Vec::new();
+        // Follow the saved branch of this request, not arbitrary graph edges.
+        // A shared node may carry several requests with different predecessors.
         loop {
             let node = &self.nodes[node_id];
             path.push(PathSegment {
@@ -1404,6 +1549,7 @@ impl GraphBuilder {
         path
     }
 
+    /// Accumulated state time of the saved path, or `None` if no path was saved.
     pub fn critical_path_ns(&self, trip: &RoundTrip) -> Option<u64> {
         trip.terminal.as_ref().map(|end| end.score_ns)
     }
@@ -1424,6 +1570,7 @@ impl GraphBuilder {
             .sum()
     }
 
+    /// Accumulated fallback state time, or `None` if no path was saved.
     pub fn fallback_critical_path_ns(&self, burst: &FallbackBurst) -> Option<u64> {
         burst.terminal.as_ref().map(|end| end.score_ns)
     }
@@ -1564,18 +1711,25 @@ impl EventConsumer for GraphBuilder {
 }
 
 #[derive(Clone, Debug)]
+/// The portion of one graph state traversed by a saved request path.
+/// Bounds may stop before the full state's end when the request wakes another thread.
 pub struct PathSegment {
+    /// Index in [`GraphBuilder::nodes`].
     pub node: usize,
+    /// Inclusive start timestamp.
     pub start_ns: u64,
+    /// Exclusive end timestamp for this path's portion of the state.
     pub end_ns: u64,
 }
 
 impl PathSegment {
+    /// Nanoseconds contributed by this portion of the state.
     pub fn duration_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
     }
 }
 
+/// Format nanoseconds as `ns`, `us`, `ms`, or `s`, with three fractional digits above `ns`.
 pub fn format_duration(ns: u64) -> String {
     if ns >= 1_000_000_000 {
         format!("{:.3} s", ns as f64 / 1_000_000_000.0)

@@ -1,3 +1,9 @@
+//! Read recordings into an [`EventConsumer`] and resolve selected stack addresses.
+//!
+//! `.etl` files use the Windows reader on any supported host. Other files use
+//! the host's native reader: Linux `perf.data` or macOS scheduler recordings.
+//! Reading and analysis keep raw addresses; symbol lookup is a separate operation.
+
 pub use crate::platform::{
     PreparedTrace, prepare_trace, read_trace, symbolicate_trace, symbolicate_trace_with,
 };
@@ -7,6 +13,7 @@ use std::path::Path;
 
 /// Replay a selected time window while the platform reader still validates and
 /// correlates the entire file. Only events in the window can receive handles.
+/// `start_ns` is an absolute recording timestamp, not an offset from its first event.
 pub fn read_trace_from<C: EventConsumer>(
     path: &Path,
     consumer: &mut C,
@@ -15,6 +22,8 @@ pub fn read_trace_from<C: EventConsumer>(
     read_trace(path, &mut FromTime { consumer, start_ns })
 }
 
+/// Replay a prepared recording's events at or after the absolute timestamp `start_ns`.
+/// Earlier records are still read to match delayed stacks to their original events.
 pub fn read_prepared_from<C: EventConsumer>(
     trace: &PreparedTrace,
     consumer: &mut C,
@@ -46,6 +55,8 @@ impl<C: EventConsumer> EventConsumer for FromTime<'_, C> {
         frames: Vec<u64>,
         timing: StackTiming,
     ) {
+        // A delayed capture from before the window must not attach to a later
+        // event merely because the consumer has no handle for the earlier one.
         if !targets.is_empty() {
             self.consumer.stack(targets, kind, frames, timing);
         }
@@ -59,9 +70,13 @@ impl<C: EventConsumer> EventConsumer for FromTime<'_, C> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// An instruction address and the recorded context needed to find its module.
 pub struct SymbolRequest {
+    /// Internal ID of the thread whose stack contains the address.
     pub thread_id: u64,
+    /// Raw instruction address from the recording.
     pub address: u64,
+    /// Process whose loaded modules should be used for lookup.
     pub process_id: i32,
 }
 

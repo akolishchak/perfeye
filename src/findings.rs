@@ -1,8 +1,10 @@
 //! Structured analysis of scheduler graphs and recorded CPU activity.
 //!
 //! These calculations use raw stack addresses and never resolve symbols or print.
-//! Node/wake indices belong to the graph supplied to the calculation. Thread IDs
-//! are recording identities; use Inventory::native_thread_id for display.
+//! Node and wake indices belong to the graph supplied to the calculation. Thread
+//! IDs identify individual lifetimes; use [`Inventory::native_thread_id`] for display.
+//! Stack signatures hash all frames of the preferred user stack, or the kernel
+//! stack when no user capture exists. Grouping also keeps process identities separate.
 
 use crate::event::WakeReason;
 use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind};
@@ -32,12 +34,16 @@ pub use subpaths::{LatencyCollector, LatencyFinding};
 #[derive(Clone, Copy, Default)]
 /// State durations in nanoseconds. READY and WAIT are distinct from CPU execution.
 pub struct StateTimes {
+    /// CPU execution time.
     pub run_ns: u64,
+    /// Time runnable but waiting for CPU execution.
     pub ready_ns: u64,
+    /// Time blocked until a wake.
     pub wait_ns: u64,
 }
 
 impl StateTimes {
+    /// Add a state's duration, saturating at `u64::MAX`.
     pub fn add(&mut self, kind: StateKind, duration_ns: u64) {
         let value = match kind {
             StateKind::Run => &mut self.run_ns,
@@ -47,12 +53,14 @@ impl StateTimes {
         *value = value.saturating_add(duration_ns);
     }
 
+    /// Sum CPU, READY, and WAIT nanoseconds, saturating at `u64::MAX`.
     pub fn total_ns(self) -> u64 {
         self.run_ns
             .saturating_add(self.ready_ns)
             .saturating_add(self.wait_ns)
     }
 
+    /// Nanoseconds measured for the selected state.
     pub fn get(self, kind: StateKind) -> u64 {
         match kind {
             StateKind::Run => self.run_ns,
@@ -63,29 +71,47 @@ impl StateTimes {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Grouping key for contributions to one ordered thread visit.
 pub struct ContributorKey {
+    /// CPU, READY, or WAIT contribution.
     pub kind: StateKind,
+    /// Process owning the contributing state.
     pub process_id: i32,
+    /// Internal thread identity for CPU and READY; WAIT groups by stack instead.
     pub thread_id: Option<u64>,
+    /// Full blocking-stack signature for WAIT, or `None` if no stack is available.
     pub stack_signature: Option<u64>,
 }
 
 #[derive(Default)]
+/// State intervals grouped within a thread visit, with evidence from the longest interval.
 pub struct Contributor {
+    /// Summed duration across all grouped intervals, in nanoseconds.
     pub total_ns: u64,
+    /// Number of nonzero contributing intervals.
     pub intervals: usize,
+    /// Longest individual contributing interval, in nanoseconds.
     pub max_ns: u64,
+    /// State node of the longest interval.
     pub representative_node: usize,
+    /// Preceding RUN node containing the longest WAIT's blocking stack, if available.
     pub stack_node: Option<usize>,
+    /// Wake starting the longest READY or ending the longest WAIT, if recorded.
     pub wake_site: Option<usize>,
+    /// First interval's recorded wake reason, if available.
     pub wake_reason: Option<WakeReason>,
+    /// At least two intervals have different wake reasons, including missing reasons.
     pub mixed_wake_reasons: bool,
+    /// Individual READY intervals retained for optional scheduling analysis.
     pub ready_intervals: Vec<ReadyInterval>,
 }
 
 #[derive(Clone, Default)]
+/// Repeated observations of one full raw stack at preemption.
 pub struct PreemptionEvidence {
+    /// Number of matching stack captures.
     pub snapshots: usize,
+    /// Graph RUN node supplying representative frames.
     pub representative_node: usize,
 }
 
@@ -93,45 +119,77 @@ pub struct PreemptionEvidence {
 /// Calls grouped by their full raw wake/block stack sequence within each process.
 /// Durations are nanoseconds. Segment measurements are summed across occurrences.
 pub struct LatencyGroup {
+    /// Distinct recorded occurrences in this group.
     pub count: usize,
+    /// Sum of accumulated path-state times, in nanoseconds.
     pub total_span_ns: u64,
+    /// Individual path-state durations, sorted in increasing order.
     pub spans: Vec<u64>,
+    /// 95th percentile of the sorted durations.
     pub p95_span_ns: u64,
+    /// Longest individual path-state duration.
     pub max_span_ns: u64,
+    /// Observed ordered `(process_id, internal_thread_id)` routes.
     pub routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
+    /// Contributions at each successive thread visit, summed across occurrences.
     pub visits: Vec<LatencySegment>,
 }
 
 #[derive(Default)]
-/// Aggregate measurements for one ordered thread visit. Node and wake indices refer to the source graph.
+/// Measurements for one consecutive part of a path on a thread, summed across calls.
+/// Another thread's wake starts a new visit even when the recipient is unchanged.
+/// Node and wake indices refer to the source graph.
 pub struct LatencySegment {
+    /// CPU, READY, and WAIT time summed across occurrences of this visit.
     pub times: StateTimes,
     /// Computed on demand from the recording's CPU slices.
     pub ready: Option<Box<ReadyEvidence>>,
+    /// State contributions separated by process, thread, and blocking stack.
     pub contributors: HashMap<ContributorKey, Contributor>,
+    /// Stack observations keyed by `(process_id, internal_thread_id, stack_signature)`.
     pub preemption_stacks: HashMap<(i32, u64, u64), PreemptionEvidence>,
+    /// All observed preemptions keyed by `(process_id, internal_thread_id)`.
     pub preemptions_by_thread: HashMap<(i32, u64), usize>,
 }
 
 #[derive(Default)]
 /// An observed thread route; boundaries index graph wake sites or blocking nodes.
 pub struct ThreadRoute {
+    /// Occurrences following this ordered thread route.
     pub count: usize,
+    /// Wake and block evidence from one occurrence, in path order.
     pub boundaries: Vec<BoundaryEvidence>,
+    /// Graph node beginning each timed thread visit in that occurrence.
     pub visits: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Captured event identifying a call boundary or an intermediate wait/wake.
 pub enum BoundaryEvidence {
-    Wake { kind: BoundaryKind, site: usize },
-    Block { node: usize },
+    /// A recorded wake.
+    Wake {
+        /// Role of the wake in the path.
+        kind: BoundaryKind,
+        /// Index in [`GraphBuilder::wake_sites`].
+        site: usize,
+    },
+    /// A recorded blocking switch-out.
+    Block {
+        /// RUN node containing the blocking stack.
+        node: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Position of a wake or block within a reconstructed call.
 pub enum BoundaryKind {
+    /// Initial wake starting the call.
     Activation,
+    /// Intermediate wake in the path.
     Wake,
+    /// Blocking switch-out in the path.
     Block,
+    /// Reply wake ending the call.
     Completion,
 }
 
@@ -153,17 +211,25 @@ pub(crate) struct PathKey {
 #[derive(Default)]
 /// Grouped calls and fallbacks, ordered by total recorded time.
 pub struct LatencyFindings {
+    /// Groups ranked by decreasing summed path-state time.
     pub patterns: Vec<LatencyGroup>,
+    /// Paths omitted because at least one boundary stack was unavailable.
     pub incomplete_paths: usize,
 }
 
+/// Strongest stack observation and total preemption count for a thread visit.
 pub struct PreemptionAssessment {
+    /// Most frequently observed full stack, even if it appeared only once.
     pub site: Option<PreemptionEvidence>,
+    /// All preemptions, including those with no captured stack.
     pub preemptions: usize,
 }
 
+/// Same-thread state neighbors, indexed by graph node. Wake edges are excluded.
 pub struct GraphLinks {
+    /// Previous state of the same thread, when recorded.
     pub previous: Vec<Option<usize>>,
+    /// Next state of the same thread, when recorded.
     pub next: Vec<Option<usize>>,
 }
 
