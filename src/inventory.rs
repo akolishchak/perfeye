@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::event::{Event, EventConsumer, EventKind, RunEnd, StackKind, StackStatus, StackTiming};
+use crate::event::{
+    Event, EventConsumer, EventKind, RunEnd, StackKind, StackStatus, StackTiming, WakeReason,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ThreadInfo {
@@ -35,6 +37,7 @@ pub struct WakeRecord {
     pub waker_thread_id: Option<u64>,
     pub stack_thread_id: u64,
     pub stack_process_id: i32,
+    pub reason: Option<WakeReason>,
     pub(crate) kernel_stack: Option<usize>,
     pub(crate) user_stack: Option<usize>,
 }
@@ -293,7 +296,7 @@ impl EventConsumer for Inventory {
             EventKind::Wake {
                 wakee,
                 waker,
-                reason: _,
+                reason,
             } => {
                 self.runnable_events += 1;
                 let wake = self.wakes.len();
@@ -303,6 +306,7 @@ impl EventConsumer for Inventory {
                     waker_thread_id: waker,
                     stack_thread_id: event.thread_id,
                     stack_process_id: event.process_id,
+                    reason,
                     kernel_stack: None,
                     user_stack: None,
                 });

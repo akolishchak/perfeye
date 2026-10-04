@@ -616,12 +616,82 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
             70
         );
     }
-    // Thread 70 appears before each resumed target step, but its unrelated CPU
-    // and wake stacks are not added to this path's times or symbol requests.
-    let prepared = prepare_analysis(&inventory, &graph, 3);
+    graph.wake_sites[0].user_stack = vec![3];
+    // Thread 70's untimed wake stacks are not requested. The initial caller
+    // stack is requested because it is now shown separately.
+    let prepared = prepare_analysis(&inventory, &graph, 1);
     let requests = reported_stack_requests(&graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 2));
+    assert!(requests.iter().any(|request| request.address == 3));
     assert!(requests.iter().all(|request| request.address != 1));
+}
+
+#[test]
+#[ignore = "requires PERFSCAN_REPORT_TRACE with a captured recording"]
+fn recorded_summary_and_details_use_the_same_calls() {
+    let path = std::env::var_os("PERFSCAN_REPORT_TRACE").expect("PERFSCAN_REPORT_TRACE");
+    let trace = perfscan::Trace::open(std::path::Path::new(&path), 0).unwrap();
+    let selection =
+        crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
+    for (index, finding) in selection.subpaths.iter().enumerate() {
+        let detail = &selection.details[index];
+        assert_eq!(detail.kind, crate::selection::DetailKind::Latency);
+        assert_eq!(detail.finding, Some(index));
+        let graph = &selection.analyses[detail.index].graph;
+        assert_eq!(graph.target_pid, finding.target_pid);
+        let prepared = prepare_latency_finding(trace.inventory(), graph, finding);
+        assert!(prepared.latency_only);
+        assert!(prepared.cpu.threads.is_empty());
+        assert_eq!(prepared.selected_patterns.len(), 1);
+        let pattern = &prepared.latency.patterns[prepared.selected_patterns[0]];
+        assert_eq!(
+            (
+                pattern.count,
+                pattern.total_span_ns,
+                pattern.p95_span_ns,
+                pattern.max_span_ns
+            ),
+            (finding.count, finding.total, finding.p95, finding.worst),
+            "summary/detail disagreement for {}",
+            finding.route
+        );
+        assert_eq!(pattern.routes.len(), 1);
+        let route = pattern.routes.keys().next().unwrap();
+        let rendered = route
+            .iter()
+            .map(|&(pid, tid)| {
+                format!(
+                    "{}({pid}/{})",
+                    graph.process_name(pid),
+                    trace.inventory().native_thread_id(tid)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" → ");
+        assert_eq!(rendered, finding.route);
+        let BoundaryEvidence::Wake { site, .. } =
+            representative_route(pattern).unwrap().boundaries[0]
+        else {
+            panic!("missing caller stack");
+        };
+        let caller = &graph.wake_sites[site];
+        let (_, frames) = if caller.user_stack.is_empty() {
+            (false, &caller.kernel_stack)
+        } else {
+            (true, &caller.user_stack)
+        };
+        assert!(
+            reported_stack_requests(graph, &prepared).contains(&SymbolRequest {
+                thread_id: caller.thread_id,
+                process_id: caller.process_id,
+                address: frames[0],
+            })
+        );
+    }
+    eprintln!(
+        "Checked {} matching summary/detail findings",
+        selection.subpaths.len()
+    );
 }
 
 #[test]
@@ -952,6 +1022,40 @@ fn stack_identity_includes_deeper_callers() {
 
 #[test]
 fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
+    // Check the actual printed report, including stacks without function names.
+    if std::env::var_os("PERFSCAN_TEST_UNRESOLVED_STACKS").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "report::tests::only_the_strongest_raw_cpu_site_is_requested_for_symbolication",
+                "--nocapture",
+            ])
+            .env("PERFSCAN_TEST_UNRESOLVED_STACKS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("CPU preemption stack (3/5 samples"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("sample.dll+0x3e7 <unresolved>"), "{stdout}");
+        assert!(
+            stdout.contains("0x0000000000000abc <unresolved>"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("no resolved stack"), "{stdout}");
+        assert!(
+            !stdout.contains("kernel stack has no resolved frame"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("caller stack:"), "{stdout}");
+        assert!(stdout.contains("caller.dll!CreateProcessW"), "{stdout}");
+        assert!(stdout.contains("PERFSCAN LATENCY"), "{stdout}");
+        assert!(!stdout.contains("PERFSCAN unrelated"), "{stdout}");
+        assert!(!stdout.contains("TOP CPU USAGE"), "{stdout}");
+        return;
+    }
     let threads = HashMap::from([
         (
             10,
@@ -1009,12 +1113,13 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         };
     }
     for site in &mut graph.wake_sites {
-        site.user_stack = vec![300];
+        site.user_stack = vec![if site.process_id == 2 { 300 } else { 400 }];
     }
     let prepared = prepare_analysis(&inventory, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 999));
-    for address in [100, 101, 200, 300] {
+    assert!(requests.iter().any(|request| request.address == 300));
+    for address in [100, 101, 200, 400] {
         assert!(!requests.iter().any(|request| request.address == address));
     }
     let thread = &prepared.cpu.threads[0];
@@ -1026,6 +1131,32 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     let assessment = preemption_assessment(&candidates.patterns[0].visits[0], 1, 10);
     assert_eq!(assessment.preemptions, 5);
     assert_eq!(assessment.site.unwrap().snapshots, 3);
+
+    let symbols: Vec<_> = requests
+        .iter()
+        .map(|request| match request.address {
+            999 => Some("sample.dll+0x3e7 <unresolved>".to_owned()),
+            300 => Some("caller.dll!CreateProcessW (in caller.dll)".to_owned()),
+            _ => None,
+        })
+        .collect();
+    print_latency_diagnoses(&inventory, &graph, &prepared, &requests, &symbols);
+
+    // A latency path can be supplied by a different process's graph. Its
+    // heading, target role and CPU statistics must not come from that graph.
+    let mut accumulator = subpaths::SubpathAccumulator::default();
+    accumulator.add_graph(&graph);
+    let finding = accumulator.findings(&inventory, 1).remove(0);
+    graph.target_pid = 3;
+    graph.target_name = "unrelated".into();
+    let prepared = prepare_latency_finding(&inventory, &graph, &finding);
+    assert!(prepared.cpu.threads.is_empty());
+    print_analysis(&inventory, &graph, &prepared, &requests, &symbols, false);
+
+    // A kernel-only wait without any symbols still has captured addresses.
+    graph.nodes[0].user_stack.clear();
+    graph.nodes[0].kernel_stack = vec![0xabc];
+    print_action_stack(&graph, 0, &HashMap::new());
 }
 
 #[test]

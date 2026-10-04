@@ -9,5 +9,6 @@ pub mod graph;
 pub mod inventory;
 mod platform;
 pub mod reader;
+mod workers;
 
 pub use analyze::{AnalysisSummary, TargetAnalysis, Trace};

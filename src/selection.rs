@@ -44,6 +44,7 @@ pub enum DetailKind {
 pub struct DetailSelection {
     pub index: usize,
     pub kind: DetailKind,
+    pub finding: Option<usize>,
 }
 
 pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResult, String> {
@@ -76,8 +77,22 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
     let subpaths = batch.subpaths.findings(scan.inventory(), options.targets);
     analyses.sort_by(|left, right| compare_analysis(&right.summary, &left.summary, automatic));
 
+    if automatic {
+        for path in &subpaths {
+            if !analyses
+                .iter()
+                .any(|analysis| analysis.graph.target_pid == path.target_pid)
+            {
+                analyses.push(scan.analyze_target(path.target_pid)?);
+            }
+        }
+    }
     let details = choose_details(
         &analyses,
+        &subpaths
+            .iter()
+            .map(|finding| finding.target_pid)
+            .collect::<Vec<_>>(),
         options.targets,
         automatic,
         scan.inventory().duration_ns() / 100,
@@ -101,53 +116,42 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
 
 fn choose_details(
     analyses: &[TargetAnalysis],
+    latency_pids: &[i32],
     limit: usize,
     automatic: bool,
     min_cpu_ns: u64,
 ) -> Vec<DetailSelection> {
     if automatic {
-        let mut latency: Vec<_> = (0..analyses.len()).collect();
-        latency.sort_by_key(|&index| std::cmp::Reverse(analyses[index].summary.round_trip_ns));
-        let mut selected = HashSet::new();
         let mut details = Vec::new();
-        for rank in 0..limit {
-            for (index, kind) in [
-                (analyses.get(rank).map(|_| rank), DetailKind::Cpu),
-                (latency.get(rank).copied(), DetailKind::Latency),
-            ] {
-                if let Some(index) = index
-                    && match kind {
-                        DetailKind::Cpu => {
-                            analyses[index].summary.process.cpu_ns > 0
-                                && analyses[index].summary.process.cpu_ns >= min_cpu_ns
-                        }
-                        DetailKind::Latency => analyses[index].summary.round_trip_ns > 0,
-                    }
-                    && selected.insert(analyses[index].summary.process.process_id)
-                {
-                    details.push(DetailSelection { index, kind });
-                    if details.len() == limit {
-                        break;
-                    }
-                }
-            }
-            if details.len() == limit {
-                break;
+        for (finding, pid) in latency_pids.iter().enumerate() {
+            if let Some(index) = analyses
+                .iter()
+                .position(|analysis| analysis.graph.target_pid == *pid)
+            {
+                details.push(DetailSelection {
+                    index,
+                    kind: DetailKind::Latency,
+                    finding: Some(finding),
+                });
             }
         }
-        details.sort_by_key(|detail| {
-            let summary = &analyses[detail.index].summary;
-            match detail.kind {
-                DetailKind::Latency => (0, std::cmp::Reverse(summary.round_trip_ns)),
-                DetailKind::Cpu => (1, std::cmp::Reverse(summary.process.cpu_ns)),
+        for (index, analysis) in analyses.iter().enumerate().take(limit) {
+            if analysis.summary.process.cpu_ns > 0 && analysis.summary.process.cpu_ns >= min_cpu_ns
+            {
+                details.push(DetailSelection {
+                    index,
+                    kind: DetailKind::Cpu,
+                    finding: None,
+                });
             }
-        });
+        }
         details
     } else {
         (0..analyses.len())
             .map(|index| DetailSelection {
                 index,
                 kind: DetailKind::Latency,
+                finding: None,
             })
             .collect()
     }
@@ -232,15 +236,6 @@ impl AnalysisBatch {
                 std::cmp::Reverse(self.winners[index].summary.process.cpu_ns)
             });
             for &index in ranked.iter().take(limit) {
-                keep[index] = true;
-            }
-            ranked
-                .sort_by_key(|&index| std::cmp::Reverse(self.winners[index].summary.round_trip_ns));
-            for &index in ranked
-                .iter()
-                .filter(|&&index| self.winners[index].summary.round_trip_ns > 0)
-                .take(limit)
-            {
                 keep[index] = true;
             }
             self.winners = self
@@ -345,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_reports_keep_cpu_and_completed_path_leaders() {
+    fn automatic_keeps_cpu_graphs_until_actual_latency_findings_are_selected() {
         let mut batch = AnalysisBatch::default();
         for (pid, cpu, round_trip, fallback) in
             [(10, 100, 1, 1), (20, 1, 100, 100), (30, 2, 0, 1_000)]
@@ -377,7 +372,7 @@ mod tests {
             .map(|analysis| analysis.summary.process.process_id)
             .collect();
         kept.sort_unstable();
-        assert_eq!(kept, [10, 20]);
+        assert_eq!(kept, [10]);
     }
 
     #[test]
@@ -397,7 +392,7 @@ mod tests {
                 graph: perfscan::graph::GraphBuilder::new(pid, "test".into(), &Default::default()),
             })
             .collect();
-        let details = choose_details(&analyses, 3, true, 0);
+        let details = choose_details(&analyses, &[20, 10, 20], 3, true, 0);
         assert_eq!(
             details
                 .iter()
@@ -408,7 +403,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (20, DetailKind::Latency),
+                (10, DetailKind::Latency),
+                (20, DetailKind::Latency),
                 (10, DetailKind::Cpu),
+                (20, DetailKind::Cpu),
                 (30, DetailKind::Cpu),
             ]
         );

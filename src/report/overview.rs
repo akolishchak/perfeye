@@ -22,6 +22,7 @@ struct LatencyRow {
     dominant: Option<String>,
     largest_segment: Option<String>,
     site: Option<Site>,
+    call: Site,
 }
 
 struct CpuRow {
@@ -39,23 +40,21 @@ struct CpuRow {
     trigger: String,
 }
 
-type RouteKey = (usize, Vec<(i32, u64)>);
-type RouteSamples = Vec<(u64, usize)>;
-
 pub fn print_overview(
     trace: &PreparedTrace,
     inventory: &Inventory,
     targets: &[(&ProcessSummary, &GraphBuilder)],
     repeated: &[subpaths::Finding],
     limit: usize,
-    detail_ids: &[i32],
+    detail_ids: &[(i32, bool)],
 ) {
-    let mut latency = latency_rows(inventory, targets, limit);
+    let mut latency = latency_rows(inventory, targets, repeated);
     let mut cpu = cpu_rows(inventory, targets, limit);
     let mut requests = Vec::new();
     for site in latency
         .iter()
         .filter_map(|row| row.site.as_ref())
+        .chain(latency.iter().map(|row| &row.call))
         .chain(cpu.iter().filter_map(|row| row.site.as_ref()))
     {
         requests.extend(
@@ -81,54 +80,25 @@ pub fn print_overview(
             vec![None; requests.len()]
         });
     let resolved: HashMap<_, _> = requests.into_iter().zip(symbols).collect();
-    let detail_rank: HashMap<_, _> = detail_ids
-        .iter()
-        .enumerate()
-        .map(|(index, &pid)| (pid, index + 1))
-        .collect();
-
-    println!("\n{}", color("FIRST-RETURN LINKED SUBPATHS", BOLD));
-    println!(
-        "  Each route ends at its first return to the starting thread; ranked by summed CPU + READY + linked WAIT time."
-    );
-    println!("  Routes show one occurrence; CPU/READY/WAIT describe the p95 occurrence.");
-    println!("  Nested routes can cover the same work; totals across rows are not additive.");
-    if repeated.is_empty() {
-        println!("  No linked subpath found.");
+    let mut detail_rank = HashMap::new();
+    for (index, &(pid, cpu)) in detail_ids.iter().enumerate() {
+        if cpu {
+            detail_rank.entry(pid).or_insert(index + 1);
+        }
     }
-    for (index, finding) in repeated.iter().enumerate() {
-        println!("  {}. {}", index + 1, color(&finding.route, THREAD));
-        println!(
-            "     {} total · {}× p95 {} · CPU {} · READY {} · WAIT {}",
-            short_duration(finding.total),
-            finding.count,
-            short_duration(finding.p95),
-            short_duration(finding.times.run_ns),
-            short_duration(finding.times.ready_ns),
-            short_duration(finding.times.wait_ns)
-        );
-    }
-
-    println!("\n{}", color("FULL-PATH LATENCY (CONTEXT)", BOLD));
+    println!("\n{}", color("LATENCY", BOLD));
     println!(
-        "  {}",
-        color(
-            "[detail #] marks per-target reports below; these are not linked-subpath detail numbers.",
-            DIM
-        )
-    );
-    println!(
-        "  Enclosing wake-return paths may overlap each other or include waits unrelated to a request."
+        "  Completed wake-linked calls, including nested worker calls, ranked by total time. Overlapping calls are not additive."
     );
     println!(
         "  {}",
         color(
-            "CPU/READY/WAIT use the p95 occurrence; unmarked entries are overview-only.",
+            "Paths and CPU/READY/WAIT use the p95 occurrence; details follow the same order.",
             DIM
         )
     );
     if latency.is_empty() {
-        println!("  No completed wake-return path; fallback findings remain in detailed reports.");
+        println!("  No completed call with captured boundary stacks.");
     }
     for (index, row) in latency.drain(..).enumerate() {
         let values = [row.times.run_ns, row.times.ready_ns, row.times.wait_ns];
@@ -141,11 +111,11 @@ pub fn print_overview(
                 color(format!("{name} {text}"), style)
             }
         };
-        let detail = detail_rank
-            .get(&row.target_pid)
-            .map_or(String::new(), |rank| {
-                color(format!("  [detail #{rank}]"), THREAD)
-            });
+        let detail = if detail_ids.get(index).map(|&(pid, _)| pid) == Some(row.target_pid) {
+            color(format!("  [detail #{}]", index + 1), THREAD)
+        } else {
+            String::new()
+        };
         println!(
             "  {} {}{detail}",
             color(format!("{}.", index + 1), BOLD),
@@ -158,6 +128,9 @@ pub fn print_overview(
             state("READY", row.times.ready_ns, READY),
             state("WAIT", row.times.wait_ns, WAIT),
         );
+        if let Some(call) = location(&row.call, &resolved, inventory) {
+            println!("     {} {call}", color("call:", DIM));
+        }
         let site = row
             .site
             .as_ref()
@@ -261,61 +234,50 @@ pub fn print_overview(
 fn latency_rows(
     inventory: &Inventory,
     targets: &[(&ProcessSummary, &GraphBuilder)],
-    limit: usize,
+    findings: &[subpaths::Finding],
 ) -> Vec<LatencyRow> {
-    let mut groups: HashMap<RouteKey, RouteSamples> = HashMap::new();
-    for (graph_index, (_, graph)) in targets.iter().enumerate() {
-        for (index, trip) in graph.round_trips.iter().enumerate() {
-            if trip.ambiguous {
-                continue;
-            }
-            let span = graph.critical_path_ns(trip).unwrap_or(0);
-            if span > 0 {
-                groups
-                    .entry((graph_index, graph.round_trip_route(trip)))
-                    .or_default()
-                    .push((span, index));
-            }
-        }
-    }
-    let mut selected: Vec<_> = groups
-        .into_iter()
-        .map(|((graph_index, route), mut samples)| {
-            samples.sort_unstable();
-            let count = samples.len();
-            let median = if count % 2 == 0 {
-                let a = samples[count / 2 - 1].0;
-                let b = samples[count / 2].0;
-                a + (b - a) / 2
-            } else {
-                samples[count / 2].0
-            };
-            let p95_index = ((count - 1) as f64 * 0.95).ceil() as usize;
-            let (p95, trip_index) = samples[p95_index];
-            let total = samples.iter().map(|sample| sample.0).sum::<u64>();
-            (
-                total,
-                graph_index,
-                route,
-                trip_index,
-                count,
-                median,
-                p95,
-                samples[count - 1].0,
-            )
-        })
-        .collect();
-    selected.sort_by_key(|row| std::cmp::Reverse((row.0, row.6, row.7)));
-    let mut seen_processes = HashSet::new();
-    selected.retain(|row| seen_processes.insert(row.1));
-    selected.truncate(limit);
     let mut rows = Vec::new();
     let mut links = HashMap::new();
     let mut scheduling = None;
-    for (total, graph_index, route, trip_index, count, median, p95, worst) in selected {
-        let graph = targets[graph_index].1;
-        let trip = &graph.round_trips[trip_index];
+    for finding in findings {
+        let Some((graph_index, (_, graph))) = targets
+            .iter()
+            .enumerate()
+            .find(|(_, (_, graph))| graph.target_pid == finding.target_pid)
+        else {
+            continue;
+        };
+        let boundary_links = links
+            .entry(graph_index)
+            .or_insert_with(|| graph_links(graph));
+        let Some(trip) = graph
+            .completed_call_paths()
+            .filter(|trip| {
+                trip.start_ns == finding.start
+                    && trip.response_wake_ns == finding.end
+                    && trip.client_thread_id == finding.caller
+                    && graph.wake_sites[trip.activation_wake_site].wakee_thread_id == finding.worker
+                    && path_key(
+                        graph,
+                        trip.client_process_id,
+                        true,
+                        &path_boundaries(
+                            graph,
+                            boundary_links,
+                            &graph.critical_path(trip),
+                            trip.activation_wake_site,
+                            Some(trip.completion_wake_site),
+                        ),
+                    )
+                    .as_ref()
+                        == Some(&finding.key)
+            })
+            .max_by_key(|trip| graph.critical_path_ns(trip))
+        else {
+            continue;
+        };
         let path = graph.critical_path(trip);
+        let activation = &graph.wake_sites[trip.activation_wake_site];
         let mut times = StateTimes::default();
         let mut by_process: HashMap<(StateKind, i32), u64> = HashMap::new();
         for segment in &path {
@@ -368,17 +330,10 @@ fn latency_rows(
                 StateKind::Run if node.run_end == Some(RunEnd::Preempted) => {
                     Some(site_from_node(node))
                 }
-                StateKind::Wait => {
-                    let links = links
-                        .entry(graph_index)
-                        .or_insert_with(|| graph_links(graph));
-                    blocking_run(graph, links, node.id).map(|id| site_from_node(&graph.nodes[id]))
-                }
+                StateKind::Wait => blocking_run(graph, boundary_links, node.id)
+                    .map(|id| site_from_node(&graph.nodes[id])),
                 StateKind::Ready => {
-                    let links = links
-                        .entry(graph_index)
-                        .or_insert_with(|| graph_links(graph));
-                    let previous = links.previous[node.id].map(|id| &graph.nodes[id]);
+                    let previous = boundary_links.previous[node.id].map(|id| &graph.nodes[id]);
                     let cpu = previous
                         .filter(|run| {
                             run.thread_id == node.thread_id
@@ -412,39 +367,29 @@ fn latency_rows(
                 _ => None,
             }
         });
-        let label = |index: usize| {
-            let (pid, tid) = route[index];
-            if index + 1 == route.len() && route.len() > 1 && route[0] == (pid, tid) {
-                "↩".to_owned()
-            } else {
-                format!(
-                    "{}({pid}/{})",
-                    graph.process_name(pid),
-                    inventory.native_thread_id(tid)
-                )
-            }
-        };
-        let path = if route.len() > 8 {
-            let mut labels: Vec<_> = (0..3).map(&label).collect();
-            labels.push(format!("… {} thread hops …", route.len() - 5));
-            labels.extend((route.len() - 2..route.len()).map(label));
-            labels.join(" → ")
-        } else {
-            (0..route.len()).map(label).collect::<Vec<_>>().join(" → ")
-        };
         rows.push(LatencyRow {
             target_pid: graph.target_pid,
-            path,
-            count,
-            total,
-            median,
-            p95,
-            worst,
+            path: finding.route.clone(),
+            count: finding.count,
+            total: finding.total,
+            median: finding.median,
+            p95: finding.p95,
+            worst: finding.worst,
             unlinked_wait: graph.unlinked_wait_ns(trip),
-            times,
+            times: finding.times,
             dominant,
             largest_segment,
             site,
+            call: Site {
+                pid: activation.process_id,
+                tid: activation.thread_id,
+                kernel: if activation.user_stack.is_empty() {
+                    activation.kernel_stack.clone()
+                } else {
+                    Vec::new()
+                },
+                user: activation.user_stack.clone(),
+            },
         });
     }
     rows

@@ -18,15 +18,62 @@ pub fn prepare_analysis(
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
-    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Explicit)
+    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Explicit, None)
 }
 
-pub fn prepare_automatic_latency_analysis(
+pub fn prepare_latency_finding(
     inventory: &Inventory,
     graph: &GraphBuilder,
-    limit: usize,
+    finding: &subpaths::Finding,
 ) -> PreparedReport {
-    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Latency)
+    let mut prepared =
+        prepare_analysis_for_mode(inventory, graph, 1, ReportMode::Latency, Some(&finding.key));
+    let links = graph_links(graph);
+    if let Some(trip) = graph
+        .completed_call_paths()
+        .filter(|trip| {
+            trip.start_ns == finding.start
+                && trip.response_wake_ns == finding.end
+                && trip.client_thread_id == finding.caller
+                && graph.wake_sites[trip.activation_wake_site].wakee_thread_id == finding.worker
+                && path_key(
+                    graph,
+                    trip.client_process_id,
+                    true,
+                    &path_boundaries(
+                        graph,
+                        &links,
+                        &graph.critical_path(trip),
+                        trip.activation_wake_site,
+                        Some(trip.completion_wake_site),
+                    ),
+                )
+                .as_ref()
+                    == Some(&finding.key)
+        })
+        .max_by_key(|trip| graph.critical_path_ns(trip))
+    {
+        let path = graph.critical_path(trip);
+        let boundaries = path_boundaries(
+            graph,
+            &links,
+            &path,
+            trip.activation_wake_site,
+            Some(trip.completion_wake_site),
+        );
+        if let Some(pattern) = prepared.latency.patterns.first_mut() {
+            pattern.routes.clear();
+            pattern.routes.insert(
+                boundary_thread_path(graph, &boundaries),
+                ThreadRoute {
+                    count: pattern.count,
+                    boundaries,
+                    visits: path_visit_nodes(graph, &path),
+                },
+            );
+        }
+    }
+    prepared
 }
 
 pub fn prepare_automatic_cpu_analysis(
@@ -34,7 +81,7 @@ pub fn prepare_automatic_cpu_analysis(
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
-    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Cpu)
+    prepare_analysis_for_mode(inventory, graph, limit, ReportMode::Cpu, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,9 +96,47 @@ fn prepare_analysis_for_mode(
     graph: &GraphBuilder,
     limit: usize,
     mode: ReportMode,
+    selected_key: Option<&PathKey>,
 ) -> PreparedReport {
     let latency = if mode == ReportMode::Cpu {
         LatencyCandidates::default()
+    } else if mode == ReportMode::Latency {
+        let links = graph_links(graph);
+        let mut seen = HashSet::new();
+        let mut trips: Vec<_> = graph.completed_call_paths().collect();
+        trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
+        let paths = trips.into_iter().filter_map(|trip| {
+            let path = graph.critical_path(trip);
+            if let Some(key) = selected_key {
+                let boundaries = path_boundaries(
+                    graph,
+                    &links,
+                    &path,
+                    trip.activation_wake_site,
+                    Some(trip.completion_wake_site),
+                );
+                if path_key(graph, trip.client_process_id, true, &boundaries).as_ref() != Some(key)
+                {
+                    return None;
+                }
+            }
+            if !seen.insert((
+                trip.client_thread_id,
+                trip.start_ns,
+                trip.response_wake_ns,
+                graph.wake_sites[trip.activation_wake_site].wakee_thread_id,
+            )) {
+                return None;
+            }
+            Some((
+                path,
+                trip.client_process_id,
+                true,
+                trip.activation_wake_site,
+                Some(trip.completion_wake_site),
+            ))
+        });
+        latency_patterns(graph, paths)
     } else {
         latency_candidates(graph)
     };
@@ -87,13 +172,23 @@ fn prepare_analysis_for_mode(
         latency,
         selected_patterns,
         scheduling,
-        cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
+        cpu: if mode == ReportMode::Latency {
+            CpuReport::default()
+        } else {
+            prepare_cpu_report(graph, inventory.duration_ns(), limit)
+        },
         automatic: mode != ReportMode::Explicit,
+        latency_only: mode == ReportMode::Latency,
     }
 }
 
 pub(super) fn latency_candidates(graph: &GraphBuilder) -> LatencyCandidates {
-    let round_trips = graph.confident_round_trips().map(|trip| {
+    let mut trips: Vec<_> = graph
+        .confident_round_trips()
+        .chain(graph.call_paths.iter().filter(|trip| trip.request_scoped))
+        .collect();
+    trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
+    let round_trips = trips.into_iter().map(|trip| {
         (
             graph.critical_path(trip),
             trip.client_process_id,
@@ -121,6 +216,18 @@ pub(super) fn append_diagnosis_stack_requests(
 ) {
     for &index in &prepared.selected_patterns {
         let group = &prepared.latency.patterns[index];
+        if let Some(route) = representative_route(group)
+            && let Some(BoundaryEvidence::Wake { site, .. }) = route.boundaries.first()
+        {
+            let caller = &graph.wake_sites[*site];
+            append_stack_requests(
+                caller.thread_id,
+                caller.process_id,
+                &caller.kernel_stack,
+                &caller.user_stack,
+                requests,
+            );
+        }
         for visit in expanded_visits(group) {
             let pattern = &group.visits[visit];
             for stack_node in diagnosis_stack_nodes(pattern) {
@@ -350,6 +457,7 @@ pub(super) fn latency_patterns(
 ) -> LatencyCandidates {
     let links = graph_links(graph);
     let mut patterns: HashMap<PathKey, LatencyPattern> = HashMap::new();
+    let mut seen = HashSet::new();
     let mut incomplete_paths = 0;
     for (path, source_process_id, returns_to_source, activation, completion) in paths {
         let span_ns = path.iter().map(PathSegment::duration_ns).sum();
@@ -369,6 +477,16 @@ pub(super) fn latency_patterns(
             incomplete_paths += 1;
             continue;
         };
+        let site = &graph.wake_sites[activation];
+        if !seen.insert((
+            key.clone(),
+            path.first().map(|s| s.start_ns),
+            path.last().map(|s| s.end_ns),
+            site.thread_id,
+            site.wakee_thread_id,
+        )) {
+            continue;
+        }
         let pattern = patterns.entry(key).or_default();
         pattern.round_trip = returns_to_source;
         let route = pattern.routes.entry(thread_path).or_default();

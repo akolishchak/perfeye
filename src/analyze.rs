@@ -18,6 +18,7 @@ pub struct Trace {
     processes: Vec<ProcessSummary>,
     eligible: HashSet<i32>,
     recurring_waits: OnceLock<Arc<HashSet<(u64, u64)>>>,
+    workers: OnceLock<Arc<crate::workers::Workers>>,
     start_ns: u64,
 }
 
@@ -67,6 +68,7 @@ impl Trace {
             processes,
             eligible,
             recurring_waits: OnceLock::new(),
+            workers: OnceLock::new(),
             start_ns,
         })
     }
@@ -99,12 +101,16 @@ impl Trace {
         let recurring_waits = self
             .recurring_waits
             .get_or_init(|| Arc::new(self.inventory.recurring_waits()));
+        let workers = self
+            .workers
+            .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.inventory)));
         let mut graph = GraphBuilder::new(
             target.process_id,
             target.process_name.clone(),
             &self.inventory.threads,
         )
-        .with_recurring_waits(Arc::clone(recurring_waits));
+        .with_recurring_waits(Arc::clone(recurring_waits))
+        .with_workers(Arc::clone(workers));
         if self.start_ns == 0 {
             self.prepared.read(&mut graph)?;
         } else {

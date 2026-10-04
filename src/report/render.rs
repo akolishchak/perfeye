@@ -143,10 +143,15 @@ pub(super) fn print_latency_diagnoses(
             continue;
         };
         let caller = (activation.process_id, activation.thread_id);
+        let target_pid = if prepared.latency_only {
+            activation.wakee_process_id
+        } else {
+            graph.target_pid
+        };
         let label = |thread: (i32, u64)| {
             let role = if thread == caller {
                 "caller "
-            } else if thread.0 == graph.target_pid {
+            } else if thread.0 == target_pid {
                 "target "
             } else {
                 ""
@@ -160,6 +165,15 @@ pub(super) fn print_latency_diagnoses(
             )
         };
         println!("      {}", label(caller));
+        println!("        {}", color("caller stack:", DIM));
+        print_compact_stack(
+            activation.thread_id,
+            activation.process_id,
+            &activation.kernel_stack,
+            &activation.user_stack,
+            &resolved,
+            "          ",
+        );
         let expanded = expanded_visits(pattern);
         let mut last_thread = caller;
         for (visit, (&node_id, work)) in route.visits.iter().zip(&pattern.visits).enumerate() {
@@ -280,17 +294,7 @@ fn print_visit_evidence(
                     key.thread_id.expect("CPU contributors have a thread"),
                 );
                 if let Some(site) = &assessment.site {
-                    let node = &graph.nodes[site.representative_node];
-                    if has_resolved_frame(
-                        node.thread_id,
-                        node.process_id,
-                        preferred_stack(node).1,
-                        resolved,
-                    ) {
-                        print_preemption_action_stack(graph, site, &assessment, resolved);
-                    } else {
-                        print_insufficient_preemption_evidence(&assessment);
-                    }
+                    print_preemption_action_stack(graph, site, &assessment, resolved);
                 } else {
                     print_insufficient_preemption_evidence(&assessment);
                 }
@@ -361,19 +365,6 @@ pub(super) fn print_action_stack(
     resolved: &HashMap<SymbolRequest, &Option<String>>,
 ) {
     let node = &graph.nodes[stack_node];
-    let (user, _) = preferred_stack(node);
-    if !user
-        && !has_resolved_stack(
-            node.thread_id,
-            node.process_id,
-            &node.kernel_stack,
-            &node.user_stack,
-            resolved,
-        )
-    {
-        println!("          code not localized: captured kernel stack has no resolved frame");
-        return;
-    }
     print_compact_stack(
         node.thread_id,
         node.process_id,
@@ -420,7 +411,7 @@ pub(super) fn print_insufficient_preemption_evidence(assessment: &PreemptionAsse
         return;
     }
     println!(
-        "        CPU code not localized: no resolved stack at {} observed preemption(s)",
+        "        CPU code not localized: no stack captured at {} observed preemption(s)",
         assessment.preemptions,
     );
 }

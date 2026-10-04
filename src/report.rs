@@ -170,6 +170,7 @@ pub struct PreparedReport {
     scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
     automatic: bool,
+    latency_only: bool,
 }
 
 struct PreemptionAssessment {
@@ -213,41 +214,46 @@ pub fn print_analysis(
     symbols: &[Option<String>],
     cpu_first: bool,
 ) {
-    let runs: Vec<_> = graph
-        .complete_nodes(StateKind::Run)
-        .filter(|node| graph.is_target_node(node))
-        .collect();
-    let expected_user = runs.iter().filter(|run| run.user_stack_expected).count();
-    let user_stacks = runs
-        .iter()
-        .filter(|run| run.user_stack_expected && !run.user_stack.is_empty())
-        .count();
-    let kernel_only_stacks = runs
-        .iter()
-        .filter(|run| {
-            run.user_stack_expected && run.user_stack.is_empty() && !run.kernel_stack.is_empty()
-        })
-        .count();
     println!();
+    let heading = if prepared.latency_only {
+        "LATENCY".to_owned()
+    } else {
+        format!("{} (pid {})", graph.target_name, graph.target_pid)
+    };
     println!(
-        "{} {} (pid {}) — {} trace",
+        "{} {heading} — {} trace",
         color("PERFSCAN", BOLD),
-        graph.target_name,
-        graph.target_pid,
         format_duration(inventory.duration_ns())
     );
-    if graph.ambiguous_root_count() > 0 {
-        println!(
-            "{} {} ambiguous episode path(s) excluded",
-            color("WARNING:", WARNING),
-            graph.ambiguous_root_count(),
-        );
-    }
-    if user_stacks < expected_user {
-        let missing = expected_user.saturating_sub(user_stacks + kernel_only_stacks);
-        println!(
-            "Target switch-out stacks: {user_stacks} user, {kernel_only_stacks} kernel-only, {missing} missing"
-        );
+    if !prepared.latency_only {
+        let runs: Vec<_> = graph
+            .complete_nodes(StateKind::Run)
+            .filter(|node| graph.is_target_node(node))
+            .collect();
+        let expected_user = runs.iter().filter(|run| run.user_stack_expected).count();
+        let user_stacks = runs
+            .iter()
+            .filter(|run| run.user_stack_expected && !run.user_stack.is_empty())
+            .count();
+        let kernel_only_stacks = runs
+            .iter()
+            .filter(|run| {
+                run.user_stack_expected && run.user_stack.is_empty() && !run.kernel_stack.is_empty()
+            })
+            .count();
+        if graph.ambiguous_root_count() > 0 {
+            println!(
+                "{} {} ambiguous episode path(s) excluded",
+                color("WARNING:", WARNING),
+                graph.ambiguous_root_count(),
+            );
+        }
+        if user_stacks < expected_user {
+            let missing = expected_user.saturating_sub(user_stacks + kernel_only_stacks);
+            println!(
+                "Target switch-out stacks: {user_stacks} user, {kernel_only_stacks} kernel-only, {missing} missing"
+            );
+        }
     }
     if inventory.loss_markers > 0
         || inventory.timestamp_regressions > 0
@@ -271,7 +277,9 @@ pub fn print_analysis(
         print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
     } else {
         print_latency_diagnoses(inventory, graph, prepared, symbol_requests, symbols);
-        print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+        if !prepared.latency_only {
+            print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+        }
     }
 }
 

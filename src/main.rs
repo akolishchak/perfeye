@@ -150,7 +150,12 @@ fn run() -> Result<(), String> {
         let detail_ids: Vec<_> = result
             .details
             .iter()
-            .map(|detail| result.analyses[detail.index].summary.process.process_id)
+            .map(|detail| {
+                (
+                    result.analyses[detail.index].summary.process.process_id,
+                    detail.kind == DetailKind::Cpu || !result.automatic,
+                )
+            })
             .collect();
         report::print_overview(
             scan.prepared_trace(),
@@ -180,6 +185,7 @@ fn run() -> Result<(), String> {
             options.top,
             result.automatic,
             detail.kind == DetailKind::Cpu,
+            detail.finding.map(|index| &result.subpaths[index]),
         );
     }
     Ok(())
@@ -192,11 +198,12 @@ fn print_analysis(
     top: usize,
     automatic: bool,
     cpu_first: bool,
+    finding: Option<&report::subpaths::Finding>,
 ) {
-    let prepared = if automatic && cpu_first {
-        report::prepare_automatic_cpu_analysis(inventory, graph, top)
+    let prepared = if let Some(finding) = finding {
+        report::prepare_latency_finding(inventory, graph, finding)
     } else if automatic {
-        report::prepare_automatic_latency_analysis(inventory, graph, top)
+        report::prepare_automatic_cpu_analysis(inventory, graph, top)
     } else {
         report::prepare_analysis(inventory, graph, top)
     };

@@ -31,6 +31,802 @@ fn threads(entries: &[(u64, i32)]) -> HashMap<u64, ThreadInfo> {
         .collect()
 }
 
+// Two job-queue waits surround each worker's work. The caller waits first for
+// the dispatcher's acknowledgement, then for the delegated worker's result.
+fn delegated_reply_events() -> Vec<(Event, Vec<u64>)> {
+    vec![
+        (switch(0, 20, 10), vec![]),
+        (
+            switch_with_reason(1, 10, 11, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (
+            switch_with_reason(2, 11, 20, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (wake(10, 20, 10), vec![700]),
+        (
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(15, 10, 11), vec![300]),
+        (wake(18, 10, 20), vec![400]),
+        (
+            switch_with_reason(19, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (
+            switch_with_reason(21, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        // Posting another job is not a reply that ends worker 11's request.
+        (wake(23, 11, 10), vec![300]),
+        (wake(30, 11, 20), vec![500]),
+        (
+            switch_with_reason(31, 11, 10, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (
+            switch_with_reason(32, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+    ]
+}
+
+fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
+    let mut inventory = crate::inventory::Inventory::default();
+    for (event, stack) in events {
+        if let Some(handle) = inventory.event(event.clone()).unwrap() {
+            inventory.stack(
+                &[handle],
+                StackKind::User,
+                stack.clone(),
+                StackTiming::AtEvent,
+            );
+        }
+    }
+    let workers = crate::workers::Workers::discover(&inventory);
+    let mut graph = GraphBuilder::new(pid, "target".into(), &inventory.threads)
+        .with_recurring_waits(Arc::new(inventory.recurring_waits()))
+        .with_workers(Arc::new(workers));
+    for (event, stack) in events {
+        if let Some(handle) = graph.event(event.clone()).unwrap() {
+            graph.stack(
+                &[handle],
+                StackKind::User,
+                stack.clone(),
+                StackTiming::AtEvent,
+            );
+        }
+    }
+    graph.finalize();
+    graph
+}
+
+#[test]
+fn delegated_worker_result_completes_after_the_dispatchers_early_reply() {
+    let graph = graph_with_workers(1, &delegated_reply_events());
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 1);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (10, 30));
+    assert_eq!(
+        graph.round_trip_route(trips[0]),
+        [(2, 20), (1, 10), (1, 11), (2, 20)]
+    );
+}
+
+#[test]
+fn a_delegated_worker_need_not_reply_to_its_dispatcher() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns != 23);
+    let graph = graph_with_workers(1, &events);
+    assert!(graph.workers.activations.contains(&(10, 11, 15)));
+    let call = graph
+        .completed_call_paths()
+        .find(|call| call.start_ns == 10)
+        .unwrap();
+    assert_eq!(call.response_wake_ns, 30);
+    assert_eq!(
+        graph.round_trip_route(call),
+        [(2, 20), (1, 10), (1, 11), (2, 20)]
+    );
+    assert!(
+        graph
+            .completed_call_paths()
+            .all(|call| call.response_wake_ns != 18)
+    );
+}
+
+#[test]
+fn a_delegated_job_can_span_three_processes() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns != 23);
+    for (event, _) in &mut events {
+        if event.thread_id == 11 {
+            event.process_id = 3;
+        }
+    }
+    let graph = graph_with_workers(1, &events);
+    let call = graph
+        .completed_call_paths()
+        .find(|call| call.start_ns == 10)
+        .unwrap();
+    assert_eq!(call.response_wake_ns, 30);
+    assert_eq!(
+        graph.round_trip_route(call),
+        [(2, 20), (1, 10), (3, 11), (2, 20)]
+    );
+}
+
+#[test]
+fn a_delegated_result_can_return_through_the_dispatcher() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns < 20);
+    events.extend([
+        (
+            switch_with_reason(21, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(25, 11, 10), vec![500]),
+        (
+            switch_with_reason(26, 11, 10, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (wake(30, 10, 20), vec![400]),
+        (
+            switch_with_reason(31, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+    ]);
+    let graph = graph_with_workers(1, &events);
+    let call = graph
+        .completed_call_paths()
+        .find(|call| call.start_ns == 10)
+        .unwrap();
+    assert_eq!(call.response_wake_ns, 30);
+    assert_eq!(
+        graph.round_trip_route(call),
+        [(2, 20), (1, 10), (1, 11), (1, 10), (2, 20)]
+    );
+    assert!(
+        graph
+            .completed_call_paths()
+            .all(|call| call.response_wake_ns != 18)
+    );
+}
+
+#[test]
+fn a_later_worker_wake_does_not_extend_its_completed_delegated_job() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns != 23 && event.timestamp_ns != 31);
+    events.extend([
+        (
+            switch_with_reason(34, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(40, 11, 20), vec![500]),
+        (
+            switch_with_reason(41, 11, 20, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+    ]);
+    let graph = graph_with_workers(1, &events);
+    assert_eq!(
+        graph.workers.returns.get(&(20, 10, 10)),
+        Some(&(11, 20, 30))
+    );
+    let call = graph
+        .completed_call_paths()
+        .find(|call| call.start_ns == 10)
+        .unwrap();
+    assert_eq!(call.response_wake_ns, 30);
+}
+
+#[test]
+fn full_user_receive_stacks_are_shared_only_within_the_same_process() {
+    let mut events = delegated_reply_events();
+    // Worker 12 is captured entering the queue only once. Worker 11's
+    // demonstrated full receive stack identifies that same queue on 12.
+    events.extend([
+        (switch(33, 20, 12), vec![]),
+        (
+            switch_with_reason(35, 12, 20, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (wake(40, 10, 12), vec![300]),
+        (wake(45, 12, 20), vec![500]),
+    ]);
+    for (event, _) in &mut events {
+        if event.thread_id == 12 {
+            event.process_id = 1;
+        }
+    }
+    assert!(
+        graph_with_workers(1, &events)
+            .workers
+            .activations
+            .contains(&(10, 12, 40))
+    );
+    for (event, _) in &mut events {
+        if event.thread_id == 12 {
+            event.process_id = 3;
+        }
+    }
+    assert!(
+        !graph_with_workers(1, &events)
+            .workers
+            .activations
+            .contains(&(10, 12, 40))
+    );
+}
+
+#[test]
+fn overlapping_delegated_jobs_from_one_caller_finish_separately() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns < 20);
+    events.splice(
+        0..0,
+        [
+            (switch(0, 0, 12), vec![]),
+            (
+                switch_with_reason(0, 12, 20, RunEnd::Blocked),
+                vec![120, 220, 221],
+            ),
+        ],
+    );
+    events.extend([
+        (wake(20, 20, 10), vec![700]),
+        (
+            switch_with_reason(21, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (switch(24, 11, 10), vec![]),
+        (wake(25, 10, 12), vec![300]),
+        (wake(28, 10, 20), vec![400]),
+        (
+            switch_with_reason(29, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (
+            switch_with_reason(31, 20, 12, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(40, 12, 20), vec![500]),
+        (
+            switch_with_reason(41, 12, 20, RunEnd::Blocked),
+            vec![120, 220, 221],
+        ),
+        (
+            switch_with_reason(43, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(50, 11, 20), vec![500]),
+        (
+            switch_with_reason(51, 11, 20, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+    ]);
+    for (event, _) in &mut events {
+        if event.thread_id == 12 {
+            event.process_id = 1;
+        }
+    }
+    let graph = graph_with_workers(1, &events);
+    let calls = graph
+        .completed_call_paths()
+        .filter(|call| call.client_thread_id == 20)
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    for (start, end, worker) in [(10, 50, 11), (20, 40, 12)] {
+        let call = calls.iter().find(|call| call.start_ns == start).unwrap();
+        assert_eq!(call.response_wake_ns, end);
+        assert_eq!(
+            graph.round_trip_route(call),
+            [(2, 20), (1, 10), (1, worker), (2, 20)]
+        );
+    }
+}
+
+#[test]
+fn delegated_reply_does_not_open_a_request_in_the_reverse_direction() {
+    let graph = graph_with_workers(2, &delegated_reply_events());
+    assert_eq!(graph.client_roots, 0);
+    assert_eq!(graph.confident_round_trips().count(), 0);
+    assert_eq!(graph.confident_fallback_bursts().count(), 0);
+}
+
+#[test]
+fn successive_delegated_jobs_have_separate_completed_paths() {
+    let mut events = delegated_reply_events();
+    events.extend([
+        (wake(70, 20, 10), vec![700]),
+        (
+            switch_with_reason(72, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(75, 10, 11), vec![300]),
+        (wake(78, 10, 20), vec![400]),
+        (
+            switch_with_reason(79, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (
+            switch_with_reason(81, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(83, 11, 10), vec![300]),
+        (wake(90, 11, 20), vec![500]),
+        (
+            switch_with_reason(91, 11, 10, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (
+            switch_with_reason(92, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+    ]);
+    let graph = graph_with_workers(1, &events);
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 2);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (10, 30));
+    assert_eq!((trips[1].start_ns, trips[1].response_wake_ns), (70, 90));
+}
+
+#[test]
+fn a_recurring_callers_reply_wait_is_not_a_worker_job_queue() {
+    let mut events = delegated_reply_events();
+    // Reusing a receive site for both the acknowledgement and final result
+    // does not turn the caller into a worker receiving jobs from its callees.
+    events
+        .iter_mut()
+        .filter(|(event, _)| matches!(event.timestamp_ns, 12 | 21))
+        .for_each(|(_, stack)| *stack = vec![700, 800]);
+    let graph = graph_with_workers(1, &events);
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 1);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (10, 30));
+    assert_eq!(graph_with_workers(2, &events).client_roots, 0);
+}
+
+#[test]
+fn target_initiated_call_keeps_the_dispatcher_and_delegated_worker() {
+    let graph = graph_with_workers(2, &delegated_reply_events());
+    let trip = graph
+        .call_paths
+        .iter()
+        .find(|trip| trip.start_ns == 10)
+        .unwrap();
+    assert_eq!(trip.response_wake_ns, 30);
+    assert_eq!(
+        graph.round_trip_route(trip),
+        [(2, 20), (1, 10), (1, 11), (2, 20)]
+    );
+    assert!(graph.call_paths.iter().all(|trip| trip.start_ns != 18));
+}
+
+#[test]
+fn repeated_service_replies_do_not_identify_the_client_as_a_worker() {
+    let events = [
+        (switch(0, 20, 10), vec![]),
+        (wake(1, 10, 20), vec![700]),
+        (
+            switch_with_reason(2, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 300],
+        ),
+        (wake(4, 20, 10), vec![800]),
+        (switch(5, 20, 10), vec![]),
+        (wake(6, 10, 20), vec![700]),
+        (
+            switch_with_reason(7, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 300],
+        ),
+        (wake(9, 20, 10), vec![800]),
+        (switch(10, 20, 10), vec![]),
+        (wake(11, 10, 20), vec![700]),
+        (
+            switch_with_reason(12, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 300],
+        ),
+    ];
+    let graph = graph_with_workers(1, &events);
+    assert!(
+        graph
+            .workers
+            .activations
+            .iter()
+            .all(|&(_, thread, _)| thread != 10)
+    );
+    assert!(
+        graph
+            .workers
+            .job_ends
+            .iter()
+            .all(|&(thread, _)| thread != 10)
+    );
+}
+
+#[test]
+fn indirect_replies_do_not_turn_callback_waits_into_job_queues() {
+    for preempted in [false, true] {
+        let mut events = vec![
+            (switch(0, 30, 10), vec![]),
+            (
+                switch_with_reason(1, 10, 30, RunEnd::Blocked),
+                vec![100, 200, 201, 202],
+            ),
+        ];
+        for start in [10, 100] {
+            events.extend([
+                (wake(start, 30, 10), vec![500]),
+                (
+                    switch_with_reason(start + 2, 30, 10, RunEnd::Blocked),
+                    vec![500, 501],
+                ),
+                (wake(start + 4, 10, 11), vec![300, 400, 401, 200, 201, 202]),
+            ]);
+            if preempted {
+                events.extend([
+                    (
+                        switch_with_reason(start + 4, 10, 11, RunEnd::Preempted),
+                        vec![],
+                    ),
+                    (switch(start + 5, 11, 10), vec![]),
+                ]);
+            }
+            events.extend([
+                (
+                    switch_with_reason(start + 6, 10, 11, RunEnd::Blocked),
+                    vec![300, 400, 401, 200, 201, 202],
+                ),
+                (wake(start + 7, 11, 20), vec![600]),
+                (switch(start + 8, 11, 20), vec![]),
+                (wake(start + 10, 20, 10), vec![700]),
+                (switch(start + 11, 20, 10), vec![]),
+                (wake(start + 13, 10, 30), vec![800]),
+                (
+                    switch_with_reason(start + 14, 10, 30, RunEnd::Blocked),
+                    vec![100, 200, 201, 202],
+                ),
+            ]);
+        }
+        events.push((wake(200, 30, 0), vec![500]));
+        let graph = graph_with_workers(1, &events);
+        for start in [10, 100] {
+            assert!(graph.workers.replies.contains(&(20, 10, start + 10)));
+            assert!(!graph.workers.activations.contains(&(20, 10, start + 10)));
+            assert!(!graph.workers.job_ends.contains(&(10, start + 6)));
+            assert!(graph.workers.job_waits.contains(&(10, start + 6)));
+            assert!(graph.workers.job_ends.contains(&(10, start + 14)));
+            assert!(!graph.workers.job_waits.contains(&(10, start + 14)));
+        }
+        assert!(
+            graph
+                .completed_call_paths()
+                .all(|call| call.client_thread_id != 20)
+        );
+        for start in [10, 100] {
+            let call = graph
+                .completed_call_paths()
+                .find(|call| call.start_ns == start && call.client_thread_id == 30)
+                .unwrap();
+            assert_eq!(call.response_wake_ns, start + 13);
+        }
+    }
+}
+
+#[test]
+fn a_helper_notification_does_not_close_a_callees_running_branch() {
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (11, 1), (20, 2)]))
+        .with_workers(Arc::default());
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 11),
+        wake(20, 11, 20),
+        switch(21, 10, 20),
+        switch_with_reason(25, 20, 10, RunEnd::Blocked),
+        wake(30, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
+    assert!(
+        graph
+            .round_trips
+            .iter()
+            .all(|trip| trip.response_wake_ns != 20)
+    );
+    assert!(
+        graph
+            .round_trips
+            .iter()
+            .any(|trip| trip.start_ns == 10 && trip.response_wake_ns == 30)
+    );
+}
+
+#[test]
+fn workers_can_receive_jobs_at_multiple_demonstrated_wait_sites() {
+    let events = [
+        (switch(0, 20, 10), vec![]),
+        (
+            switch_with_reason(1, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 300],
+        ),
+        (wake(10, 20, 10), vec![700]),
+        (
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(18, 10, 20), vec![800]),
+        (
+            switch_with_reason(19, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 300],
+        ),
+        (wake(30, 20, 10), vec![700]),
+        (
+            switch_with_reason(31, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(32, 10, 20), vec![800]),
+        (
+            switch_with_reason(33, 10, 20, RunEnd::Blocked),
+            vec![101, 201, 301, 400],
+        ),
+        (wake(40, 20, 10), vec![700]),
+        (
+            switch_with_reason(41, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(45, 10, 20), vec![800]),
+        (
+            switch_with_reason(46, 10, 20, RunEnd::Blocked),
+            vec![101, 201, 301, 400],
+        ),
+        (wake(50, 20, 11), vec![900]),
+    ];
+    let graph = graph_with_workers(1, &events);
+    for time in [1, 19, 33, 46] {
+        assert!(graph.workers.job_ends.contains(&(10, time)));
+    }
+}
+
+#[test]
+fn a_process_exit_does_not_extend_a_job_through_its_idle_wait() {
+    let workers = crate::workers::Workers {
+        job_ends: HashSet::from([(10, 22)]),
+        ..Default::default()
+    };
+    let mut graph = GraphBuilder::new(2, "caller".into(), &threads(&[(10, 1), (20, 2)]))
+        .with_workers(Arc::new(workers));
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(20, 10, 20),
+        switch_with_reason(22, 10, 20, RunEnd::Blocked),
+        switch_with_reason(24, 20, 0, RunEnd::Blocked),
+        wake(30, 0, 10),
+        switch(32, 0, 10),
+        event(
+            40,
+            10,
+            EventKind::Wake {
+                wakee: 20,
+                waker: Some(10),
+                reason: Some(WakeReason::ThreadExit),
+            },
+        ),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let call = graph
+        .completed_call_paths()
+        .find(|trip| trip.start_ns == 10)
+        .unwrap();
+    assert_eq!(call.response_wake_ns, 20);
+    assert_eq!(graph.critical_path_ns(call), Some(10));
+    assert!(
+        graph
+            .completed_call_paths()
+            .all(|trip| trip.response_wake_ns != 40)
+    );
+}
+
+#[test]
+fn completing_a_nested_call_preserves_its_enclosing_request() {
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (20, 2), (30, 3)]))
+        .with_workers(Arc::default());
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 30),
+        switch_with_reason(16, 10, 30, RunEnd::Blocked),
+        wake(20, 30, 10),
+        switch_with_reason(21, 30, 10, RunEnd::Blocked),
+        wake(30, 10, 20),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let outer = graph.round_trips.first().unwrap();
+    assert_eq!((outer.start_ns, outer.response_wake_ns), (10, 30));
+    assert_eq!(
+        graph.round_trip_route(outer),
+        [(2, 20), (1, 10), (3, 30), (1, 10), (2, 20)]
+    );
+    assert!(outer.request_scoped);
+    let inner = graph.call_paths.first().unwrap();
+    assert_eq!((inner.start_ns, inner.response_wake_ns), (15, 20));
+    assert_eq!(graph.round_trip_route(inner), [(1, 10), (3, 30), (1, 10)]);
+}
+
+#[test]
+fn scoped_and_context_branches_keep_their_own_predecessors() {
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (20, 2)]))
+        .with_workers(Arc::default());
+    graph.event(wake(10, 20, 10)).unwrap();
+    graph
+        .event(switch_with_reason(12, 20, 10, RunEnd::Blocked))
+        .unwrap();
+    let node = graph.active_by_thread[&10];
+    let mut alternative = graph.nodes[node].paths[0].clone();
+    alternative.linked = false;
+    alternative.score_before_ns = 100;
+    graph.nodes[node].paths.push(alternative);
+    graph.event(switch(15, 10, 10)).unwrap();
+    graph.event(wake(20, 10, 20)).unwrap();
+    let scoped = graph.completed_call_paths().next().unwrap();
+    assert_eq!(graph.critical_path_ns(scoped), Some(10));
+    let context = graph.round_trips.first().unwrap();
+    assert!(!context.request_scoped);
+    assert_eq!(graph.critical_path_ns(context), Some(108));
+    assert_ne!(
+        scoped.terminal.as_ref().unwrap().path,
+        context.terminal.as_ref().unwrap().path
+    );
+}
+
+#[test]
+fn a_trained_worker_keeps_jobs_that_block_internally() {
+    let mut events = delegated_reply_events();
+    let final_reply = events
+        .iter()
+        .position(|(event, _)| event.timestamp_ns == 30)
+        .unwrap();
+    events.splice(
+        final_reply..final_reply,
+        [
+            (
+                switch_with_reason(25, 11, 10, RunEnd::Blocked),
+                vec![110, 210, 999, 900],
+            ),
+            (wake(27, 10, 11), vec![300]),
+            (
+                switch_with_reason(28, 10, 11, RunEnd::Blocked),
+                vec![100, 200, 201],
+            ),
+        ],
+    );
+    // Learn worker 11's outer job wait from an earlier complete call. Its
+    // later delegated job uses the same queue but also blocks inside the job.
+    for (event, _) in &mut events {
+        event.timestamp_ns += 10;
+    }
+    events.splice(
+        0..0,
+        [
+            (switch(0, 20, 11), vec![]),
+            (
+                switch_with_reason(2, 11, 10, RunEnd::Blocked),
+                vec![110, 210, 211],
+            ),
+            (wake(3, 10, 11), vec![300]),
+            (
+                switch_with_reason(4, 10, 11, RunEnd::Blocked),
+                vec![100, 200, 201],
+            ),
+            (wake(5, 11, 10), vec![300]),
+            (
+                switch_with_reason(6, 11, 20, RunEnd::Blocked),
+                vec![110, 210, 211],
+            ),
+        ],
+    );
+    let graph = graph_with_workers(1, &events);
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 1);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (20, 40));
+    assert!(trips[0].request_scoped);
+    assert!(graph.workers.job_waits.contains(&(11, 35)));
+    // An interrupt completion inside the demonstrated job retains its wait.
+    events
+        .iter_mut()
+        .find(|(event, _)| event.timestamp_ns == 37)
+        .unwrap()
+        .0
+        .kind = EventKind::Wake {
+        wakee: 11,
+        waker: None,
+        reason: Some(WakeReason::InterruptContext),
+    };
+    let graph = graph_with_workers(1, &events);
+    let trip = graph
+        .completed_call_paths()
+        .find(|trip| trip.start_ns == 20)
+        .unwrap();
+    assert_eq!(trip.response_wake_ns, 40);
+    assert_eq!(graph.critical_path_ns(trip), Some(20));
+}
+
+#[test]
+fn repeated_replies_from_one_worker_do_not_extend_a_completed_call() {
+    let events = vec![
+        (switch(0, 20, 10), vec![]),
+        (
+            switch_with_reason(1, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (wake(10, 20, 10), vec![700]),
+        (
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(18, 10, 20), vec![400]),
+        (switch(19, 10, 20), vec![]),
+        (
+            switch_with_reason(21, 20, 10, RunEnd::Blocked),
+            vec![700, 800],
+        ),
+        (wake(30, 10, 20), vec![500]),
+        (
+            switch_with_reason(31, 10, 20, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+    ];
+    let graph = graph_with_workers(1, &events);
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 1);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (10, 18));
+}
+
+#[test]
+fn short_wait_stacks_leave_the_existing_reply_boundary_unchanged() {
+    let mut events = delegated_reply_events();
+    for (event, stack) in &mut events {
+        if matches!(
+            event.kind,
+            EventKind::Switch {
+                reason: RunEnd::Blocked,
+                ..
+            }
+        ) {
+            stack.truncate(2);
+        }
+    }
+    let graph = graph_with_workers(1, &events);
+    let trips = graph.confident_round_trips().collect::<Vec<_>>();
+    assert_eq!(trips.len(), 1);
+    assert_eq!((trips[0].start_ns, trips[0].response_wake_ns), (10, 18));
+}
+
+#[test]
+#[ignore = "requires the saved trace.etl recording"]
+fn recorded_worker_uses_each_demonstrated_dispatch_wait() {
+    let trace = crate::Trace::open(std::path::Path::new("trace.etl"), 0).unwrap();
+    let base = trace.inventory().first_timestamp_ns.unwrap();
+    let graph = trace.analyze_target(5856).unwrap().graph;
+    assert!(
+        graph
+            .workers
+            .job_ends
+            .contains(&(1296, base + 2_185_673_400)),
+        "the demonstrated longer receive stack is also a job boundary"
+    );
+    assert!(
+        graph.completed_call_paths().all(|trip| {
+            trip.start_ns != base + 2_185_589_400 || trip.response_wake_ns < base + 3_046_146_400
+        }),
+        "the first job must not accumulate the later receive loop"
+    );
+}
+
 #[test]
 fn direct_blocking_switch_and_explicit_waker_need_no_platform_markers() {
     let threads = threads(&[(10, 1), (20, 2)]);

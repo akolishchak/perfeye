@@ -1,7 +1,52 @@
-# How perfscan currently builds latency paths
+# How perfscan builds and reports latency paths
 
-1. **Build one graph per target process.** Perfscan reads the trace in time order. A wake from another process into a target thread can open a request identified by the waking caller. The target's threads, and other threads reached through recorded wakes, carry that request through their CPU, READY, and WAIT intervals. Each interval stores its duration and, for each request it carries, a link to the preceding interval.
-2. **Handle two possible predecessors.** On a wake, the waking thread's current request and the woken thread's previous WAIT can both reach its new READY interval. If they are branches of the *same* request, the code keeps the one with the larger accumulated duration. This produces one ordered path without adding overlapping branch times. It is a heuristic: the other branch remains in the graph but is absent from this path, even if its work mattered.
-3. **Handle two different requests.** Caller A wakes target thread T1; caller B wakes target thread T2. T2 blocks while processing B, so its WAIT carries B's request. T1 then wakes T2 while processing A. T2's next READY interval now has two candidate predecessors: its own WAIT from B and T1's wake from A. T2 might resume B's work because T1 released a lock, or handle new work sent by T1 for A. The wake record identifies the threads but not which request T2's next work serves. The code carries both histories and marks them ambiguous when they meet at T2; those paths are excluded from reported latency groups. A repeated wait at the same stack can cause the older history to be dropped before this merge.
-4. **End and reconstruct the path.** A round trip ends when the target wakes its original waiting caller; the caller's later run is recorded separately. If target activity ends without a confirmed return, its last target block can end a fallback. From the chosen end, perfscan repeatedly follows the saved predecessor link, including links across thread wakes, until it reaches the initial wake into the target. It then reverses that single chain into time order. This is a backward walk through recorded links, not a search through every possible earlier branch.
-5. **Group occurrences for the report.** The detailed report groups paths from this target's graph by caller process, round-trip/fallback type, and ordered wake/block sites identified by raw stack addresses. It computes count and latency statistics, accumulates CPU/READY/WAIT time by thread visit, and shows a representative route. A missing required boundary stack prevents grouping. The summary separately groups completed round trips by thread route and uses a p95 occurrence for its state breakdown.
+1. **Read the inventory.** Record thread identities, CPU intervals, wakes and
+   their raw stacks. Identify repeated wait sites and demonstrated worker jobs.
+   This information is shared by the target graphs. See
+   [worker boundaries](worker-boundaries.md) for the detection rules.
+2. **Build a graph for each target process.** Replay events in time order. Track
+   every target thread and other threads reached through recorded wakes. Each
+   interval is RUN, READY or WAIT. A request stores its initial wake, calling
+   thread and called thread; its history follows the intervals and wake links.
+3. **Start separate calls.** An external wake into the target can start a
+   request. A demonstrated new worker job or a target calling another thread
+   can also start an independent, nested call. Recognized replies return to
+   existing callers. Different requests reaching the same interval retain
+   separate histories.
+4. **Choose predecessors at each wake.** The recipient's preceding WAIT and the
+   waking thread's history can both reach the new READY interval. For each
+   request, retain the predecessor with the greatest accumulated time. Keep a
+   separately linked branch when the longer branch includes unmatched recurring
+   waits. Save the exact predecessor interval and history index. Overlapping
+   branch durations are not added together.
+5. **Apply call boundaries.** Returning to a learned worker dispatch wait ends
+   that job's branch. Internal job waits retain it. A dispatcher's early reply
+   leaves a delegated worker's later reply available. A result returning through
+   the dispatcher restores its original job. A helper's unconfirmed notification
+   can be saved separately while the original callee continues working. Idle
+   receive waits end the worker branch; later jobs do not extend it.
+6. **Save completed and unfinished calls.** A recorded wake back to the original
+   waiting caller supplies a completion candidate. Nested calls and separate
+   returns are saved independently. A request without a confirmed return can
+   become a fallback at its last active target interval. Starting another
+   request preserves other unfinished histories.
+7. **Reconstruct each candidate.** Starting at its saved end, repeatedly follow
+   predecessor links back to the initial wake. This walks the whole stored
+   chain, including dependencies outside the target. Reverse it into time order.
+   The latency is the sum of the selected RUN, READY and WAIT intervals.
+8. **Group and rank the completed calls.** A group uses the caller PID and the
+   ordered participant PIDs and full raw wake/block stack signatures. Repeated
+   observations of the same call are counted once. When several target graphs
+   provide views of a group, use the view with the greatest summed call time.
+   Rank groups by that total. The summary and its numbered detail use the same
+   occurrences and actual p95 route. Details combine adjacent intervals on one
+   thread, but split at external wakes and show the waking thread before the
+   resumed thread. Significant contributions receive stack detail. CPU usage
+   is measured and ranked separately. The summary shows the initial caller's
+   call site; each latency detail also shows its caller stack. Latency details
+   describe the selected path, not the process graph that supplied it. Process
+   CPU totals and stacks have their own numbered details.
+
+Calls can be nested and share work; totals across groups are not additive. A
+completed scheduler call describes recorded activity, including its waits. It
+does not by itself establish that the activity caused an application slowdown.
