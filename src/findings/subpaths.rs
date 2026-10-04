@@ -245,15 +245,15 @@ impl LatencyCollector {
         }
     }
 
-    /// Keep each group's fullest target view, remove duplicate occurrences, and return
-    /// up to `limit` groups ranked by summed path time. Nested groups can overlap,
-    /// so totals across findings must not be added together.
+    /// For each group, use the target graph with the greatest summed call time
+    /// after removing duplicate occurrences. Return up to `limit` groups ranked
+    /// by that total. Nested groups can overlap; totals across rows are not additive.
     pub fn findings(self, limit: usize) -> Vec<LatencyFinding> {
         let mut findings = Vec::new();
         for (key, mut samples) in self.groups {
-            // Target graphs are different views of the recording. Keep the
-            // fullest view of this group so its summary and detail use exactly
-            // the same observations. Distinct overlapping calls remain separate.
+            // Deduplicate exact call identities within each target view, then choose
+            // the view with the greatest summed path time. Mixing views would let
+            // the summary count calls that its selected detail graph cannot reproduce.
             samples.sort_by_key(|sample| {
                 (
                     sample.target_pid,

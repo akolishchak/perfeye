@@ -70,6 +70,40 @@ pub struct CompetitorStack {
 
 /// Reusable CPU and idle-interval index for optional READY analysis.
 /// The source inventory must remain unchanged while this index is used.
+///
+/// Path grouping does not scan competing CPU activity. Build this index once
+/// when those observations are needed, then reuse it for the selected visits.
+/// Visit times and READY evidence are summed across the group's occurrences;
+/// they are not measurements of its single p95 occurrence.
+///
+/// ```no_run
+/// use perfeye::{Trace, findings::{SchedulingIndex, latency_findings}};
+/// use std::path::Path;
+///
+/// # fn main() -> Result<(), String> {
+/// let trace = Trace::open(Path::new("trace.etl"), 0)?;
+/// let target = trace.analyze_target(1234)?;
+/// let mut latency = latency_findings(&target.graph);
+/// let index = SchedulingIndex::new(trace.inventory());
+/// if let Some(group) = latency.patterns.first_mut() {
+///     for visit in &mut group.visits {
+///         if visit.times.ready_ns == 0 { continue; }
+///         index.analyze_segment(trace.inventory(), visit);
+///         let evidence = visit.ready.as_ref().unwrap();
+///         if evidence.idle_events_seen {
+///             println!("{} of {} READY ns had no observed CPU idle",
+///                 evidence.saturated_ready_ns, visit.times.ready_ns);
+///         } else {
+///             println!("CPU idle coverage unavailable; saturation is unknown");
+///         }
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A competitor's CPU time can overlap another competitor's time on a different
+/// core. It describes observed occupancy, not that process's share of the delay.
 pub struct SchedulingIndex {
     idle_events_seen: bool,
     idle_ranges: Vec<(u64, u64)>,

@@ -59,6 +59,42 @@ pub fn observed_cpu_site<'a>(
 }
 
 /// Aggregate complete target RUN states; stacks are point observations, not CPU attribution.
+///
+/// Threads are ranked by measured execution time, even when stacks are missing.
+/// `observations` counts captures matching the full user stack, or the kernel
+/// stack when no user capture exists. It does not measure execution time there.
+///
+/// ```no_run
+/// use perfeye::{Trace, findings::{cpu_findings, observed_cpu_site}};
+/// use std::path::Path;
+///
+/// # fn main() -> Result<(), String> {
+/// let trace = Trace::open(Path::new("trace.etl"), 0)?;
+/// let target = trace.analyze_target(1234)?;
+/// let cpu = cpu_findings(&target.graph);
+/// if let Some(thread) = cpu.threads.first() {
+///     println!("Busiest tid {}: {} ns CPU, {} preemptions",
+///         trace.inventory().native_thread_id(thread.thread_id),
+///         thread.cpu_ns, thread.preemptions);
+///     match observed_cpu_site(thread, &target.graph) {
+///         Some(sample) => {
+///             let node = &target.graph.nodes[sample.node];
+///             let frames = if node.user_stack.is_empty() {
+///                 &node.kernel_stack
+///             } else {
+///                 &node.user_stack
+///             };
+///             println!("{} matching captures; frames: {:?}",
+///                 sample.observations, frames);
+///         }
+///         None => println!("CPU was measured, but no preemption stack was captured"),
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// See [`crate::reader`] for resolving the chosen capture's addresses.
 pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
     let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
     for run in graph

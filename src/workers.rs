@@ -249,10 +249,15 @@ impl Workers {
             ..Self::default()
         };
         struct Activation {
+            // Exact wake starting this job: (caller, receiving worker, timestamp).
             key: WakeKey,
             caller: u64,
+            // Job that handed work to this worker, indexed in activations.
             parent: Option<usize>,
+            // (job that sent the reply, its received-result count at that time, reply wake).
+            // Keep these together to distinguish an acknowledgement from a later result.
             reply: Option<(usize, usize, WakeKey)>,
+            // Accepted delegate replies received by this job's thread.
             results: usize,
         }
         let mut activations = Vec::<Activation>::new();
@@ -301,13 +306,15 @@ impl Workers {
                     returned = Some(index);
                     workers.replies.insert(key);
                     let job = job.unwrap();
-                    // A second reply needs a new delegate or a newly
-                    // returned delegate result, not just another wake.
+                    // A -> B -> C can reply directly C -> A or through C -> B -> A.
+                    // Replace B's early B -> A acknowledgement only after delegation
+                    // supplies a result; repeating B -> A alone must not extend the job.
                     if activation
                         .reply
                         .is_none_or(|(previous_job, previous_results, _)| {
-                            // A delegate's return, or the dispatcher's return
-                            // after receiving its result, already ends this job.
+                            // Only the job's own reply before receiving any results
+                            // can be an early acknowledgement. A delegate's reply,
+                            // or this job's reply after a result, is already final.
                             previous_job == index
                                 && previous_results == 0
                                 && (previous_job != job || previous_results != results)

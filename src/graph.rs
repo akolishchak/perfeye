@@ -83,8 +83,11 @@ pub struct WakeSite {
 
 #[derive(Clone, Debug)]
 struct Predecessor {
+    // Previous state traversed by this particular request, not any incoming graph edge.
     node: usize,
+    // Stop at the wake's timestamp, even if this RUN continued after sending it.
     until_ns: u64,
+    // Index into that node's paths: shared states can hold several request histories.
     path: usize,
 }
 
@@ -92,12 +95,17 @@ struct Predecessor {
 struct PathInfo {
     // Longest path for this request up to the start of the containing node.
     score_before_ns: u64,
+    // Index in GraphBuilder::roots, identifying the request's original activation.
     root: usize,
     ambiguous: bool,
+    // Thread awaiting this branch's return. For A -> B -> C, C's caller is B,
+    // while root still identifies A's request. Returning to B restores B's caller.
     caller: u64,
-    // A reply keeps this history available for reconstruction, but ends
-    // the returning thread's branch before its next job or idle wait.
+    // Whether this branch may extend. A reply stops the returning branch but keeps
+    // its saved predecessors; other branches of the same open request may continue.
     active: bool,
+    // Whether this history still passes the WAIT-continuation rules. Once cleared,
+    // it remains available as context but cannot enter completed_call_paths.
     linked: bool,
     predecessor: Option<Predecessor>,
 }
@@ -173,14 +181,18 @@ struct ClientRoot {
     client_recheck_pending: bool,
     completed: bool,
     fallback_completed: bool,
+    // Whether any branch of this request may continue; active is per-branch instead.
     open: bool,
-    // Target RUN/READY nodes currently carrying this request.
+    // Active target RUN/READY histories carrying this request. Zero records a
+    // possible fallback end; a later target activation clears that saved time.
     target_active_count: usize,
     target_dormant_since_ns: Option<u64>,
     target_terminal: Option<Candidate>,
     activation_wake_site: usize,
     // A nested call is a separate candidate, not a second outer request.
     nested: bool,
+    // Learned final reply after delegation: (waking thread, recipient, timestamp).
+    // An earlier dispatcher acknowledgement must not close this request.
     return_wake: Option<(u64, u64, u64)>,
 }
 
@@ -1159,6 +1171,8 @@ impl GraphBuilder {
         let key = (waker, wakee, at_ns);
         let worker_activation = self.workers.activations.contains(&key);
         let episode_boundary = reason != Some(WakeReason::ConditionRecheck);
+        // Handle replies before classifying new calls. Otherwise a worker's return
+        // to its caller could incorrectly start a request in the opposite direction.
         if has_waker
             && self.complete_client_returns(
                 wakee,
@@ -1195,6 +1209,9 @@ impl GraphBuilder {
         let mut continuation = old
             .map(|node| self.candidates(node, at_ns))
             .unwrap_or_default();
+        // Preserve linked status only for an in-job wait, a non-repeated wait with
+        // no identified waker, or a wake carrying this same linked request. Losing
+        // that status is permanent for this history; another linked branch can coexist.
         for path in &mut continuation {
             path.linked &= old.is_some_and(|node| {
                 let wait = (wakee, self.nodes[node].start_ns);

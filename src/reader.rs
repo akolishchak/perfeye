@@ -3,6 +3,42 @@
 //! `.etl` files use the Windows reader on any supported host. Other files use
 //! the host's native reader: Linux `perf.data` or macOS scheduler recordings.
 //! Reading and analysis keep raw addresses; symbol lookup is a separate operation.
+//!
+//! # Resolve a selected stack
+//!
+//! This example first selects the busiest thread and one observed preemption
+//! site, then resolves only that site's frames. Each address keeps its original
+//! process and internal thread identity for module lookup. The resulting locations
+//! follow request order; retain the raw address when no location is available.
+//!
+//! ```no_run
+//! use perfeye::{Trace, findings::{cpu_findings, observed_cpu_site}, reader::SymbolRequest};
+//! use std::path::Path;
+//!
+//! # fn main() -> Result<(), String> {
+//! let trace = Trace::open(Path::new("trace.etl"), 0)?;
+//! let target = trace.analyze_target(1234)?;
+//! let cpu = cpu_findings(&target.graph);
+//! if let Some(thread) = cpu.threads.first() {
+//!     if let Some(sample) = observed_cpu_site(thread, &target.graph) {
+//!         let node = &target.graph.nodes[sample.node];
+//!         let requests: Vec<_> = node.kernel_stack.iter().chain(&node.user_stack)
+//!             .map(|&address| SymbolRequest {
+//!                 thread_id: node.thread_id, process_id: node.process_id, address,
+//!             }).collect();
+//!         let locations = trace.prepared_trace().symbolicate(&requests)?;
+//!         for (request, location) in requests.iter().zip(&locations) {
+//!             println!("0x{:x}: {}", request.address,
+//!                 location.as_deref().unwrap_or("<unresolved>"));
+//!         }
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Lookup can read debug files, invoke platform tools, or download symbols;
+//! grouping and CPU measurement require none of those operations.
 
 pub use crate::platform::{
     PreparedTrace, prepare_trace, read_trace, symbolicate_trace, symbolicate_trace_with,

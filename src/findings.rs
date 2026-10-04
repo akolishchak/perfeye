@@ -5,6 +5,49 @@
 //! IDs identify individual lifetimes; use [`Inventory::native_thread_id`] for display.
 //! Stack signatures hash all frames of the preferred user stack, or the kernel
 //! stack when no user capture exists. Grouping also keeps process identities separate.
+//!
+//! # Inspect a completed path
+//!
+//! [`LatencyCollector`] ranks completed calls by their summed recorded time.
+//! [`latency_findings`] also includes fallbacks without a confirmed reply.
+//! A finding's `total` covers all its occurrences; `times` describes only its
+//! 95th-percentile occurrence. Its `route` includes recorded waking threads,
+//! while [`finding_path`] supplies the timed states of that same occurrence.
+//!
+//! ```no_run
+//! use perfeye::{Trace, findings::{LatencyCollector, finding_path, graph_links}};
+//! use std::path::Path;
+//!
+//! # fn main() -> Result<(), String> {
+//! let trace = Trace::open(Path::new("trace.etl"), 0)?;
+//! let target = trace.analyze_target(1234)?;
+//! let mut calls = LatencyCollector::default();
+//! calls.add_graph(&target.graph);
+//! let ranked = calls.findings(1);
+//! if let Some(finding) = ranked.first() {
+//!     assert_eq!(finding.times.total_ns(), finding.p95);
+//!     println!("{} calls, {} ns total; p95: CPU {} + READY {} + WAIT {} ns",
+//!         finding.count, finding.total, finding.times.run_ns,
+//!         finding.times.ready_ns, finding.times.wait_ns);
+//!     println!("Recorded route: {:?}", finding.route);
+//!     let links = graph_links(&target.graph);
+//!     if let Some((_, path, _)) = finding_path(&target.graph, &links, finding) {
+//!         assert_eq!(path.iter().map(|step| step.duration_ns()).sum::<u64>(), finding.p95);
+//!         for step in path {
+//!             let node = &target.graph.nodes[step.node];
+//!             println!("pid {}, tid {}: {} for {} ns", node.process_id,
+//!                 trace.inventory().native_thread_id(node.thread_id),
+//!                 node.kind.label(), step.duration_ns());
+//!         }
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A collector can receive several target graphs from the same recording. Use
+//! the returned `target_pid` to select the graph for details and stack indices.
+//! Nested calls can cover the same work, so totals across findings are not additive.
 
 use crate::event::WakeReason;
 use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind};
@@ -33,6 +76,20 @@ pub use subpaths::{LatencyCollector, LatencyFinding};
 
 #[derive(Clone, Copy, Default)]
 /// State durations in nanoseconds. READY and WAIT are distinct from CPU execution.
+///
+/// This path contains 2 ms of execution, 3 ms waiting for a CPU, and 5 ms blocked.
+/// Its total is 10 ms, but only 2 ms was CPU work.
+///
+/// ```
+/// use perfeye::{findings::StateTimes, graph::StateKind};
+///
+/// let mut times = StateTimes::default();
+/// times.add(StateKind::Run, 2_000_000);
+/// times.add(StateKind::Ready, 3_000_000);
+/// times.add(StateKind::Wait, 5_000_000);
+/// assert_eq!(times.total_ns(), 10_000_000);
+/// assert_eq!(times.run_ns, 2_000_000);
+/// ```
 pub struct StateTimes {
     /// CPU execution time.
     pub run_ns: u64,
