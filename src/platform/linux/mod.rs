@@ -72,7 +72,7 @@ impl TemporaryFile {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         for _ in 0..100 {
             let path = std::env::temp_dir().join(format!(
-                "perfscan-{}-{}{suffix}",
+                "perfeye-{}-{}{suffix}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
             ));

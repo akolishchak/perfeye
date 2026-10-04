@@ -1,6 +1,6 @@
-# perfscan
+# perfeye
 
-`perfscan` explains latency involving one process from recorded scheduler activity. It reconstructs when threads executed, waited for a CPU, or were blocked; follows work handed between threads and processes; and finds the sequence of work that determined how long an activation took.
+`perfeye` explains latency involving one process from recorded scheduler activity. It reconstructs when threads executed, waited for a CPU, or were blocked; follows work handed between threads and processes; and finds the sequence of work that determined how long an activation took.
 
 The process being investigated is called the **target**.
 
@@ -8,10 +8,10 @@ An external thread whose wake starts new target work is called a **client**. The
 
 ## Use as a library
 
-The `perfscan` package also provides a library. `Trace::open` reads a recording once; `Trace::analyze_target` can then analyze a chosen PID without reparsing it. `AnalysisSummary` provides the per-process overview. The `findings` module returns grouped latency contributions, CPU measurements, and raw stack evidence. Automatic target selection and terminal reporting belong to the binary.
+The `perfeye` package also provides a library. `Trace::open` reads a recording once; `Trace::analyze_target` can then analyze a chosen PID without reparsing it. `AnalysisSummary` provides the per-process overview. The `findings` module returns grouped latency contributions, CPU measurements, and raw stack evidence. Automatic target selection and terminal reporting belong to the binary.
 
 ```rust,no_run
-use perfscan::{Trace, findings::{latency_findings, cpu_findings, SchedulingIndex}};
+use perfeye::{Trace, findings::{latency_findings, cpu_findings, SchedulingIndex}};
 use std::path::Path;
 
 let trace = Trace::open(Path::new("trace.data"), 0)?;
@@ -44,29 +44,29 @@ For custom processing, `event`, `reader`, `inventory`, and `graph` expose lower-
 cargo build --release
 
 # List processes found in a trace.
-cargo run --release --bin perfscan -- processes TRACE
+cargo run --release --bin perfeye -- processes TRACE
 
 # Analyze one process by PID.
-cargo run --release --bin perfscan -- analyze TRACE --pid 1234
+cargo run --release --bin perfeye -- analyze TRACE --pid 1234
 
 # Analyze every process whose name is an exact or partial match.
-cargo run --release --bin perfscan -- analyze TRACE --process application
+cargo run --release --bin perfeye -- analyze TRACE --process application
 
 # Combine selectors. Repeating a name or PID adds its matches.
-cargo run --release --bin perfscan -- analyze TRACE \
+cargo run --release --bin perfeye -- analyze TRACE \
   --process firefox --process chrome --pid 1234
 
 # Find and rank target processes automatically.
-cargo run --release --bin perfscan -- analyze TRACE
+cargo run --release --bin perfeye -- analyze TRACE
 
 # Start at a known request boundary after initialization (seconds into TRACE).
-cargo run --release --bin perfscan -- analyze TRACE --pid 1234 --from 0.5
+cargo run --release --bin perfeye -- analyze TRACE --pid 1234 --from 0.5
 
 ```
 
 Windows `.etl` recordings can be read on Linux, Windows, and macOS. Other trace formats use the reader available for the build platform. An exact process name selects every process with that name. If there is no exact match, a case-insensitive substring match is used. Repeated `--process` and `--pid` options are combined and duplicate PIDs are removed.
 
-Without a selector, `perfscan` considers processes that received a causal wake from another positive-PID process and subsequently ran, plus the leading measured CPU consumers. The CPU candidates do not need an external wake or a captured user stack. Duplicate PIDs are removed before analysis.
+Without a selector, `perfeye` considers processes that received a causal wake from another positive-PID process and subsequently ran, plus the leading measured CPU consumers. The CPU candidates do not need an external wake or a captured user stack. Duplicate PIDs are removed before analysis.
 
 Automatic and multi-target analyses start with separate compact `LATENCY` and `CPU USAGE` summaries; single-target analysis keeps its existing detailed report. The latency summary includes completed scheduler-linked caller-to-target-to-caller wake-return paths, grouped by thread route and ranked by total observed path time. A bidirectional event loop can make the gap before the next request look like a reverse round trip, so these are candidates rather than proven application requests. Each path shows total time, count, median, p95, and worst; `CPU`, `READY`, and `WAIT` are measured on the same p95 occurrence. The largest state time is highlighted, and a largest-segment location appears only when one is available. A dominant wait ended by a timer or interrupt-context wake is marked as having no identified waking thread; this does not determine whether the wait was deliberate request work or unrelated idle time. The CPU summary ranks processes by measured CPU, shows their leading threads and CPU-work bursts between blocks, and identifies a repeated sampled location or observed wake trigger when supported. A sampled location does not attribute the thread's full CPU time to that function.
 
@@ -84,7 +84,7 @@ The [Windows reader and capture instructions](docs/windows.md) describe the expe
 
 Terminal reports use green for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions. Set `NO_COLOR=1` to disable colors. Redirected output and saved lab reports stay plain text; `CLICOLOR_FORCE=1` enables colors through a pipe. The Windows launcher keeps its saved report plain and colorizes the copy displayed in PowerShell.
 
-## Scheduler information used by perfscan
+## Scheduler information used by perfeye
 
 A scheduler decides which runnable thread owns each CPU. A thread can therefore spend time in three fundamentally different ways:
 
@@ -318,7 +318,7 @@ Every boundary contributes:
 
 The initiating client process and the completion mode are also part of the signature. Two episodes enter the same group only when this complete ordered signature matches. Different blocking code, different handoff code, or a different dependency process creates a different group even if the scheduler-state sequence happens to be identical.
 
-Thread IDs and thread names are execution instances rather than code identity, so they do not enter the signature. Equivalent work can therefore group across workers in a thread pool. Perfscan retains the concrete thread route of every occurrence. It reports the most frequent route, its frequency when alternatives exist, and the process, thread ID, and available name for each participant. The route is assembled directly from the recorded waker and wakee of each boundary; blocking boundaries identify the thread that blocked.
+Thread IDs and thread names are execution instances rather than code identity, so they do not enter the signature. Equivalent work can therefore group across workers in a thread pool. Perfeye retains the concrete thread route of every occurrence. It reports the most frequent route, its frequency when alternatives exist, and the process, thread ID, and available name for each participant. The route is assembled directly from the recorded waker and wakee of each boundary; blocking boundaries identify the thread that blocked.
 
 The diagnosis follows this route and places each thread's latency contribution beside its work. A **visit** is one continuous phase on a thread along the critical path. It ends when the path moves to another thread or when the thread blocks. The wait belongs to the visit that blocked; resuming starts a new visit, even on the same thread. A preemption does not end a visit because the thread remains runnable. The waker responsible for ending a measured wait is retained with that visit's blocking-stack evidence.
 
@@ -369,13 +369,13 @@ This ranking compares observations inside the trace. It uses no latency requirem
 
 ## Stack attachment and interpretation
 
-Perfscan uses stacks triggered by context switches and wakes rather than periodic samples. A context-switch stack is paired with the outgoing `RUN` that just ended. A wake stack is paired with the runnable event emitted by the waker. Immediate stacks are paired using the triggering event's CPU and thread identity.
+Perfeye uses stacks triggered by context switches and wakes rather than periodic samples. A context-switch stack is paired with the outgoing `RUN` that just ended. A wake stack is paired with the runnable event emitted by the waker. Immediate stacks are paired using the triggering event's CPU and thread identity.
 
-A trace source can defer user-stack collection until the thread is about to return to application code. Several sampled switches and wakes inside that kernel execution can share the same pending user sample. Perfscan retains those sampling requests per thread, across CPU migration, and attaches the returned user stack to their boundaries. Each boundary keeps its separately captured kernel stack. An intervening event without a sampling request does not acquire the pending stack. Captures without request markers retain pairing based on the current trigger or the thread's last completed `RUN`.
+A trace source can defer user-stack collection until the thread is about to return to application code. Several sampled switches and wakes inside that kernel execution can share the same pending user sample. Perfeye retains those sampling requests per thread, across CPU migration, and attaches the returned user stack to their boundaries. Each boundary keeps its separately captured kernel stack. An intervening event without a sampling request does not acquire the pending stack. Captures without request markers retain pairing based on the current trigger or the thread's last completed `RUN`.
 
 Captured stacks can contain application-level **user frames** and operating-system **kernel frames**. User frames identify application code. Kernel frames identify the operating-system path executing for that thread and remain valid boundary evidence when no user stack is available. CPU and wait evidence can belong to the target or to an external dependency. Scheduling evidence can also come from unrelated threads occupying CPUs while the target is ready.
 
-A wake can also run in interrupt context, for example when I/O finishes. Its kernel stack describes the operation that resumed the waiting thread. Perfscan retains that stack as wait evidence, separately from the causal thread route. The interrupted thread's user stack describes unrelated code and is excluded from this wake evidence.
+A wake can also run in interrupt context, for example when I/O finishes. Its kernel stack describes the operation that resumed the waiting thread. Perfeye retains that stack as wait evidence, separately from the causal thread route. The interrupted thread's user stack describes unrelated code and is excluded from this wake evidence.
 
 ### Blocking stacks
 
@@ -385,7 +385,7 @@ The recorded wake reason distinguishes ordinary wakes, timeout expiry, interrupt
 
 When no causal waking thread exists, the report shows the captured kernel wake stack for the longest observed wait at the reported blocking site. This is one concrete observation: other waits grouped at that site may have ended through different operations. A displayed stack is one leaf-first sequence with at most seven frames from each part. Known tracing and context-switch frames are removed before that limit is applied, so they cannot hide the captured kernel or user code beneath them.
 
-When an otherwise untracked thread ends a material wait, perfscan examines that thread's recorded execution before the wake, bounded by the target's wait. It follows earlier wakes for at most six links and reports the observed CPU, READY, and WAIT time plus blocking and wake stacks. This is preceding waker context, not proof that all earlier activity belonged to the target request. Nested times explain the same target wait and are not added to it.
+When an otherwise untracked thread ends a material wait, perfeye examines that thread's recorded execution before the wake, bounded by the target's wait. It follows earlier wakes for at most six links and reports the observed CPU, READY, and WAIT time plus blocking and wake stacks. This is preceding waker context, not proof that all earlier activity belonged to the target request. Nested times explain the same target wait and are not added to it.
 
 The scheduler records the blocking code and, for ordinary wakes, the waking thread. Identifying the particular message, file, socket, timer, or synchronization object requires events that identify that object.
 
@@ -397,7 +397,7 @@ Path-specific CPU evidence uses the stack only when the critical path includes t
 
 The duration of the preceding `RUN` is never assigned to its switch-out stack because other code may have executed earlier. For each CPU-contributing thread, stacks from its preempted endings are grouped by their complete raw address sequence. The most frequent signature is selected first; only that selected stack is then symbolized and reported as a preemption site. It is a point observation rather than attribution of the measured CPU duration. One observation is labeled low confidence; repeated observations provide stronger evidence. A CPU phase with no observed preemption still has exact scheduler duration, but context-switch stacks cannot localize its code.
 
-Perfscan also measures target CPU usage independently of latency paths. It sums every complete target `RUN` interval by exact thread. The summary reports total target CPU time and the average number of CPU cores used during the trace.
+Perfeye also measures target CPU usage independently of latency paths. It sums every complete target `RUN` interval by exact thread. The summary reports total target CPU time and the average number of CPU cores used during the trace.
 
 Detailed CPU candidates are reported only when the target averaged at least 1% of one CPU core during the trace. Threads are ranked by measured CPU time; the largest is retained, followed by up to two threads that each account for at least 20% of target CPU time. A preemption site is shown only when the same stack signature was captured at least twice for that thread. It is evidence of code observed while the thread was executing, while the measured CPU duration remains attributed only to the thread. This removes low-CPU traces and one-off preemption stacks from the CPU-candidate list. Short CPU work that matters to a latency path remains visible in the latency diagnosis even when it is below this overall threshold.
 
@@ -405,7 +405,7 @@ Detailed CPU candidates are reported only when the target averaged at least 1% o
 
 A thread in `READY` wants to run but is not executing. It therefore has no current stack, and another thread running at the same time is not automatically the cause of its delay.
 
-Perfscan analyzes each `READY` interval as follows:
+Perfeye analyzes each `READY` interval as follows:
 
 1. Select the parts of the interval where no observed CPU is idle.
 2. Use context switches to find the exact threads running during those selected parts.
@@ -414,9 +414,9 @@ Perfscan analyzes each `READY` interval as follows:
 
 This selected time is reported as **full CPU occupancy**. It is evidence that CPU capacity was exhausted while the target was ready. Time with an idle CPU remains part of the target's latency, but it is not blamed on threads running elsewhere.
 
-There is one separate, stronger observation. If the target entered `READY` because it was preempted, the same context switch identifies the exact thread that replaced it on that CPU. Perfscan reports only that replacement thread's immediate `RUN` time as **direct displacement**; it does not assign the target's entire later delay to that thread.
+There is one separate, stronger observation. If the target entered `READY` because it was preempted, the same context switch identifies the exact thread that replaced it on that CPU. Perfeye reports only that replacement thread's immediate `RUN` time as **direct displacement**; it does not assign the target's entire later delay to that thread.
 
-Full CPU occupancy does not explain every scheduling decision. Priority, affinity, throttling, CPU eligibility, or incomplete platform evidence can keep a thread in `READY` even when an observed CPU is idle. Perfscan leaves that time unattributed.
+Full CPU occupancy does not explain every scheduling decision. Priority, affinity, throttling, CPU eligibility, or incomplete platform evidence can keep a thread in `READY` even when an observed CPU is idle. Perfeye leaves that time unattributed.
 
 ### Symbol resolution
 

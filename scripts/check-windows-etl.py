@@ -2,9 +2,9 @@
 """Independent ETL CPU/count oracle, for development only.
 
 Requires etl-parser==1.0.1 in a separate Python environment. It is not imported
-or invoked by perfscan. Usage: python check-windows-etl.py capture.etl
+or invoked by perfeye. Usage: python check-windows-etl.py capture.etl
 Redirect output to capture.reference.tsv, then use the ignored windows_recording
-Rust test with PERFSCAN_WINDOWS_TRACE=capture.etl to compare exact values.
+Rust test with PERFEYE_WINDOWS_TRACE=capture.etl to compare exact values.
 """
 import struct
 import sys

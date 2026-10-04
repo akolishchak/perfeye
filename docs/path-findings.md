@@ -1,4 +1,4 @@
-# How perfscan builds and reports latency paths
+# How perfeye builds and reports latency paths
 
 1. **Read the inventory.** Record thread identities, CPU intervals, wakes and
    their raw stacks. Identify repeated wait sites and demonstrated worker jobs.

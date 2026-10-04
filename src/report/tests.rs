@@ -347,10 +347,10 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
 }
 
 #[test]
-#[ignore = "requires PERFSCAN_REPORT_TRACE with a captured recording"]
+#[ignore = "requires PERFEYE_REPORT_TRACE with a captured recording"]
 fn recorded_summary_and_details_use_the_same_calls() {
-    let path = std::env::var_os("PERFSCAN_REPORT_TRACE").expect("PERFSCAN_REPORT_TRACE");
-    let trace = perfscan::Trace::open(std::path::Path::new(&path), 0).unwrap();
+    let path = std::env::var_os("PERFEYE_REPORT_TRACE").expect("PERFEYE_REPORT_TRACE");
+    let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
     let selection =
         crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
     for (index, finding) in selection.subpaths.iter().enumerate() {
@@ -404,10 +404,10 @@ fn recorded_summary_and_details_use_the_same_calls() {
 }
 
 #[test]
-#[ignore = "requires PERFSCAN_REPORT_TRACE with a captured recording"]
+#[ignore = "requires PERFEYE_REPORT_TRACE with a captured recording"]
 fn recorded_report_routes_match_their_timed_steps() {
-    let path = std::env::var_os("PERFSCAN_REPORT_TRACE").expect("PERFSCAN_REPORT_TRACE");
-    let trace = perfscan::Trace::open(std::path::Path::new(&path), 0).unwrap();
+    let path = std::env::var_os("PERFEYE_REPORT_TRACE").expect("PERFEYE_REPORT_TRACE");
+    let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
     let mut checked = 0;
     for process in trace.processes() {
         if !trace.eligible_processes().contains(&process.process_id) {
@@ -635,14 +635,14 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
 #[test]
 fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     // Check the actual printed report, including stacks without function names.
-    if std::env::var_os("PERFSCAN_TEST_UNRESOLVED_STACKS").is_none() {
+    if std::env::var_os("PERFEYE_TEST_UNRESOLVED_STACKS").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "report::tests::only_the_strongest_raw_cpu_site_is_requested_for_symbolication",
                 "--nocapture",
             ])
-            .env("PERFSCAN_TEST_UNRESOLVED_STACKS", "1")
+            .env("PERFEYE_TEST_UNRESOLVED_STACKS", "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -663,8 +663,8 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         );
         assert!(stdout.contains("caller stack:"), "{stdout}");
         assert!(stdout.contains("caller.dll!CreateProcessW"), "{stdout}");
-        assert!(stdout.contains("PERFSCAN LATENCY"), "{stdout}");
-        assert!(!stdout.contains("PERFSCAN unrelated"), "{stdout}");
+        assert!(stdout.contains("PERFEYE LATENCY"), "{stdout}");
+        assert!(!stdout.contains("PERFEYE unrelated"), "{stdout}");
         assert!(!stdout.contains("TOP CPU USAGE"), "{stdout}");
         return;
     }

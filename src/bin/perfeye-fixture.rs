@@ -33,7 +33,7 @@ mod clock;
 use clock::thread_cpu_time;
 
 #[inline(never)]
-fn perfscan_fixture_burn_thread_cpu(duration: Duration, seed: u64) -> Duration {
+fn perfeye_fixture_burn_thread_cpu(duration: Duration, seed: u64) -> Duration {
     let wall_start = Instant::now();
     let cpu_start = thread_cpu_time();
     let mut value = black_box(seed);
@@ -58,21 +58,21 @@ fn perfscan_fixture_burn_thread_cpu(duration: Duration, seed: u64) -> Duration {
 }
 
 #[inline(never)]
-fn perfscan_fixture_cpu_a(duration: Duration) -> Duration {
-    let elapsed = perfscan_fixture_burn_thread_cpu(duration, 0xa11c_e001);
+fn perfeye_fixture_cpu_a(duration: Duration) -> Duration {
+    let elapsed = perfeye_fixture_burn_thread_cpu(duration, 0xa11c_e001);
     black_box(elapsed);
     elapsed
 }
 
 #[inline(never)]
-fn perfscan_fixture_cpu_b(duration: Duration) -> Duration {
-    let elapsed = perfscan_fixture_burn_thread_cpu(duration, 0xb22c_e002);
+fn perfeye_fixture_cpu_b(duration: Duration) -> Duration {
+    let elapsed = perfeye_fixture_burn_thread_cpu(duration, 0xb22c_e002);
     black_box(elapsed);
     elapsed
 }
 
 #[inline(never)]
-fn perfscan_fixture_wait_until_blocked(handoff: &Handoff, round: usize) {
+fn perfeye_fixture_wait_until_blocked(handoff: &Handoff, round: usize) {
     let mut state = handoff.state.lock().unwrap();
     while state.waiting_round < round {
         state = handoff.changed.wait(state).unwrap();
@@ -81,7 +81,7 @@ fn perfscan_fixture_wait_until_blocked(handoff: &Handoff, round: usize) {
 }
 
 #[inline(never)]
-fn perfscan_fixture_block_here(handoff: &Handoff, round: usize) {
+fn perfeye_fixture_block_here(handoff: &Handoff, round: usize) {
     let mut state = handoff.state.lock().unwrap();
     state.waiting_round = round;
     handoff.changed.notify_all();
@@ -92,7 +92,7 @@ fn perfscan_fixture_block_here(handoff: &Handoff, round: usize) {
 }
 
 #[inline(never)]
-fn perfscan_fixture_wake_here(handoff: &Handoff, round: usize) {
+fn perfeye_fixture_wake_here(handoff: &Handoff, round: usize) {
     let mut state = handoff.state.lock().unwrap();
     state.released_round = round;
     handoff.changed.notify_all();
@@ -108,7 +108,7 @@ fn blocking_scenario() {
         .name("fixture-blocker".into())
         .spawn(move || {
             for round in 1..=BLOCK_ROUNDS {
-                perfscan_fixture_block_here(&blocker_handoff, round);
+                perfeye_fixture_block_here(&blocker_handoff, round);
             }
         })
         .unwrap();
@@ -118,9 +118,9 @@ fn blocking_scenario() {
         .name("fixture-waker".into())
         .spawn(move || {
             for round in 1..=BLOCK_ROUNDS {
-                perfscan_fixture_wait_until_blocked(&waker_handoff, round);
+                perfeye_fixture_wait_until_blocked(&waker_handoff, round);
                 thread::sleep(Duration::from_millis(2));
-                perfscan_fixture_wake_here(&waker_handoff, round);
+                perfeye_fixture_wake_here(&waker_handoff, round);
             }
         })
         .unwrap();
@@ -128,8 +128,8 @@ fn blocking_scenario() {
     blocker.join().unwrap();
     waker.join().unwrap();
     println!(
-        "SCENARIO blocking END expected_block_stack=perfscan_fixture_block_here \
-expected_wake_stack=perfscan_fixture_wake_here"
+        "SCENARIO blocking END expected_block_stack=perfeye_fixture_block_here \
+expected_wake_stack=perfeye_fixture_wake_here"
     );
 }
 
@@ -148,8 +148,8 @@ fn cpu_scenario() {
             let mut measured_a = Duration::ZERO;
             let mut measured_b = Duration::ZERO;
             for _ in 0..CPU_ROUNDS {
-                measured_a += perfscan_fixture_cpu_a(Duration::from_millis(70));
-                measured_b += perfscan_fixture_cpu_b(Duration::from_millis(30));
+                measured_a += perfeye_fixture_cpu_a(Duration::from_millis(70));
+                measured_b += perfeye_fixture_cpu_b(Duration::from_millis(30));
             }
             (measured_a, measured_b)
         })
@@ -164,9 +164,9 @@ fn cpu_scenario() {
 }
 
 #[inline(never)]
-fn perfscan_fixture_cpu_then_block(handoff: &Handoff) -> Duration {
-    let cpu = perfscan_fixture_cpu_a(Duration::from_millis(50));
-    perfscan_fixture_block_here(handoff, 1);
+fn perfeye_fixture_cpu_then_block(handoff: &Handoff) -> Duration {
+    let cpu = perfeye_fixture_cpu_a(Duration::from_millis(50));
+    perfeye_fixture_block_here(handoff, 1);
     black_box(cpu);
     cpu
 }
@@ -178,32 +178,32 @@ fn terminal_stack_scenario() {
     let worker_handoff = Arc::clone(&handoff);
     let worker = thread::Builder::new()
         .name("fixture-terminal".into())
-        .spawn(move || perfscan_fixture_cpu_then_block(&worker_handoff))
+        .spawn(move || perfeye_fixture_cpu_then_block(&worker_handoff))
         .unwrap();
 
-    perfscan_fixture_wait_until_blocked(&handoff, 1);
+    perfeye_fixture_wait_until_blocked(&handoff, 1);
     thread::sleep(Duration::from_millis(5));
-    perfscan_fixture_wake_here(&handoff, 1);
+    perfeye_fixture_wake_here(&handoff, 1);
     let cpu = worker.join().unwrap();
 
     println!(
-        "SCENARIO terminal-stack END measured_cpu_ms={} expected_terminal_stack=perfscan_fixture_block_here",
+        "SCENARIO terminal-stack END measured_cpu_ms={} expected_terminal_stack=perfeye_fixture_block_here",
         cpu.as_millis()
     );
 }
 
 #[inline(never)]
-fn perfscan_fixture_parallel_long(barrier: &Barrier) -> Duration {
+fn perfeye_fixture_parallel_long(barrier: &Barrier) -> Duration {
     barrier.wait();
-    let elapsed = perfscan_fixture_burn_thread_cpu(Duration::from_millis(100), 0x1001);
+    let elapsed = perfeye_fixture_burn_thread_cpu(Duration::from_millis(100), 0x1001);
     black_box(elapsed);
     elapsed
 }
 
 #[inline(never)]
-fn perfscan_fixture_parallel_short(barrier: &Barrier) -> Duration {
+fn perfeye_fixture_parallel_short(barrier: &Barrier) -> Duration {
     barrier.wait();
-    let elapsed = perfscan_fixture_burn_thread_cpu(Duration::from_millis(90), 0x9001);
+    let elapsed = perfeye_fixture_burn_thread_cpu(Duration::from_millis(90), 0x9001);
     black_box(elapsed);
     elapsed
 }
@@ -220,12 +220,12 @@ expected_span_ms=100 expected_remove_long_saving_ms=10"
         let long_barrier = Arc::clone(&barrier);
         let long = thread::Builder::new()
             .name("fixture-long".into())
-            .spawn(move || perfscan_fixture_parallel_long(&long_barrier))
+            .spawn(move || perfeye_fixture_parallel_long(&long_barrier))
             .unwrap();
         let short_barrier = Arc::clone(&barrier);
         let short = thread::Builder::new()
             .name("fixture-short".into())
-            .spawn(move || perfscan_fixture_parallel_short(&short_barrier))
+            .spawn(move || perfeye_fixture_parallel_short(&short_barrier))
             .unwrap();
 
         barrier.wait();
@@ -243,7 +243,7 @@ expected_span_ms=100 expected_remove_long_saving_ms=10"
 }
 
 #[inline(never)]
-fn perfscan_fixture_competing_cpu(stop: &AtomicBool, seed: u64) {
+fn perfeye_fixture_competing_cpu(stop: &AtomicBool, seed: u64) {
     let mut value = black_box(seed);
     while !stop.load(Ordering::Relaxed) {
         for _ in 0..8_192 {
@@ -255,8 +255,8 @@ fn perfscan_fixture_competing_cpu(stop: &AtomicBool, seed: u64) {
 }
 
 #[inline(never)]
-fn perfscan_fixture_preempt_me() -> Duration {
-    let elapsed = perfscan_fixture_burn_thread_cpu(Duration::from_millis(250), 0xfeed_face);
+fn perfeye_fixture_preempt_me() -> Duration {
+    let elapsed = perfeye_fixture_burn_thread_cpu(Duration::from_millis(250), 0xfeed_face);
     black_box(elapsed);
     elapsed
 }
@@ -282,7 +282,7 @@ note=brief_cpu_oversubscription"
                 .name(format!("fixture-rival-{index}"))
                 .spawn(move || {
                     worker_start.wait();
-                    perfscan_fixture_competing_cpu(&worker_stop, index as u64 + 1);
+                    perfeye_fixture_competing_cpu(&worker_stop, index as u64 + 1);
                 })
                 .unwrap(),
         );
@@ -290,7 +290,7 @@ note=brief_cpu_oversubscription"
 
     start.wait();
     let wall_start = Instant::now();
-    let measured_cpu = perfscan_fixture_preempt_me();
+    let measured_cpu = perfeye_fixture_preempt_me();
     let wall = wall_start.elapsed();
     stop.store(true, Ordering::Relaxed);
     for worker in workers {
@@ -299,14 +299,14 @@ note=brief_cpu_oversubscription"
 
     println!(
         "SCENARIO preemption END measured_cpu_ms={} observed_wall_ms={} \
-expected_preemption_stack=perfscan_fixture_preempt_me",
+expected_preemption_stack=perfeye_fixture_preempt_me",
         measured_cpu.as_millis(),
         wall.as_millis()
     );
 }
 
 fn usage() -> ! {
-    eprintln!("usage: perfscan-fixture [all|blocking|cpu|terminal-stack|parallel|preemption]");
+    eprintln!("usage: perfeye-fixture [all|blocking|cpu|terminal-stack|parallel|preemption]");
     std::process::exit(2);
 }
 
@@ -318,7 +318,7 @@ fn main() {
     }
 
     println!(
-        "PERFSCAN_FIXTURE BEGIN pid={} scenario={scenario}",
+        "PERFEYE_FIXTURE BEGIN pid={} scenario={scenario}",
         std::process::id()
     );
     match scenario.as_str() {
@@ -336,5 +336,5 @@ fn main() {
         "preemption" => preemption_scenario(),
         _ => usage(),
     }
-    println!("PERFSCAN_FIXTURE END scenario={scenario}");
+    println!("PERFEYE_FIXTURE END scenario={scenario}");
 }

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<WindowsPerformanceRecorder Version="1.0" Author="perfscan">
+<WindowsPerformanceRecorder Version="1.0" Author="perfeye">
   <Profiles>
     <SystemCollector Id="SchedulerCollector" Name="NT Kernel Logger">
       <BufferSize Value="1024"/>
@@ -17,13 +17,13 @@
         <Stack Value="ReadyThread"/>
       </Stacks>
     </SystemProvider>
-    <Profile Id="Perfscan.Verbose.File" Name="Perfscan" Description="Scheduler switches and wakes with stacks" DetailLevel="Verbose" LoggingMode="File">
+    <Profile Id="Perfeye.Verbose.File" Name="Perfeye" Description="Scheduler switches and wakes with stacks" DetailLevel="Verbose" LoggingMode="File">
       <Collectors>
         <SystemCollectorId Value="SchedulerCollector">
           <SystemProviderId Value="SchedulerProvider"/>
         </SystemCollectorId>
       </Collectors>
     </Profile>
-    <Profile Id="Perfscan.Verbose.Memory" Name="Perfscan" Description="Scheduler switches and wakes with stacks" DetailLevel="Verbose" LoggingMode="Memory" Base="Perfscan.Verbose.File"/>
+    <Profile Id="Perfeye.Verbose.Memory" Name="Perfeye" Description="Scheduler switches and wakes with stacks" DetailLevel="Verbose" LoggingMode="Memory" Base="Perfeye.Verbose.File"/>
   </Profiles>
 </WindowsPerformanceRecorder>

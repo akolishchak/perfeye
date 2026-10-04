@@ -1,6 +1,6 @@
 # Linux capture
 
-The Linux backend reads uncompressed, little-endian `perf.data` files directly on x86-64 and arm64. Perfscan parses the container, metadata, tracepoint payloads, scheduler samples, and recorded stack snapshots itself. It uses the tracepoint layouts embedded in each recording instead of assuming the field offsets of the current kernel.
+The Linux backend reads uncompressed, little-endian `perf.data` files directly on x86-64 and arm64. Perfeye parses the container, metadata, tracepoint payloads, scheduler samples, and recorded stack snapshots itself. It uses the tracepoint layouts embedded in each recording instead of assuming the field offsets of the current kernel.
 
 The `perf` command is required to record a trace, but not to analyze one. Analysis does not require Python or libtraceevent. User stacks are unwound in-process from the recorded registers, stack bytes, memory mappings, and ELF unwind information. GNU `addr2line` is used only when a displayed address needs a function name or source line; analysis still works with unresolved addresses when it is unavailable.
 
@@ -28,8 +28,8 @@ sudo perf record -a -o trace.data --call-graph dwarf,8192 \
   --no-buildid-cache --buildid-all \
   -e sched:sched_switch -e sched:sched_waking -e sched:sched_wakeup_new \
   -- sleep 3
-target/release/perfscan processes trace.data
-target/release/perfscan analyze trace.data --pid 1234
+target/release/perfeye processes trace.data
+target/release/perfeye analyze trace.data --pid 1234
 ```
 
 System-wide recording preserves external dependencies and CPU competition. These commands request a stack at every selected scheduler event; they do not enable periodic CPU samples. The buffer is 1,024 pages **per CPU**, and each user-stack snapshot can contain up to 8 KiB. Recording cost grows with scheduler activity, so start with short windows.
@@ -38,7 +38,7 @@ Recording requires permission to access scheduler tracepoints. The launcher uses
 
 ## Scheduler meaning
 
-| Recorded event | Meaning used by perfscan |
+| Recorded event | Meaning used by perfeye |
 | --- | --- |
 | `sched_switch` | Closes the outgoing RUN and starts the incoming RUN on that CPU. A blocked outgoing state opens WAIT; a runnable state opens READY. |
 | Switch preemption flag | Marks an involuntary preemption. An unflagged runnable switch is also recognized when its kernel stack directly identifies rescheduling on return to user code. Other runnable switches remain unclassified. |
@@ -52,7 +52,7 @@ Recording requires permission to access scheduler tracepoints. The launcher uses
 
 Switch stacks belong to the outgoing thread. Wake stacks belong to the waking context. Both are point observations captured at the event; neither is a periodic sample. A preemption stack identifies observed code, not the code responsible for an entire preceding RUN interval.
 
-Linux can interrupt CPU work and choose another thread just before returning from the interrupt or a syscall. This path calls `schedule()` with the ordinary scheduling mode, so the recorded state is `R`, not the flagged `R+`. Perfscan recognizes it when the direct kernel caller of `schedule` is `irqentry_exit_to_user_mode`, `syscall_exit_to_user_mode`, or `exit_to_user_mode_loop`. Requiring the direct caller avoids confusing voluntary scheduling inside a deeper call with this rescheduling path. Missing or unfamiliar kernel frames leave an unflagged switch unclassified. See the kernel's [return-to-user loop](https://github.com/torvalds/linux/blob/v6.8/kernel/entry/common.c) and [scheduling modes](https://github.com/torvalds/linux/blob/v6.8/kernel/sched/core.c).
+Linux can interrupt CPU work and choose another thread just before returning from the interrupt or a syscall. This path calls `schedule()` with the ordinary scheduling mode, so the recorded state is `R`, not the flagged `R+`. Perfeye recognizes it when the direct kernel caller of `schedule` is `irqentry_exit_to_user_mode`, `syscall_exit_to_user_mode`, or `exit_to_user_mode_loop`. Requiring the direct caller avoids confusing voluntary scheduling inside a deeper call with this rescheduling path. Missing or unfamiliar kernel frames leave an unflagged switch unclassified. See the kernel's [return-to-user loop](https://github.com/torvalds/linux/blob/v6.8/kernel/entry/common.c) and [scheduling modes](https://github.com/torvalds/linux/blob/v6.8/kernel/sched/core.c).
 
 During thread exit, either sample ID can become unavailable (`-1`, exported by perf as unsigned `4294967295`). The reader recovers the TID from the same tracepoint's context field and the process ID from recorded COMM, FORK, EXIT, or earlier scheduler samples. EXIT metadata remains usable for the final switch. If no process ownership was recorded, it stays unknown; the reader does not assume that the TID is also the process ID. Other thread-ownership mismatches remain errors.
 
@@ -68,7 +68,7 @@ This distinction requires resolved kernel frames for both events. With absent or
 
 ## Symbols and capture integrity
 
-Keep the recorded executables and their debug files available at their recorded locations. `--buildid-all` stores their build IDs in the trace. Perfscan compares those IDs with the files it opens and does not unwind or symbolize through a proven mismatch. Older recordings without user build IDs remain readable, but cannot detect that an executable was rebuilt in place.
+Keep the recorded executables and their debug files available at their recorded locations. `--buildid-all` stores their build IDs in the trace. Perfeye compares those IDs with the files it opens and does not unwind or symbolize through a proven mismatch. Older recordings without user build IDs remain readable, but cannot detect that an executable was rebuilt in place.
 
 The launcher also saves the running kernel's symbol table so kernel addresses can be resolved during later unprivileged analysis. For a manual recording, this optional companion file can be created on the recording host before rebooting:
 

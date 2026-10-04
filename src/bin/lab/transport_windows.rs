@@ -58,7 +58,7 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(role: &str) -> io::Result<Self> {
-        let name = format!(r"\\.\pipe\perfscan-lab-{}-{role}", std::process::id());
+        let name = format!(r"\\.\pipe\perfeye-lab-{}-{role}", std::process::id());
         let pending = RefCell::new(instance(&name, true)?);
         Ok(Self { name, pending })
     }

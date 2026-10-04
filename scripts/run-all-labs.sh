@@ -7,9 +7,9 @@ seconds="${1:-4}"
 mkdir -p lab-output
 
 run_suite() {
-    cargo build --release --bin perfscan --bin perfscan-lab || return
+    cargo build --release --bin perfeye --bin perfeye-lab || return
     local scenarios scenario status failed=0
-    scenarios="$(target/release/perfscan-lab list | sed -n 's/^  //p')" || return
+    scenarios="$(target/release/perfeye-lab list | sed -n 's/^  //p')" || return
     if [[ -z "$scenarios" ]]; then
         echo 'run-all-labs: no scenarios were listed' >&2
         return 1

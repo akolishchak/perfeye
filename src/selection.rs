@@ -1,5 +1,5 @@
-use perfscan::findings::{LatencyCollector as SubpathAccumulator, LatencyFinding as Finding};
-use perfscan::{AnalysisSummary, TargetAnalysis, Trace, inventory::ProcessSummary};
+use perfeye::findings::{LatencyCollector as SubpathAccumulator, LatencyFinding as Finding};
+use perfeye::{AnalysisSummary, TargetAnalysis, Trace, inventory::ProcessSummary};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -356,7 +356,7 @@ mod tests {
                         round_trip_ns: round_trip,
                         worst_round_trip_ns: round_trip,
                     },
-                    graph: perfscan::graph::GraphBuilder::new(
+                    graph: perfeye::graph::GraphBuilder::new(
                         pid,
                         "test".into(),
                         &Default::default(),
@@ -389,7 +389,7 @@ mod tests {
                     round_trip_ns: round_trip,
                     worst_round_trip_ns: round_trip,
                 },
-                graph: perfscan::graph::GraphBuilder::new(pid, "test".into(), &Default::default()),
+                graph: perfeye::graph::GraphBuilder::new(pid, "test".into(), &Default::default()),
             })
             .collect();
         let details = choose_details(&analyses, &[20, 10, 20], 3, true, 0);

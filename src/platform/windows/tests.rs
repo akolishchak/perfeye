@@ -297,7 +297,7 @@ fn windows_window_preserves_incoming_stacks_and_clips_cpu_exactly() {
         2500
     );
     // Use the real file dispatch/filter, not a second implementation of it.
-    let path = std::env::temp_dir().join(format!("perfscan-window-{}.etl", std::process::id()));
+    let path = std::env::temp_dir().join(format!("perfeye-window-{}.etl", std::process::id()));
     std::fs::write(&path, fixture()).unwrap();
     let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &inventory.threads);
     let result = crate::reader::read_trace_from(&path, &mut graph, 2000);
@@ -403,9 +403,9 @@ fn windows_switch_reasons() {
 }
 
 #[test]
-#[ignore = "requires a supplied ETL; PERFSCAN_WINDOWS_TRACE=path cargo test windows_recording -- --ignored --nocapture"]
+#[ignore = "requires a supplied ETL; PERFEYE_WINDOWS_TRACE=path cargo test windows_recording -- --ignored --nocapture"]
 fn windows_recording() {
-    let path = std::env::var_os("PERFSCAN_WINDOWS_TRACE").expect("PERFSCAN_WINDOWS_TRACE");
+    let path = std::env::var_os("PERFEYE_WINDOWS_TRACE").expect("PERFEYE_WINDOWS_TRACE");
     let mut inventory = crate::inventory::Inventory::default();
     read_trace(Path::new(&path), &mut inventory).unwrap();
     assert_eq!(inventory.switch_continuity_mismatches, 0);
@@ -421,7 +421,7 @@ fn windows_recording() {
             process.process_id, process.cpu_ns, process.process_name
         );
     }
-    if let Ok(pid) = std::env::var("PERFSCAN_WINDOWS_PID") {
+    if let Ok(pid) = std::env::var("PERFEYE_WINDOWS_PID") {
         let pid = pid.parse().unwrap();
         let mut graph = crate::graph::GraphBuilder::new(pid, "lab".into(), &inventory.threads);
         read_trace(Path::new(&path), &mut graph).unwrap();
@@ -484,9 +484,9 @@ fn compare_reference(path: &Path, inventory: &crate::inventory::Inventory) {
 }
 
 #[test]
-#[ignore = "requires imported Windows labs and checker output; set PERFSCAN_WINDOWS_LABS"]
+#[ignore = "requires imported Windows labs and checker output; set PERFEYE_WINDOWS_LABS"]
 fn windows_lab_recordings_match_independent_oracle() {
-    let directory = std::env::var_os("PERFSCAN_WINDOWS_LABS").expect("PERFSCAN_WINDOWS_LABS");
+    let directory = std::env::var_os("PERFEYE_WINDOWS_LABS").expect("PERFEYE_WINDOWS_LABS");
     let mut count = 0;
     for dir in std::fs::read_dir(directory).unwrap() {
         let dir = dir.unwrap().path();
@@ -540,7 +540,7 @@ fn windows_lab_analysis_boundaries() {
         }
         fn stack(&mut self, _: &[()], _: StackKind, _: Vec<u64>, _: StackTiming) {}
     }
-    let directory = std::env::var_os("PERFSCAN_WINDOWS_LABS").expect("PERFSCAN_WINDOWS_LABS");
+    let directory = std::env::var_os("PERFEYE_WINDOWS_LABS").expect("PERFEYE_WINDOWS_LABS");
     let mut count = 0;
     for dir in std::fs::read_dir(directory).unwrap() {
         let dir = dir.unwrap().path();

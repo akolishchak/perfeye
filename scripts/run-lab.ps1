@@ -19,10 +19,10 @@ $recording = $false
 # Each run owns its recording session and its executable directory. Never cancel
 # another WPR recording or kill another independently running lab.
 $runName = '{0}-{1}-{2}' -f $Preset, (Get-Date -Format 'yyyyMMdd-HHmmss'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
-$sessionName = "perfscan-$runName"
+$sessionName = "perfeye-$runName"
 $runDir = Join-Path $repoDir "lab-output/windows/$runName"
 $startFile = Join-Path $runDir '.start'
-$labExe = Join-Path $runDir 'perfscan-lab.exe'
+$labExe = Join-Path $runDir 'perfeye-lab.exe'
 $labLog = Join-Path $runDir "$Preset.lab.txt"
 $labErrors = Join-Path $runDir "$Preset.stderr.txt"
 $recordLog = Join-Path $runDir "$Preset.record.txt"
@@ -30,7 +30,7 @@ $traceFile = Join-Path $runDir "$Preset.etl"
 $reportFile = Join-Path $runDir "$Preset.report.txt"
 $renderedReport = Join-Path $runDir ".$Preset.report.ansi.txt"
 $analysisErrors = Join-Path $runDir "$Preset.analysis-errors.txt"
-$previousStart = $env:PERFSCAN_LAB_START_FILE
+$previousStart = $env:PERFEYE_LAB_START_FILE
 
 function Invoke-Wpr([string[]]$WprArguments) {
     # Windows PowerShell 5.1 wraps redirected native stderr in ErrorRecords.
@@ -46,12 +46,12 @@ function Invoke-Wpr([string[]]$WprArguments) {
 Push-Location $repoDir
 try {
     Write-Host 'Building optimized Windows analyzer and lab with full PDB symbols...'
-    & cargo build --release --target $target --target-dir (Join-Path $repoDir 'target') --bin perfscan --bin perfscan-lab
+    & cargo build --release --target $target --target-dir (Join-Path $repoDir 'target') --bin perfeye --bin perfeye-lab
     if ($LASTEXITCODE -ne 0) { throw 'Build failed. Install Rust MSVC and Visual Studio C++ Build Tools with the Windows SDK.' }
     $buildDir = Join-Path $repoDir "target/$target/release"
-    $builtLab = Join-Path $buildDir 'perfscan-lab.exe'
-    $builtPdb = Join-Path $buildDir 'perfscan_lab.pdb'
-    $analyzer = Join-Path $buildDir 'perfscan.exe'
+    $builtLab = Join-Path $buildDir 'perfeye-lab.exe'
+    $builtPdb = Join-Path $buildDir 'perfeye_lab.pdb'
+    $analyzer = Join-Path $buildDir 'perfeye.exe'
     if (!(Test-Path -LiteralPath $builtPdb)) { throw "PDB symbols were not produced: $builtPdb" }
     $listing = & $builtLab list
     if ($LASTEXITCODE -ne 0) { throw 'Could not list lab scenarios.' }
@@ -59,22 +59,22 @@ try {
     if ($Preset -notin $names) { throw "Unknown preset '$Preset'. Available: $($names -join ' ')" }
 
     Write-Host 'Checking native pipe transport, work limiter and thread priority...'
-    & cargo test --release --target $target --target-dir (Join-Path $repoDir 'target') --bin perfscan-lab
+    & cargo test --release --target $target --target-dir (Join-Path $repoDir 'target') --bin perfeye-lab
     if ($LASTEXITCODE -ne 0) { throw 'Windows lab self-tests failed; recording was not started.' }
 
     $null = New-Item -ItemType Directory -Path $runDir
     Copy-Item -LiteralPath $builtLab -Destination $labExe
-    Copy-Item -LiteralPath $builtPdb -Destination (Join-Path $runDir 'perfscan_lab.pdb')
+    Copy-Item -LiteralPath $builtPdb -Destination (Join-Path $runDir 'perfeye_lab.pdb')
     $profile = Join-Path $runDir 'windows.wprp'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'platform/windows.wprp') -Destination $profile
     & rustc -Vv | Set-Content -LiteralPath (Join-Path $runDir 'build.txt') -Encoding UTF8
-    Get-FileHash -Algorithm SHA256 -LiteralPath $labExe, (Join-Path $runDir 'perfscan_lab.pdb'), $analyzer |
+    Get-FileHash -Algorithm SHA256 -LiteralPath $labExe, (Join-Path $runDir 'perfeye_lab.pdb'), $analyzer |
         Select-Object Hash, Path | Format-List | Out-String |
         Add-Content -LiteralPath (Join-Path $runDir 'build.txt') -Encoding UTF8
     [Environment]::OSVersion.VersionString | Add-Content -LiteralPath (Join-Path $runDir 'build.txt') -Encoding UTF8
 
     Write-Host 'Starting the lab processes in a blocked state...'
-    $env:PERFSCAN_LAB_START_FILE = $startFile
+    $env:PERFEYE_LAB_START_FILE = $startFile
     $lab = Start-Process -FilePath $labExe -ArgumentList @($Preset, "$Seconds") -PassThru -NoNewWindow `
         -RedirectStandardOutput $labLog -RedirectStandardError $labErrors
     $null = $lab.Handle # Retain the handle so ExitCode stays available after exit.
@@ -84,7 +84,7 @@ try {
         if ([DateTime]::UtcNow -gt $deadline) { throw "Timed out waiting for lab READY; see $labLog" }
         Start-Sleep -Milliseconds 50
         $lines = @(Get-Content -LiteralPath $labLog)
-    } until ($lines -match '^PERFSCAN_LAB READY')
+    } until ($lines -match '^PERFEYE_LAB READY')
 
     $processIds = @($lines | ForEach-Object {
         if ($_ -match '(?:target_pid=|^  (?:helper|caller) pid=)(\d+)') { [int]$Matches[1] }
@@ -94,7 +94,7 @@ try {
     Write-Host "Recording $Preset for ${Seconds}s to $traceFile..."
     # Process/thread/image rundown describes the already initialized processes.
     # Requests stay blocked until WPR has enabled the scheduler providers.
-    Invoke-Wpr -WprArguments @('-start', "$profile!Perfscan", '-filemode')
+    Invoke-Wpr -WprArguments @('-start', "$profile!Perfeye", '-filemode')
     $recording = $true
     $null = New-Item -ItemType File -Path $startFile
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds + 15)
@@ -103,7 +103,7 @@ try {
     $lab.WaitForExit()
     # Preserve collector/loss diagnostics alongside the ETL, even if the lab fails.
     Invoke-Wpr -WprArguments @('-status', 'collectors', '-details')
-    Invoke-Wpr -WprArguments @('-stop', $traceFile, "perfscan-lab $Preset $Seconds seconds", '-skipPdbGen')
+    Invoke-Wpr -WprArguments @('-stop', $traceFile, "perfeye-lab $Preset $Seconds seconds", '-skipPdbGen')
     $recording = $false
     if (!(Test-Path -LiteralPath $traceFile) -or (Get-Item -LiteralPath $traceFile).Length -eq 0) {
         throw 'WPR did not produce a nonempty ETL file.'
@@ -135,7 +135,7 @@ try {
     if ($analysisStatus -ne 0) { throw "Analysis failed (exit $analysisStatus); see $analysisErrors" }
     Write-Host "Capture saved: $runDir"
     Write-Host "Report: $reportFile"
-    Write-Host 'Keep this whole folder, including EXE and matching PDB, for perfscan analysis.'
+    Write-Host 'Keep this whole folder, including EXE and matching PDB, for perfeye analysis.'
 } finally {
     if ($null -ne $analysis) {
         if (!$analysis.HasExited) { $analysis.Kill() }
@@ -148,13 +148,13 @@ try {
     if ($null -ne $lab) {
         # The unique executable path identifies this run's descendants even if
         # the target has already exited. No process-name-wide termination.
-        Get-CimInstance Win32_Process -Filter "Name = 'perfscan-lab.exe'" -ErrorAction SilentlyContinue |
+        Get-CimInstance Win32_Process -Filter "Name = 'perfeye-lab.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.ExecutablePath -eq $labExe } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         $lab.Dispose()
     }
     if (Test-Path -LiteralPath $startFile) { Remove-Item -LiteralPath $startFile -Force }
     if (Test-Path -LiteralPath $renderedReport) { Remove-Item -LiteralPath $renderedReport -Force }
-    $env:PERFSCAN_LAB_START_FILE = $previousStart
+    $env:PERFEYE_LAB_START_FILE = $previousStart
     Pop-Location
 }

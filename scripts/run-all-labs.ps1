@@ -15,9 +15,9 @@ $failed = [System.Collections.Generic.List[string]]::new()
 $null = Start-Transcript -Path $logFile
 Push-Location $repoDir
 try {
-    & cargo build --release --target x86_64-pc-windows-msvc --target-dir (Join-Path $repoDir 'target') --bin perfscan --bin perfscan-lab
+    & cargo build --release --target x86_64-pc-windows-msvc --target-dir (Join-Path $repoDir 'target') --bin perfeye --bin perfeye-lab
     if ($LASTEXITCODE -ne 0) { throw 'Windows lab build failed; no recordings started.' }
-    $labExe = Join-Path $repoDir 'target/x86_64-pc-windows-msvc/release/perfscan-lab.exe'
+    $labExe = Join-Path $repoDir 'target/x86_64-pc-windows-msvc/release/perfeye-lab.exe'
     $listing = & $labExe list
     if ($LASTEXITCODE -ne 0) { throw 'Could not list lab scenarios.' }
     $scenarios = @($listing | ForEach-Object {

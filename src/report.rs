@@ -18,8 +18,8 @@ mod text;
 use cpu::*;
 pub use latency::*;
 pub use overview::print_overview;
-use perfscan::findings::*;
-use perfscan::findings::{
+use perfeye::findings::*;
+use perfeye::findings::{
     CpuFindings as CpuReport, LatencyFinding as Finding, LatencyFindings as LatencyCandidates,
     LatencyGroup as LatencyPattern, LatencySegment as LatencyWork,
     ReadyEvidence as SchedulingAnalysis, ReadyThread as SchedulingThread,
@@ -90,7 +90,7 @@ pub fn print_analysis(
     };
     println!(
         "{} {heading} — {} trace",
-        color("PERFSCAN", BOLD),
+        color("PERFEYE", BOLD),
         format_duration(inventory.duration_ns())
     );
     if !prepared.latency_only {

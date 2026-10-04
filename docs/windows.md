@@ -7,24 +7,24 @@ Windows latency analysis is still experimental. In the supplied full-lifecycle l
 ## Read a recording
 
 ```sh
-cargo build --release --bin perfscan
-target/release/perfscan processes path/to/rt-cpu.etl
-target/release/perfscan analyze path/to/rt-cpu.etl --pid 1234
+cargo build --release --bin perfeye
+target/release/perfeye processes path/to/rt-cpu.etl
+target/release/perfeye analyze path/to/rt-cpu.etl --pid 1234
 ```
 
-Use the target PID from that recording's `.lab.txt`, not a PID from a previous run. On Windows the executable is `target\release\perfscan.exe`. Select a PID explicitly: Windows' System process has PID 4 and can otherwise be selected automatically.
+Use the target PID from that recording's `.lab.txt`, not a PID from a previous run. On Windows the executable is `target\release\perfeye.exe`. Select a PID explicitly: Windows' System process has PID 4 and can otherwise be selected automatically.
 
-Keep private application PDBs beside the ETL. Their GUID and age must match the image identity recorded in the trace; a newly rebuilt PDB cannot replace an older recording's PDB. Additional local directories can be supplied with `PERFSCAN_SYMBOL_PATH` (the operating system's path-list separator).
+Keep private application PDBs beside the ETL. Their GUID and age must match the image identity recorded in the trace; a newly rebuilt PDB cannot replace an older recording's PDB. Additional local directories can be supplied with `PERFEYE_SYMBOL_PATH` (the operating system's path-list separator).
 
-On Windows, perfscan automatically downloads public symbols required by the reported stacks from Microsoft's symbol service. A status line is printed before and after each download. Exact PDBs are cached under `%TEMP%\perfscan-symbols` and reused by later runs:
+On Windows, perfeye automatically downloads public symbols required by the reported stacks from Microsoft's symbol service. A status line is printed before and after each download. Exact PDBs are cached under `%TEMP%\perfeye-symbols` and reused by later runs:
 
 ```powershell
-.\target\release\perfscan.exe analyze .\trace.etl --process msedge.exe
+.\target\release\perfeye.exe analyze .\trace.etl --process msedge.exe
 ```
 
-Downloaded files are checked against the GUID and age recorded in the ETL before they enter the cache. Private symbols can still be placed beside the trace or supplied through `PERFSCAN_SYMBOL_PATH`. When perfscan runs on Linux or macOS, it does not download Windows symbols. PDB inline call chains are not expanded yet.
+Downloaded files are checked against the GUID and age recorded in the ETL before they enter the cache. Private symbols can still be placed beside the trace or supplied through `PERFEYE_SYMBOL_PATH`. When perfeye runs on Linux or macOS, it does not download Windows symbols. PDB inline call chains are not expanded yet.
 
-Symbol diagnostics identify local PDBs that were loaded or rejected. When an address lies beyond every recorded function range, perfscan reports the nearest preceding PDB symbol and offset with a `[nearest]` marker. Remaining unresolved addresses are distinguished as missing, conflicting, or unmapped ETL image metadata.
+Symbol diagnostics identify local PDBs that were loaded or rejected. When an address lies beyond every recorded function range, perfeye reports the nearest preceding PDB symbol and offset with a `[nearest]` marker. Remaining unresolved addresses are distinguished as missing, conflicting, or unmapped ETL image metadata.
 
 ## Scheduler and stack mapping
 
@@ -42,18 +42,18 @@ The reader validates file/buffer framing, declared buffer count, event-loss flag
 
 ## Independent checks
 
-`scripts/check-windows-etl.py` is a development-only checker using the separate `etl-parser==1.0.1` package. It independently parses the recording and calculates switch/wake counts and per-process CPU nanoseconds. Install it in a temporary virtual environment, not as a perfscan dependency:
+`scripts/check-windows-etl.py` is a development-only checker using the separate `etl-parser==1.0.1` package. It independently parses the recording and calculates switch/wake counts and per-process CPU nanoseconds. Install it in a temporary virtual environment, not as a perfeye dependency:
 
 ```sh
-python3 -m venv /tmp/perfscan-etl-check
-/tmp/perfscan-etl-check/bin/pip install etl-parser==1.0.1
-/tmp/perfscan-etl-check/bin/python scripts/check-windows-etl.py path/to/rt-cpu.etl > path/to/rt-cpu.reference.tsv
-PERFSCAN_WINDOWS_TRACE=path/to/rt-cpu.etl cargo test --lib windows_recording -- --ignored --nocapture
+python3 -m venv /tmp/perfeye-etl-check
+/tmp/perfeye-etl-check/bin/pip install etl-parser==1.0.1
+/tmp/perfeye-etl-check/bin/python scripts/check-windows-etl.py path/to/rt-cpu.etl > path/to/rt-cpu.reference.tsv
+PERFEYE_WINDOWS_TRACE=path/to/rt-cpu.etl cargo test --lib windows_recording -- --ignored --nocapture
 ```
 
-The development test `windows_lab_analysis_boundaries` reads the supplied lab role log and recorded thread names to write each capture's offset to `.analysis-from.txt`. This uses known fixture roles to choose the test window; production analysis does not infer those roles. Run it with `PERFSCAN_WINDOWS_LABS` set to the imported capture directory, using `cargo test --release --lib windows_lab_analysis_boundaries -- --ignored --nocapture`.
+The development test `windows_lab_analysis_boundaries` reads the supplied lab role log and recorded thread names to write each capture's offset to `.analysis-from.txt`. This uses known fixture roles to choose the test window; production analysis does not infer those roles. Run it with `PERFEYE_WINDOWS_LABS` set to the imported capture directory, using `cargo test --release --lib windows_lab_analysis_boundaries -- --ignored --nocapture`.
 
-Synthetic tests separately check stack ownership across migration, delayed user fragments, interrupt wakes, and rejection of incomplete/corrupt recordings. These tests do not substitute for inspecting the lab's episode paths and contributors. To repeat the complete reference comparison after generating `.reference.tsv` files, set `PERFSCAN_WINDOWS_LABS` to the directory containing all 21 capture folders and run `cargo test --release --lib windows_lab_recordings_match_independent_oracle -- --ignored --nocapture`.
+Synthetic tests separately check stack ownership across migration, delayed user fragments, interrupt wakes, and rejection of incomplete/corrupt recordings. These tests do not substitute for inspecting the lab's episode paths and contributors. To repeat the complete reference comparison after generating `.reference.tsv` files, set `PERFEYE_WINDOWS_LABS` to the directory containing all 21 capture folders and run `cargo test --release --lib windows_lab_recordings_match_independent_oracle -- --ignored --nocapture`.
 
 ## Capture labs
 
@@ -78,7 +78,7 @@ The script builds the optimized lab with full PDB symbols and runs the Windows t
 Each recording gets a new directory under `lab-output/windows/`. Keep the **whole directory** when transferring a capture:
 
 - `<scenario>.etl`: the trace;
-- `perfscan-lab.exe` and `perfscan_lab.pdb`: the exact executable and symbols used;
+- `perfeye-lab.exe` and `perfeye_lab.pdb`: the exact executable and symbols used;
 - `<scenario>.lab.txt`, `.stderr.txt`, and `.pids.txt`: target, caller, helper IDs and lab output;
 - `<scenario>.record.txt`: WPR output, including collector/loss status;
 - `<scenario>.report.txt` and `.analysis-errors.txt`: analyzer output and errors;

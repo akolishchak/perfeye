@@ -52,19 +52,19 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Building optimized binaries with full DWARF symbols..."
-cargo build --release --bin perfscan --bin perfscan-lab
+cargo build --release --bin perfeye --bin perfeye-lab
 
 authenticate_trace
 
 echo "Starting the lab processes in a blocked state..."
-PERFSCAN_LAB_START_FILE="$start_file" \
-    "$repo_dir/target/release/perfscan-lab" "$preset" "$seconds" \
+PERFEYE_LAB_START_FILE="$start_file" \
+    "$repo_dir/target/release/perfeye-lab" "$preset" "$seconds" \
     >"$lab_log" 2>&1 &
 lab_pid=$!
 
 ready=0
 for ((attempt = 0; attempt < 500; attempt++)); do
-    if /usr/bin/grep -q '^PERFSCAN_LAB READY' "$lab_log"; then
+    if /usr/bin/grep -q '^PERFEYE_LAB READY' "$lab_log"; then
         ready=1
         break
     fi
@@ -83,12 +83,12 @@ if [[ "$ready" -ne 1 ]]; then
 fi
 
 sed -n \
-    -e 's/^PERFSCAN_LAB BEGIN target_pid=\([0-9][0-9]*\).*/\1/p' \
+    -e 's/^PERFEYE_LAB BEGIN target_pid=\([0-9][0-9]*\).*/\1/p' \
     -e 's/^  helper pid=\([0-9][0-9]*\).*/\1/p' \
     -e 's/^  caller pid=\([0-9][0-9]*\).*/\1/p' \
     "$lab_log" | sort -n -u >"$pid_file"
 
-target_pid="$(sed -n 's/^PERFSCAN_LAB BEGIN target_pid=\([0-9][0-9]*\).*/\1/p' "$lab_log")"
+target_pid="$(sed -n 's/^PERFEYE_LAB BEGIN target_pid=\([0-9][0-9]*\).*/\1/p' "$lab_log")"
 if [[ -z "$target_pid" || ! -s "$pid_file" ]]; then
     echo "run-lab: failed to inventory lab PIDs" >&2
     exit 1
@@ -113,7 +113,7 @@ if [[ -t 1 ]]; then
     report_color=1
 fi
 CLICOLOR_FORCE="$report_color" \
-"$repo_dir/target/release/perfscan" analyze "$trace_file" --pid "$target_pid" \
+"$repo_dir/target/release/perfeye" analyze "$trace_file" --pid "$target_pid" \
     | tee "$report_file"
 # Keep the saved report plain even when the terminal received colored output.
 sed -i.bak $'s/\033\\[[0-9;]*m//g' "$report_file"

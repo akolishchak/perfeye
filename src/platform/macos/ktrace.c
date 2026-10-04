@@ -155,7 +155,7 @@ int atr_macos_read_trace(const char *path, atr_event_callback_t callback,
             dispatch_semaphore_signal(finished);
         });
         dispatch_queue_t queue = dispatch_queue_create(
-            "dev.perfscan.ktrace-reader", DISPATCH_QUEUE_SERIAL);
+            "dev.perfeye.ktrace-reader", DISPATCH_QUEUE_SERIAL);
         error = ktrace_start(session, queue);
         if (error == 0) {
             dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
@@ -248,7 +248,7 @@ int atr_macos_symbolicate_trace(const char *path,
             dispatch_semaphore_signal(finished);
         });
         dispatch_queue_t queue = dispatch_queue_create(
-            "dev.perfscan.ktrace-symbolicator", DISPATCH_QUEUE_SERIAL);
+            "dev.perfeye.ktrace-symbolicator", DISPATCH_QUEUE_SERIAL);
         error = ktrace_start(session, queue);
         if (error == 0) {
             dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);

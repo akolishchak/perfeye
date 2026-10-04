@@ -13,7 +13,7 @@ pub struct Listener {
 impl Listener {
     pub fn bind(role: &str) -> io::Result<Self> {
         let path =
-            std::env::temp_dir().join(format!("perfscan-lab-{}-{role}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("perfeye-lab-{}-{role}.sock", std::process::id()));
         let _ = fs::remove_file(&path);
         Ok(Self {
             inner: UnixListener::bind(&path)?,

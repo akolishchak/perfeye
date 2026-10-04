@@ -268,13 +268,13 @@ fn with_integrity_record(mut file: Vec<u8>, kind: u32) -> Vec<u8> {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-extern "C" fn perfscan_linux_symbol_fixture() -> u32 {
+extern "C" fn perfeye_linux_symbol_fixture() -> u32 {
     std::hint::black_box(42)
 }
 
 #[test]
 fn native_perf_reader() {
-    assert_eq!(perfscan_linux_symbol_fixture(), 42);
+    assert_eq!(perfeye_linux_symbol_fixture(), 42);
     let binary = std::env::current_exe().unwrap();
     let nm = Command::new("nm")
         .args(["-P", "--defined-only"])
@@ -285,7 +285,7 @@ fn native_perf_reader() {
     let nm = String::from_utf8(nm.stdout).unwrap();
     let symbol = nm
         .lines()
-        .find(|line| line.starts_with("perfscan_linux_symbol_fixture "))
+        .find(|line| line.starts_with("perfeye_linux_symbol_fixture "))
         .unwrap();
     let address =
         u64::from_str_radix(symbol.split_whitespace().nth(2).unwrap(), 16).unwrap() + 0x400000;
@@ -339,7 +339,7 @@ fn native_perf_reader() {
     let symbol = symbols[0]
         .as_ref()
         .expect("perf should resolve the recorded ELF mapping");
-    assert!(symbol.contains("perfscan_linux_symbol_fixture"), "{symbol}");
+    assert!(symbol.contains("perfeye_linux_symbol_fixture"), "{symbol}");
     // Optimized DWARF can locate this instruction in inlined black_box code.
     // Check the actual address's source line instead of assuming this file.
     let location = Command::new("addr2line")

@@ -381,7 +381,7 @@ fn handle_client(stream: transport::Stream, runtime: Arc<Runtime>) -> io::Result
 }
 
 fn wait_for_launcher() {
-    if let Ok(path) = env::var("PERFSCAN_LAB_START_FILE") {
+    if let Ok(path) = env::var("PERFEYE_LAB_START_FILE") {
         while !std::path::Path::new(&path).exists() {
             thread::sleep(Duration::from_millis(10));
         }
@@ -522,7 +522,7 @@ fn make_runtime(
         None
     };
 
-    let file_path = env::temp_dir().join(format!("perfscan-lab-{}.dat", std::process::id()));
+    let file_path = env::temp_dir().join(format!("perfeye-lab-{}.dat", std::process::id()));
     let file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -550,7 +550,7 @@ fn run_target(selection: &str, seconds: u64) -> io::Result<()> {
     })?;
     let executable = env::current_exe()?;
     println!(
-        "PERFSCAN_LAB BEGIN target_pid={} preset={selection} seconds={seconds}",
+        "PERFEYE_LAB BEGIN target_pid={} preset={selection} seconds={seconds}",
         std::process::id()
     );
 
@@ -593,7 +593,7 @@ fn run_target(selection: &str, seconds: u64) -> io::Result<()> {
     }
     // Clients connect before waiting for the launcher's start signal. Publish
     // READY only once those connections and their entry threads exist.
-    println!("PERFSCAN_LAB READY target_pid={}", std::process::id());
+    println!("PERFEYE_LAB READY target_pid={}", std::process::id());
     io::stdout().flush()?;
     for (role, mut child) in callers {
         let status = child.wait()?;
@@ -620,7 +620,7 @@ fn run_target(selection: &str, seconds: u64) -> io::Result<()> {
             )));
         }
     }
-    println!("PERFSCAN_LAB END preset={selection}");
+    println!("PERFEYE_LAB END preset={selection}");
     Ok(())
 }
 
@@ -655,7 +655,7 @@ fn print_list() {
 }
 
 fn usage() -> &'static str {
-    "usage: perfscan-lab [mix|rt|fb|controls|chain|pool|SCENARIO] [seconds]\n       perfscan-lab list\n\nNo arguments runs `mix` for four seconds."
+    "usage: perfeye-lab [mix|rt|fb|controls|chain|pool|SCENARIO] [seconds]\n       perfeye-lab list\n\nNo arguments runs `mix` for four seconds."
 }
 
 fn parse_seconds(value: Option<&str>) -> io::Result<u64> {
@@ -716,7 +716,7 @@ fn run() -> io::Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("perfscan-lab: {error}");
+        eprintln!("perfeye-lab: {error}");
         std::process::exit(1);
     }
 }

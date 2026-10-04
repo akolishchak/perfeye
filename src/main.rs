@@ -1,4 +1,4 @@
-use perfscan::{Trace, event, graph, inventory, reader};
+use perfeye::{Trace, event, graph, inventory, reader};
 
 mod report;
 mod selection;
@@ -30,7 +30,7 @@ impl Default for Options {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfscan processes TRACE [--top N] [--from SECONDS]\n  perfscan analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfscan TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfscan shows latency and CPU overviews; fallback waits do not count as latency. --targets limits process shortlists and detailed reports; --top controls candidates within each detailed report."
+    "Usage:\n  perfeye processes TRACE [--top N] [--from SECONDS]\n  perfeye analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfeye TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfeye shows latency and CPU overviews; fallback waits do not count as latency. --targets limits process shortlists and detailed reports; --top controls candidates within each detailed report."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -198,7 +198,7 @@ fn print_analysis(
     top: usize,
     automatic: bool,
     cpu_first: bool,
-    finding: Option<&perfscan::findings::LatencyFinding>,
+    finding: Option<&perfeye::findings::LatencyFinding>,
 ) {
     let prepared = if let Some(finding) = finding {
         report::prepare_latency_finding(inventory, graph, finding)
@@ -209,11 +209,11 @@ fn print_analysis(
     };
     let symbol_requests = report::reported_stack_requests(graph, &prepared);
     let symbols = match trace.symbolicate_with(&symbol_requests, &mut |message| {
-        eprintln!("perfscan: {message}");
+        eprintln!("perfeye: {message}");
     }) {
         Ok(symbols) => symbols,
         Err(error) => {
-            eprintln!("perfscan: warning: {error}; displaying raw stack addresses");
+            eprintln!("perfeye: warning: {error}; displaying raw stack addresses");
             vec![None; symbol_requests.len()]
         }
     };
@@ -229,7 +229,7 @@ fn print_analysis(
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("perfscan: {error}");
+        eprintln!("perfeye: {error}");
         if error.starts_with("Usage:") {
             std::process::exit(0);
         }

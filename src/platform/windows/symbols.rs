@@ -134,7 +134,7 @@ fn read_public_pdb(
         id.name, id.name
     );
     let temporary = parent.join(format!(
-        ".perfscan-{}-{}.tmp",
+        ".perfeye-{}-{}.tmp",
         std::process::id(),
         DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
     ));
@@ -380,10 +380,10 @@ pub(super) fn symbolicate_trace(
     let images = images(trace)?;
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut roots = vec![directory.to_owned(), directory.join("symbols")];
-    if let Some(value) = std::env::var_os("PERFSCAN_SYMBOL_PATH") {
+    if let Some(value) = std::env::var_os("PERFEYE_SYMBOL_PATH") {
         roots.extend(std::env::split_paths(&value));
     }
-    let public_cache = std::env::temp_dir().join("perfscan-symbols");
+    let public_cache = std::env::temp_dir().join("perfeye-symbols");
     roots.push(public_cache.clone());
     let mut cache = HashMap::<PdbId, Option<Symbols>>::new();
     let mut no_image = Vec::new();

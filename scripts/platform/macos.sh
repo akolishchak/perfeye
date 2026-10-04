@@ -16,7 +16,7 @@ start_recording() {
         --omit Symbolication
         --end-after-duration "$((seconds + 2))s"
     )
-    notification="perfscan-lab-start-$$"
+    notification="perfeye-lab-start-$$"
     /usr/bin/notifyutil -1 "$notification" &
     notify_pid=$!
 

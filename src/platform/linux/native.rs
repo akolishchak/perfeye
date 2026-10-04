@@ -1,4 +1,4 @@
-//! Small reader for the perf.data subset emitted by perfscan's Linux capture.
+//! Small reader for the perf.data subset emitted by perfeye's Linux capture.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

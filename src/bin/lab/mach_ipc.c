@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 /*
- * Minimal bidirectional Mach-port transport used only by perfscan-lab.
+ * Minimal bidirectional Mach-port transport used only by perfeye-lab.
  *
  * A listener publishes one receive port in the caller's bootstrap namespace.
  * Connecting peers exchange dedicated receive rights in complex Mach messages,
@@ -117,7 +117,7 @@ int atr_mach_listener_bind(const char *role, char *address,
         return KERN_RESOURCE_SHORTAGE;
     }
     int length = snprintf(listener->service_name, sizeof(listener->service_name),
-                          "dev.perfscan.lab.%d.%s", getpid(), role);
+                          "dev.perfeye.lab.%d.%s", getpid(), role);
     if (length < 0 || (size_t)length >= sizeof(listener->service_name) ||
         (size_t)length + 1 > address_capacity) {
         free(listener);
