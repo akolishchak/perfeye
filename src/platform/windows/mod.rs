@@ -94,6 +94,8 @@ impl Metadata {
                     let tid = u32_at(p, 4)?;
                     let name = utf16(p, if r.opcode == 72 { 8 } else { 72 })?;
                     let lifetimes = result.lifetimes.entry(tid).or_default();
+                    // A start record or changed owner begins another lifetime.
+                    // Name and rundown records update the existing lifetime.
                     let reused = lifetimes
                         .last()
                         .is_some_and(|&(_, id)| r.opcode == 1 || result.threads[&id].0 != pid);
@@ -101,6 +103,8 @@ impl Metadata {
                         let id = if lifetimes.is_empty() {
                             u64::from(tid)
                         } else {
+                            // Allocate above the OS's 32-bit TID range to avoid
+                            // collisions; retain the native TID for display.
                             let id = next_id;
                             next_id += 1;
                             id
@@ -124,11 +128,14 @@ impl Metadata {
 
     fn id(&self, tid: u32, cpu: u32, time: u64) -> u64 {
         if tid == 0 {
+            // Windows uses TID zero for idle on every CPU; give each CPU its own identity.
             return u64::MAX - u64::from(cpu);
         }
         self.lifetimes
             .get(&tid)
             .map_or(u64::from(tid), |lifetimes| {
+                // Scheduler records carry only the native TID. Their timestamps
+                // select its lifetime, including events before the first metadata record.
                 let index = lifetimes.partition_point(|&(start, _)| start <= time);
                 lifetimes[index.saturating_sub(1)].1
             })

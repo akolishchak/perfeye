@@ -175,6 +175,8 @@ pub(super) fn read<C: EventConsumer>(file: File, consumer: &mut C) -> Result<(),
                 let process_name = read_string(&mut input)?;
                 let thread_name = read_string(&mut input)?;
                 let expected_user_stack = kind == 0 && process_id > 0;
+                // Ask this consumer for a fresh handle; inventory and target
+                // graphs store the same recorded event at different indices.
                 target = consumer.event(Event {
                     timestamp_ns,
                     thread_id,

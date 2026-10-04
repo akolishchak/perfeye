@@ -168,8 +168,9 @@ mod tests {
     }
 }
 
-/// One group of completed calls. All durations and timestamps are nanoseconds.
-/// `target_pid` identifies the graph supplying this view, not necessarily the first recipient.
+/// Completed calls grouped by full wake/block stacks and process identities.
+/// Durations and timestamps are nanoseconds. The route and state measurements
+/// describe the occurrence at the 95th percentile of accumulated path time.
 pub struct LatencyFinding {
     pub(crate) key: PathKey,
     /// Target graph to use when reconstructing this finding's detailed evidence.

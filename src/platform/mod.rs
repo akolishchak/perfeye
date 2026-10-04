@@ -12,7 +12,8 @@ use linux as native;
 #[cfg(target_os = "macos")]
 use macos::reader as native;
 
-/// Read normalized events and matched stacks without retaining a replay cache.
+/// Read events and matched stacks into a consumer. Use [`prepare_trace`] to obtain
+/// a reusable recording handle as well.
 /// `.etl` selects the Windows reader; other files use the host's native reader.
 /// File, decoding, and consumer errors are returned to the caller.
 pub fn read_trace<C: crate::event::EventConsumer>(
