@@ -1,5 +1,5 @@
 [package]
-name = "perfscan"
+name = "perfeye"
 version = "0.1.0"
 edition = "2024"
 description = "Scheduler-trace analysis for CPU usage and causal latency paths"
@@ -18,7 +18,7 @@ include = [
 ]
 
 [lib]
-name = "perfscan"
+name = "perfeye"
 path = "src/lib.rs"
 
 [dependencies]
