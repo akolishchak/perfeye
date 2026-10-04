@@ -291,6 +291,9 @@ impl LatencyCollector {
                     sample.worker,
                 )
             });
+            // Choose one real occurrence for p95. Its route, state totals, and
+            // timestamps must travel together; separate state percentiles would
+            // describe different calls and could fail to add up to this latency.
             let p95 = ((samples.len() - 1) * 95).div_ceil(100);
             let route = std::mem::take(&mut samples[p95].route);
             let sample = &samples[p95];

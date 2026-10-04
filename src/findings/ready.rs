@@ -106,6 +106,7 @@ pub struct CompetitorStack {
 /// core. It describes observed occupancy, not that process's share of the delay.
 pub struct SchedulingIndex {
     idle_events_seen: bool,
+    // Union across CPUs: any overlap means at least one observed CPU was idle.
     idle_ranges: Vec<(u64, u64)>,
     slices_by_start: HashMap<(u32, u64), usize>,
     slices_by_cpu: Vec<Vec<usize>>,
@@ -225,6 +226,8 @@ pub(super) fn scheduling_analysis_with_index(
                 .saturating_sub(interval.start_ns),
         );
         evidence.direct_preemptions += 1;
+        // CPU duration can be clipped, but its stack describes the switch-out.
+        // Count that capture only when the switch-out was inside this READY interval.
         if slice.preempted
             && slice.end_ns <= interval.end_ns
             && direct_stack_slices.insert(slice_index)
@@ -233,6 +236,8 @@ pub(super) fn scheduling_analysis_with_index(
         }
     }
 
+    // Slices and merged windows are ordered. Skip expired windows once per CPU
+    // instead of searching from the beginning for every execution slice.
     for slice_indices in &index.slices_by_cpu {
         let mut first_window = 0;
         for &slice_index in slice_indices {
@@ -276,6 +281,8 @@ pub(super) fn scheduling_analysis_with_index(
 }
 
 pub(super) fn endpoint_in_intervals(intervals: &[(u64, u64)], timestamp_ns: u64) -> bool {
+    // Switch-out evidence belongs to the interval just ending: include its right
+    // boundary, but exclude a capture at the start of a later interval.
     let index = intervals.partition_point(|&(start_ns, _)| start_ns < timestamp_ns);
     index > 0 && timestamp_ns <= intervals[index - 1].1
 }

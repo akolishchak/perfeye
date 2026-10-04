@@ -336,6 +336,7 @@ pub struct GraphBuilder {
     target_threads: HashSet<u64>,
     thread_process: HashMap<u64, i32>,
     process_names: HashMap<i32, String>,
+    // Non-target threads carrying request paths; retired when their last request ends.
     dependency_threads: HashSet<u64>,
     // Calls made before a request history exists still have identifiable replies.
     unrooted_calls: HashSet<(u64, u64)>,
@@ -357,10 +358,12 @@ pub struct GraphBuilder {
     pub fallback_bursts: Vec<FallbackBurst>,
     /// Recording quality and transition counters.
     pub integrity: GraphIntegrity,
+    // Current state per tracked thread. Closed states stay in nodes for reconstruction.
     active_by_thread: HashMap<u64, usize>,
     pending_block: HashSet<u64>,
     recurring_waits: Arc<HashSet<(u64, u64)>>,
     workers: Arc<crate::workers::Workers>,
+    // Worker discovery enables nested calls and worker-aware reply handling.
     track_calls: bool,
     // Coverage notifications can refer to a thread after its RUN has closed.
     last_closed_run: HashMap<u64, usize>,
@@ -481,6 +484,8 @@ impl GraphBuilder {
 
     fn candidates(&self, node_id: usize, until_ns: u64) -> Vec<Candidate> {
         let node = &self.nodes[node_id];
+        // Advance each live history only to this event. A wake may carry the
+        // request elsewhere before the current state eventually ends.
         node.paths
             .iter()
             .enumerate()
@@ -582,6 +587,8 @@ impl GraphBuilder {
             Vec::new()
         };
         if previous_is_target {
+            // Save a possible fallback endpoint before closing the state. If the
+            // wake drops this request, its discarded state must not extend that endpoint.
             for candidate in &candidates {
                 if explicit_paths
                     .as_ref()
@@ -650,6 +657,8 @@ impl GraphBuilder {
             self.integrity.unattributed_target_activations += 1;
             return None;
         }
+        // A new call can close an older dormant fallback from this client.
+        // Keep the older request open when a learned worker result is still pending.
         for previous in self
             .open_root_by_client
             .get(&client_thread_id)
@@ -833,6 +842,8 @@ impl GraphBuilder {
                 path: candidate.predecessor.path,
             }),
         };
+        // Nested and provisional replies are saved as separate calls. Only a
+        // final reply closes this request and retires its remaining branches.
         if nested || !close {
             self.call_paths.push(result);
         } else {
@@ -1002,6 +1013,8 @@ impl GraphBuilder {
                 self.stop_branch(candidate, at_ns);
                 continue;
             }
+            // Linked and unlinked histories can reach the same reply. Save each
+            // before closing their shared root, or later histories would be lost.
             let close = returns
                 .get(index + 1)
                 .is_none_or(|next| next.root != candidate.root);
@@ -1140,6 +1153,8 @@ impl GraphBuilder {
     ) -> Option<StackTarget> {
         let at_ns = event.timestamp_ns;
         let has_waker = waker.is_some();
+        // Without an identified waker, event.thread_id supplies stack context only.
+        // Its request history must not become the source of this wake.
         let waker = waker.unwrap_or(event.thread_id);
         if self.is_target(wakee) {
             self.target_runnable_events += 1;

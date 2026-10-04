@@ -101,6 +101,8 @@ pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
         .complete_nodes(StateKind::Run)
         .filter(|node| graph.is_target_node(node))
     {
+        // Count measured CPU before checking capture coverage or switch-out reason.
+        // Missing stacks affect code location, not the thread's execution total.
         let thread = threads.entry(run.thread_id).or_default();
         thread.cpu_ns = thread.cpu_ns.saturating_add(run.duration_ns().unwrap_or(0));
         thread.thread_id = run.thread_id;
@@ -231,6 +233,8 @@ pub fn thread_cpu_usage(
             let mut wake_cursor = 0;
             let mut sites: HashMap<u64, (usize, usize)> = HashMap::new();
             let mut preemptions = 0;
+            // Preemption ends a slice, not a burst. Sum execution until a block;
+            // time waiting for another CPU turn contributes no CPU to the burst.
             for &index in slices {
                 let slice = &inventory.run_slices[index];
                 burst_start.get_or_insert(slice.start_ns);
@@ -272,6 +276,8 @@ pub fn thread_cpu_usage(
                     burst_cpu = 0;
                 }
             }
+            // An unfinished final burst stays out of the percentiles, because
+            // its recorded CPU is only a partial measurement of work before blocking.
             bursts.sort_unstable();
             let burst_p95 = percentile_sorted(&bursts, 0.95);
             let burst_worst = bursts.last().copied().unwrap_or(0);

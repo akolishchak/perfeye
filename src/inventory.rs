@@ -424,6 +424,8 @@ impl EventConsumer for Inventory {
             }
             let mut stack_target = None;
             if let Some(running) = self.running_by_cpu.remove(&event.cpu_id) {
+                // The prior switch-in determines whose CPU interval we can measure.
+                // An inconsistent outgoing ID is recorded as a separate quality issue.
                 if running.thread_id != event.thread_id {
                     self.switch_continuity_mismatches += 1;
                 }
@@ -433,6 +435,8 @@ impl EventConsumer for Inventory {
                     .entry(running.thread_id)
                     .or_default() += duration;
                 *self.slices_by_thread.entry(running.thread_id).or_default() += 1;
+                // A reader may announce blocking before the switch. Consume that
+                // announcement here so it cannot affect a later execution interval.
                 let announced_block = self.pending_blocks.remove(&running.thread_id);
                 let blocked = announced_block || reason == RunEnd::Blocked;
                 let slice = self.run_slices.len();
@@ -451,6 +455,8 @@ impl EventConsumer for Inventory {
                 });
                 stack_target = Some(StackTarget::Run(slice));
             } else {
+                // No switch-in was recorded on this CPU, so this duration is unknown.
+                // The incoming thread below gives the next interval a known start.
                 self.prefix_switches += 1;
                 self.pending_blocks.remove(&event.thread_id);
             }
@@ -475,6 +481,8 @@ impl EventConsumer for Inventory {
         mut frames: Vec<u64>,
         timing: StackTiming,
     ) {
+        // With no identified waking thread, user frames belong to the interrupted
+        // context, not the code causing the wake. Retain only its kernel capture.
         let wake_stack = targets
             .iter()
             .any(|target| match target {

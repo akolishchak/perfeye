@@ -58,6 +58,8 @@ impl Trace {
         if !path.is_file() {
             return Err(format!("trace file does not exist: {}", path.display()));
         }
+        // Build metadata and match stack captures across the full recording first.
+        // Clipping earlier could lose context needed by events inside the window.
         let mut discovery = Discovery::new(from_ns);
         let prepared = reader::prepare_trace(path, &mut discovery)?;
         let start_ns = if from_ns == 0 {
@@ -182,6 +184,8 @@ struct Discovery {
     inventory: Inventory,
     from_ns: u64,
     first_ns: Option<u64>,
+    // Earliest qualifying wake per thread pair; process identities are checked
+    // after discovery, when metadata from the entire recording is available.
     external_wakes: HashMap<(u64, u64), u64>,
 }
 

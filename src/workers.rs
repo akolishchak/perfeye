@@ -118,6 +118,8 @@ impl Workers {
                     }
                 }
 
+                // Two waits at this full stack bound a possible job. Its possible
+                // caller is the first recorded waker after the earlier wait began.
                 let Some(before) = previous.insert(stack, after) else {
                     continue;
                 };
@@ -158,6 +160,8 @@ impl Workers {
         let mut current = HashMap::<u64, usize>::new();
         for index in 0..cycles.len() {
             let wake = &inventory.wakes[cycles[index].wake];
+            // Delegation belongs to the sender's job only until that sender
+            // returns to its receive wait; later jobs must get a different parent.
             cycles[index].parent = current
                 .get(&wake.waker_thread_id.unwrap())
                 .copied()
@@ -243,6 +247,8 @@ impl Workers {
                 );
             }
         }
+        // Receive sites are now known. Release these scan indexes before building
+        // the per-job histories, which can also be large on a busy recording.
         drop((blocked, incoming, outgoing, cycles, current, first_calls));
         let mut workers = Self {
             replies,
@@ -267,6 +273,8 @@ impl Workers {
         // Replay the known receive sites in time order. Keep ordinary waits inside
         // a job, but end that job when its thread returns to receiving new work.
         for wake in &inventory.wakes {
+            // Process switch-outs first, including those at this wake's timestamp.
+            // The receive wait must be known before the wake can start its next job.
             while slices
                 .peek()
                 .is_some_and(|slice| slice.end_ns <= wake.timestamp_ns)

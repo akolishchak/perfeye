@@ -9,6 +9,8 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
         .completed_call_paths()
         .filter(|trip| trip.client_process_id == finding.key.source_process_id)
         .collect();
+    // One call can have several saved histories. Sorting before deduplication
+    // keeps the greatest accumulated time for each occurrence.
     trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
     let paths = trips.into_iter().filter_map(|trip| {
         let path = graph.critical_path(trip);
@@ -35,6 +37,8 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
     if let Some((_, path, boundaries)) = finding_path(graph, &links, finding)
         && let Some(pattern) = latency.patterns.first_mut()
     {
+        // Keep the group-wide totals, but use the summary's same p95 occurrence
+        // for route and node indices so its displayed details can be reproduced.
         pattern.routes.clear();
         pattern.routes.insert(
             boundary_thread_path(graph, &boundaries),
@@ -142,6 +146,8 @@ pub(super) fn path_boundaries(
     completion_wake_site: Option<usize>,
 ) -> Vec<BoundaryEvidence> {
     let mut evidence = Vec::new();
+    // RUN -> WAIT shares one blocking capture. Remember it to append the
+    // boundary only once when both states occur in the path.
     let mut last_block = None;
     evidence.push(BoundaryEvidence::Wake {
         kind: BoundaryKind::Activation,
@@ -158,6 +164,8 @@ pub(super) fn path_boundaries(
                 site,
             });
         }
+        // A RUN truncated at an earlier wake has not yet reached its blocking
+        // switch. Only the portion reaching that switch supplies this boundary.
         if node.kind == StateKind::Run
             && node.run_end == Some(RunEnd::Blocked)
             && node.end_ns == Some(segment.end_ns)
@@ -257,6 +265,8 @@ pub(super) fn latency_patterns(
         pattern.spans.push(span_ns);
         let mut visit = 0;
         let mut previous = None;
+        // Align totals by position in the ordered visits. A later return to the
+        // same thread gets its own position rather than merging all that thread's work.
         for segment in &path {
             if previous.is_some_and(|previous| starts_new_visit(graph, previous, segment)) {
                 visit += 1;
@@ -390,6 +400,8 @@ pub(super) fn add_contributor(
         let (user, frames) = preferred_stack(node);
         raw_stack_signature(user, frames)
     });
+    // WAIT groups by its full blocking stack within a process. CPU and READY
+    // remain thread-specific; each ordered visit keeps these groups separate.
     let key = ContributorKey {
         kind: node.kind,
         process_id: node.process_id,
@@ -433,6 +445,8 @@ pub(super) fn add_contributor(
             StateKind::Wait => wait_wake_site(graph, links, node.id),
         };
     }
+    // A preemption capture belongs to the switch-out. A path that left this RUN
+    // earlier through a wake cannot use that later capture as its CPU evidence.
     if node.kind == StateKind::Run
         && node.run_end == Some(RunEnd::Preempted)
         && node.end_ns == Some(segment.end_ns)
