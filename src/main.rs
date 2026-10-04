@@ -198,7 +198,7 @@ fn print_analysis(
     top: usize,
     automatic: bool,
     cpu_first: bool,
-    finding: Option<&report::subpaths::Finding>,
+    finding: Option<&perfscan::findings::LatencyFinding>,
 ) {
     let prepared = if let Some(finding) = finding {
         report::prepare_latency_finding(inventory, graph, finding)

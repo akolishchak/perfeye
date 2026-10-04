@@ -1,4 +1,4 @@
-use crate::report::subpaths::{Finding, SubpathAccumulator};
+use perfscan::findings::{LatencyCollector as SubpathAccumulator, LatencyFinding as Finding};
 use perfscan::{AnalysisSummary, TargetAnalysis, Trace, inventory::ProcessSummary};
 use rayon::prelude::*;
 use std::cmp::Ordering;

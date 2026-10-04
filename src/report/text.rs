@@ -52,11 +52,3 @@ pub(super) fn percent(part: u64, total: u64) -> f64 {
         part as f64 * 100.0 / total as f64
     }
 }
-
-pub(super) fn percentile_sorted(values: &[u64], quantile: f64) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    let index = ((values.len() - 1) as f64 * quantile).ceil() as usize;
-    values[index.min(values.len() - 1)]
-}

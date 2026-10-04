@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use rustc_demangle::try_demangle;
 
 use crate::event::WakeReason;
-use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind, format_duration};
-use crate::inventory::{Inventory, ProcessSummary, RunSlice};
+use crate::graph::{GraphBuilder, RunEnd, StateKind, format_duration};
+use crate::inventory::{Inventory, ProcessSummary};
 use crate::reader::SymbolRequest;
 
 mod cpu;
@@ -13,12 +13,18 @@ mod overview;
 mod ready;
 mod render;
 mod stacks;
-pub(crate) mod subpaths;
 mod text;
 
 use cpu::*;
 pub use latency::*;
 pub use overview::print_overview;
+use perfscan::findings::*;
+use perfscan::findings::{
+    CpuFindings as CpuReport, LatencyFinding as Finding, LatencyFindings as LatencyCandidates,
+    LatencyGroup as LatencyPattern, LatencySegment as LatencyWork,
+    ReadyEvidence as SchedulingAnalysis, ReadyThread as SchedulingThread,
+    latency_findings as latency_candidates,
+};
 use ready::*;
 use render::*;
 use stacks::*;
@@ -38,142 +44,11 @@ const READY: &str = "33";
 const WAIT: &str = "35";
 const WARNING: &str = "1;33";
 
-#[derive(Clone, Copy, Default)]
-struct StateTimes {
-    run_ns: u64,
-    ready_ns: u64,
-    wait_ns: u64,
-}
-
-impl StateTimes {
-    fn add(&mut self, kind: StateKind, duration_ns: u64) {
-        let value = match kind {
-            StateKind::Run => &mut self.run_ns,
-            StateKind::Ready => &mut self.ready_ns,
-            StateKind::Wait => &mut self.wait_ns,
-        };
-        *value = value.saturating_add(duration_ns);
-    }
-
-    fn total_ns(self) -> u64 {
-        self.run_ns
-            .saturating_add(self.ready_ns)
-            .saturating_add(self.wait_ns)
-    }
-
-    fn get(self, kind: StateKind) -> u64 {
-        match kind {
-            StateKind::Run => self.run_ns,
-            StateKind::Ready => self.ready_ns,
-            StateKind::Wait => self.wait_ns,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ContributorKey {
-    kind: StateKind,
-    process_id: i32,
-    thread_id: Option<u64>,
-    stack_signature: Option<u64>,
-}
-
-#[derive(Default)]
-struct Contributor {
-    total_ns: u64,
-    intervals: usize,
-    max_ns: u64,
-    representative_node: usize,
-    stack_node: Option<usize>,
-    wake_site: Option<usize>,
-    wake_reason: Option<WakeReason>,
-    mixed_wake_reasons: bool,
-    ready_intervals: Vec<ReadyInterval>,
-}
-
-#[derive(Clone, Default)]
-struct PreemptionEvidence {
-    snapshots: usize,
-    representative_node: usize,
-}
-
-#[derive(Default)]
-struct LatencyPattern {
-    count: usize,
-    total_span_ns: u64,
-    spans: Vec<u64>,
-    p95_span_ns: u64,
-    max_span_ns: u64,
-    routes: HashMap<Vec<(i32, u64)>, ThreadRoute>,
-    visits: Vec<LatencyWork>,
-}
-
-#[derive(Default)]
-struct LatencyWork {
-    times: StateTimes,
-    contributors: HashMap<ContributorKey, Contributor>,
-    preemption_stacks: HashMap<(i32, u64, u64), PreemptionEvidence>,
-    preemptions_by_thread: HashMap<(i32, u64), usize>,
-}
-
-#[derive(Default)]
-struct ThreadRoute {
-    count: usize,
-    boundaries: Vec<BoundaryEvidence>,
-    visits: Vec<usize>,
-}
-
-#[derive(Clone, Copy)]
-enum BoundaryEvidence {
-    Wake { kind: BoundaryKind, site: usize },
-    Block { node: usize },
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum BoundaryKind {
-    Activation,
-    Wake,
-    Block,
-    Completion,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct BoundarySignature {
-    kind: BoundaryKind,
-    process_id: i32,
-    peer_process_id: i32,
-    stack: u64,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct PathKey {
-    source_process_id: i32,
-    returns_to_source: bool,
-    boundaries: Vec<BoundarySignature>,
-}
-
-#[derive(Default)]
-struct LatencyCandidates {
-    patterns: Vec<LatencyPattern>,
-    incomplete_paths: usize,
-}
-
 pub struct PreparedReport {
     latency: LatencyCandidates,
     selected_patterns: Vec<usize>,
-    scheduling: HashMap<(usize, usize), SchedulingAnalysis>,
     cpu: CpuReport,
     latency_only: bool,
-}
-
-struct PreemptionAssessment {
-    site: Option<PreemptionEvidence>,
-    preemptions: usize,
-}
-
-struct GraphLinks {
-    previous: Vec<Option<usize>>,
-    next: Vec<Option<usize>>,
 }
 
 pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limit: usize) {

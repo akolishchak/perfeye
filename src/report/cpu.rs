@@ -1,93 +1,29 @@
 use super::*;
 
-#[derive(Default)]
-pub(super) struct CpuThreadWork {
-    pub(super) cpu_ns: u64,
-    pub(super) preemptions: usize,
-    pub(super) thread_id: u64,
-    pub(super) process_id: i32,
-    pub(super) raw_sites: HashMap<u64, CpuSample>,
-}
-
-#[derive(Default)]
-pub(super) struct CpuSample {
-    pub(super) observations: usize,
-    pub(super) node: usize,
-}
-
-#[derive(Default)]
-pub(super) struct CpuReport {
-    total_ns: u64,
-    pub(super) threads: Vec<CpuThreadWork>,
-}
-
-pub(super) fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSample> {
-    thread
-        .raw_sites
-        .values()
-        .filter(|site| site.observations >= 2)
-        .max_by_key(|site| (site.observations, std::cmp::Reverse(site.node)))
-}
-
-fn observed_cpu_site<'a>(thread: &'a CpuThreadWork, graph: &GraphBuilder) -> Option<&'a CpuSample> {
-    strongest_repeated_site(thread).or_else(|| {
-        thread.raw_sites.values().max_by_key(|site| {
-            (
-                graph.nodes[site.node].duration_ns().unwrap_or(0),
-                std::cmp::Reverse(site.node),
-            )
-        })
-    })
-}
-
 pub(super) fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
     trace_ns > 0
         && cpu_ns.saturating_mul(100) >= trace_ns.saturating_mul(MIN_TARGET_CPU_CORE_PERCENT)
 }
 
 pub(super) fn prepare_cpu_report(graph: &GraphBuilder, trace_ns: u64, limit: usize) -> CpuReport {
-    let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
-    for run in graph
-        .complete_nodes(StateKind::Run)
-        .filter(|node| graph.is_target_node(node))
-    {
-        let thread = threads.entry(run.thread_id).or_default();
-        thread.cpu_ns = thread.cpu_ns.saturating_add(run.duration_ns().unwrap_or(0));
-        thread.thread_id = run.thread_id;
-        thread.process_id = run.process_id;
-        if run.run_end != Some(RunEnd::Preempted) {
-            continue;
-        }
-        thread.preemptions += 1;
-        let (user, frames) = preferred_stack(run);
-        if let Some(signature) = raw_stack_signature(user, frames) {
-            let sample = thread.raw_sites.entry(signature).or_default();
-            sample.observations += 1;
-            if sample.observations == 1 {
-                sample.node = run.id;
-            }
-        }
-    }
-
-    let mut threads: Vec<_> = threads.into_values().collect();
-    threads.sort_by_key(|thread| (std::cmp::Reverse(thread.cpu_ns), thread.thread_id));
-    let total_ns = threads.iter().map(|thread| thread.cpu_ns).sum();
-    if !sustained_target_cpu_usage(total_ns, trace_ns) {
-        threads.clear();
+    let mut report = cpu_findings(graph);
+    if !sustained_target_cpu_usage(report.total_ns, trace_ns) {
+        report.threads.clear();
     } else {
-        threads = threads
+        report.threads = report
+            .threads
             .into_iter()
             .enumerate()
             .filter(|(index, thread)| {
                 *index == 0
                     || thread.cpu_ns.saturating_mul(100)
-                        >= total_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
+                        >= report.total_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
             })
             .take(limit)
             .map(|(_, thread)| thread)
             .collect();
     }
-    CpuReport { total_ns, threads }
+    report
 }
 
 pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Vec<SymbolRequest> {

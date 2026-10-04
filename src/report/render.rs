@@ -30,11 +30,7 @@ pub(super) fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
 }
 
 pub(super) fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
-    pattern
-        .routes
-        .iter()
-        .max_by(|(left, a), (right, b)| a.count.cmp(&b.count).then_with(|| left.cmp(right)))
-        .map(|(_, route)| route)
+    pattern.representative_route()
 }
 
 pub(super) fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
@@ -187,7 +183,7 @@ pub(super) fn print_latency_diagnoses(
                     work,
                     receiver,
                     pattern.count,
-                    prepared.scheduling.get(&(index, visit)),
+                    work.ready.as_deref(),
                 );
             }
             last_thread = receiver;

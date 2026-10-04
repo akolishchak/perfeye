@@ -13,8 +13,8 @@ struct Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perfscan::event::{Event, EventConsumer, EventKind, StackKind, StackTiming};
-    use perfscan::inventory::ThreadInfo;
+    use crate::event::{Event, EventConsumer, EventKind, StackKind, StackTiming};
+    use crate::inventory::ThreadInfo;
 
     fn graph(base: u64, pid: i32, caller: u64, wake_stack: Vec<u64>) -> GraphBuilder {
         let threads = HashMap::from([
@@ -98,7 +98,8 @@ mod tests {
 
     #[test]
     fn same_recorded_call_is_counted_once_and_separate_calls_are_retained() {
-        let mut accumulator = SubpathAccumulator::default();
+        let mut accumulator = LatencyCollector::default();
+        let first_graph = graph(0, 2, 20, vec![0x100, 0x101]);
         for base in [0, 100] {
             let graph = graph(base, 2, 20, vec![0x100, 0x101]);
             accumulator.add_graph(&graph);
@@ -107,11 +108,24 @@ mod tests {
         let findings = accumulator.findings(3);
         assert_eq!(findings.len(), 1);
         assert_eq!((findings[0].count, findings[0].total), (2, 20));
+        let mut single = LatencyCollector::default();
+        single.add_graph(&first_graph);
+        let finding = single.findings(1).remove(0);
+        let details = latency_finding_details(&first_graph, &finding);
+        let group = &details.patterns[0];
+        assert_eq!(
+            (group.count, group.total_span_ns, group.median_ns()),
+            (1, 10, 10)
+        );
+        assert!(group.visits.iter().all(|segment| segment.ready.is_none()));
+        let cpu = cpu_findings(&first_graph);
+        assert_eq!(cpu.total_ns, 9);
+        assert_eq!(cpu.threads.len(), 1);
     }
 
     #[test]
     fn processes_and_full_caller_stacks_define_separate_groups() {
-        let mut accumulator = SubpathAccumulator::default();
+        let mut accumulator = LatencyCollector::default();
         for (base, pid, stack) in [(0, 2, 0x101), (100, 2, 0x102), (200, 3, 0x101)] {
             accumulator.add_graph(&graph(base, pid, 20, vec![0x100, stack]));
         }
@@ -122,7 +136,7 @@ mod tests {
 
     #[test]
     fn p95_route_and_statistics_use_the_same_target_view() {
-        let mut accumulator = SubpathAccumulator::default();
+        let mut accumulator = LatencyCollector::default();
         accumulator.add_graph(&graph(0, 2, 20, vec![0x100, 0x101]));
         accumulator.add_graph(&graph(100, 2, 21, vec![0x100, 0x101]));
         let samples = accumulator.groups.values_mut().next().unwrap();
@@ -154,29 +168,33 @@ mod tests {
     }
 }
 
-pub(crate) struct Finding {
-    pub(super) key: PathKey,
-    pub(crate) target_pid: i32,
-    pub(super) start: u64,
-    pub(super) end: u64,
-    pub(super) caller: u64,
-    pub(super) worker: u64,
-    pub(super) route: Vec<(i32, u64)>,
-    pub(super) count: usize,
-    pub(super) total: u64,
-    pub(super) p95: u64,
-    pub(super) median: u64,
-    pub(super) worst: u64,
-    pub(super) times: StateTimes,
+/// One group of completed calls. All durations and timestamps are nanoseconds.
+/// `target_pid` identifies the graph supplying this view, not necessarily the first recipient.
+pub struct LatencyFinding {
+    pub(crate) key: PathKey,
+    pub target_pid: i32,
+    pub start: u64,
+    pub end: u64,
+    pub caller: u64,
+    pub worker: u64,
+    pub route: Vec<(i32, u64)>,
+    pub count: usize,
+    pub total: u64,
+    pub p95: u64,
+    pub median: u64,
+    pub worst: u64,
+    /// CPU/READY/WAIT of the same p95 occurrence described by route, start and end.
+    pub times: StateTimes,
 }
 
 #[derive(Default)]
-pub(crate) struct SubpathAccumulator {
+/// Merge completed calls across target graphs without counting the same call twice.
+pub struct LatencyCollector {
     groups: HashMap<PathKey, Vec<Sample>>,
 }
 
-impl SubpathAccumulator {
-    pub(crate) fn add_graph(&mut self, graph: &GraphBuilder) {
+impl LatencyCollector {
+    pub fn add_graph(&mut self, graph: &GraphBuilder) {
         let links = graph_links(graph);
         for trip in graph.completed_call_paths() {
             let path = graph.critical_path(trip);
@@ -206,13 +224,13 @@ impl SubpathAccumulator {
         }
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         for (key, samples) in other.groups {
             self.groups.entry(key).or_default().extend(samples);
         }
     }
 
-    pub(crate) fn findings(self, limit: usize) -> Vec<Finding> {
+    pub fn findings(self, limit: usize) -> Vec<LatencyFinding> {
         let mut findings = Vec::new();
         for (key, mut samples) in self.groups {
             // Target graphs are different views of the recording. Keep the
@@ -258,7 +276,7 @@ impl SubpathAccumulator {
             let p95 = ((samples.len() - 1) * 95).div_ceil(100);
             let route = std::mem::take(&mut samples[p95].route);
             let sample = &samples[p95];
-            findings.push(Finding {
+            findings.push(LatencyFinding {
                 key,
                 target_pid: sample.target_pid,
                 start: sample.start,
