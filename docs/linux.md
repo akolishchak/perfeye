@@ -1,92 +1,172 @@
-# Linux capture
+# Linux capture and analysis
 
-The Linux backend reads uncompressed, little-endian `perf.data` files directly on x86-64 and arm64. Perfeye parses the container, metadata, tracepoint payloads, scheduler samples, and recorded stack snapshots itself. It uses the tracepoint layouts embedded in each recording instead of assuming the field offsets of the current kernel.
+Perfeye reads uncompressed, little-endian `perf.data` recordings on x86-64 and
+arm64. It parses the container and scheduler tracepoints directly, using layouts
+stored in the recording rather than the analysis host's kernel field offsets.
+Recorded user stacks are unwound in-process with `framehop`, using register and
+stack snapshots, memory mappings, and matching ELF unwind information.
 
-The `perf` command is required to record a trace, but not to analyze one. Analysis does not require Python or libtraceevent. User stacks are unwound in-process from the recorded registers, stack bytes, memory mappings, and ELF unwind information. GNU `addr2line` is used only when a displayed address needs a function name or source line; analysis still works with unresolved addresses when it is unavailable.
+`perf` is required for **capture**, not analysis. GNU `addr2line` is optional for
+function names and source lines selected for display; install GNU binutils if
+those are needed. Without it, analysis still works with unresolved addresses.
+Python and libtraceevent are not runtime dependencies.
 
-## Record and analyze
+## Record an application
 
-Build optimized binaries with debug information:
-
-```sh
-cargo build --release
-```
-
-The existing launcher now selects Linux recording automatically:
-
-```sh
-scripts/run-lab.sh rt-chain 1
-```
-
-It starts the lab processes blocked, begins system-wide scheduler recording, waits for perf's acknowledgment, and releases the workload. It saves `lab-output/rt-chain.data`, matching kernel symbols in `rt-chain.data.kallsyms`, and the target PID and report alongside them. The lab uses Unix-domain sockets for local interprocess communication. Background workers use a lower Linux thread priority; pressure threads keep their normal priority.
-
-For an already-running application, record a short system-wide window:
+From the repository root, build the analyzer and capture a short system-wide
+window while reproducing the activity:
 
 ```sh
+cargo build --release --bin perfeye
 sudo perf record -a -o trace.data --call-graph dwarf,8192 \
   -m 1024 -c 1 --clockid mono --sample-cpu --timestamp \
   --no-buildid-cache --buildid-all \
   -e sched:sched_switch -e sched:sched_waking -e sched:sched_wakeup_new \
   -- sleep 3
-target/release/perfeye processes trace.data
+
+target/release/perfeye processes trace.data --top 10
+target/release/perfeye analyze trace.data
 target/release/perfeye analyze trace.data --pid 1234
 ```
 
-System-wide recording preserves external dependencies and CPU competition. These commands request a stack at every selected scheduler event; they do not enable periodic CPU samples. The buffer is 1,024 pages **per CPU**, and each user-stack snapshot can contain up to 8 KiB. Recording cost grows with scheduler activity, so start with short windows.
+Choose a PID from the recording, not a later process list. System-wide capture
+includes external dependencies and CPU competition. These events request stacks
+at scheduler switches and wakes; they do not enable periodic CPU sampling.
+Buffers are 1,024 pages **per CPU**, and each user-stack snapshot can contain up
+to 8 KiB. Capture cost grows with scheduler activity; start with short windows.
 
-Recording requires permission to access scheduler tracepoints. The launcher uses sudo and leaves system security settings unchanged. Analysis runs unprivileged. Recordings contain user-stack memory and may contain sensitive data.
+Capture needs permission to access scheduler tracepoints. The lab launcher uses
+sudo without changing system security settings; analysis runs unprivileged.
+Recordings contain stack memory and can include sensitive data.
 
-## Scheduler meaning
+## Keep matching symbols and binaries
 
-| Recorded event | Meaning used by perfeye |
-| --- | --- |
-| `sched_switch` | Closes the outgoing RUN and starts the incoming RUN on that CPU. A blocked outgoing state opens WAIT; a runnable state opens READY. |
-| Switch preemption flag | Marks an involuntary preemption. An unflagged runnable switch is also recognized when its kernel stack directly identifies rescheduling on return to user code. Other runnable switches remain unclassified. |
-| `sched_waking` | Identifies the waking context and supplies its stack. The wakee becomes READY in the reconstructed graph. |
-| `sched_wakeup_new` | Records activation of a newly created task. |
-| Interrupt-context wake | Makes the wakee READY and retains its kernel wake stack as wait evidence. The interrupted thread is excluded from the causal route and its user stack is excluded from wake evidence. |
-| Switch to/from thread ID zero | Starts/ends scheduler-idle ownership on that CPU. Each CPU's idle task gets a separate internal identity. |
-| Process/thread metadata | Supplies process IDs, thread IDs, and names independently of stack symbols. |
+Keep captured executables and their debug files at their recorded locations.
+`--buildid-all` stores image build IDs; perfeye refuses to unwind or symbolize
+using a local image with a proven mismatch. Older recordings without build IDs
+remain readable but cannot detect a binary rebuilt in place.
 
-`sched_waking` occurs before wakeup/enqueue processing finishes. Consequently, Linux READY time includes that processing as well as the subsequent wait for a CPU. The later `sched_wakeup` event can occur in a different context, so it is not substituted for the waker. These distinctions follow the [Linux scheduler tracepoint definitions](https://github.com/torvalds/linux/blob/v6.8/include/trace/events/sched.h).
-
-Switch stacks belong to the outgoing thread. Wake stacks belong to the waking context. Both are point observations captured at the event; neither is a periodic sample. A preemption stack identifies observed code, not the code responsible for an entire preceding RUN interval.
-
-Linux can interrupt CPU work and choose another thread just before returning from the interrupt or a syscall. This path calls `schedule()` with the ordinary scheduling mode, so the recorded state is `R`, not the flagged `R+`. Perfeye recognizes it when the direct kernel caller of `schedule` is `irqentry_exit_to_user_mode`, `syscall_exit_to_user_mode`, or `exit_to_user_mode_loop`. Requiring the direct caller avoids confusing voluntary scheduling inside a deeper call with this rescheduling path. Missing or unfamiliar kernel frames leave an unflagged switch unclassified. See the kernel's [return-to-user loop](https://github.com/torvalds/linux/blob/v6.8/kernel/entry/common.c) and [scheduling modes](https://github.com/torvalds/linux/blob/v6.8/kernel/sched/core.c).
-
-During thread exit, either sample ID can become unavailable (`-1`, exported by perf as unsigned `4294967295`). The reader recovers the TID from the same tracepoint's context field and the process ID from recorded COMM, FORK, EXIT, or earlier scheduler samples. EXIT metadata remains usable for the final switch. If no process ownership was recorded, it stays unknown; the reader does not assume that the TID is also the process ID. Other thread-ownership mismatches remain errors.
-
-The selected Linux events do not encode a general wake reason. Their context flags identify hard-interrupt, soft-interrupt, and NMI execution; the reader preserves this as interrupt context. A wake without a causal thread or identified context remains unknown; it is not automatically labeled a timeout. Kernel wake stacks can identify operations such as writeback or storage-flush completion, but do not establish the specific I/O request or device latency by themselves. CPU occupancy describes scheduler ownership by non-idle threads, not hardware sleep states or interrupt execution separately. As with other readers, initial intervals before an observed switch are incomplete.
-
-### Socket notifications and episode boundaries
-
-Reading from a Unix-domain socket can free send-buffer space and wake a peer that is waiting for incoming data. That peer checks its condition and blocks again: the notification does not deliver a request or response. Treating it as an episode boundary would end the request before the target performs its work, or create a false activation after the response.
-
-The reader checks both recorded kernel stacks. If the peer blocked in `unix_stream_data_wait` and the wake comes through `unix_write_space`, it marks the wake as a condition recheck. This wake cannot start or complete an episode. Within a request, it retains the dependency and state timing; at the initiating client, it cannot transfer that client's own request back into its subsequent work. If the reply arrives while the client is already runnable, there is no separate reply wake: the episode uses the target's fallback boundary. The remembered read wait is cleared when the peer wakes or switches in. A writer blocked for buffer space retains its ordinary wake and dependency.
-
-This distinction requires resolved kernel frames for both events. With absent or unfamiliar stacks, the reader leaves the wake unclassified. The rule addresses this specific observable mismatch; it does not establish application request identity or distinguish every kind of unrelated notification.
-
-## Symbols and capture integrity
-
-Keep the recorded executables and their debug files available at their recorded locations. `--buildid-all` stores their build IDs in the trace. Perfeye compares those IDs with the files it opens and does not unwind or symbolize through a proven mismatch. Older recordings without user build IDs remain readable, but cannot detect that an executable was rebuilt in place.
-
-The launcher also saves the running kernel's symbol table so kernel addresses can be resolved during later unprivileged analysis. For a manual recording, this optional companion file can be created on the recording host before rebooting:
+For kernel names, save the symbol table on the recording host while the same
+kernel is running, before rebooting:
 
 ```sh
 sudo cat /proc/kallsyms > trace.data.kallsyms
 chmod 600 trace.data.kallsyms
 ```
 
-The reader validates the header and feature tables, reads metadata and samples in bounded timestamp order, and rejects loss, throttling, invalid record sizes, unsupported sample layouts, and compressed recordings. It then stores one compact decoded event stream for the inventory and graph passes. Symbol lookup is lazy: only addresses selected for the final report are sent to `addr2line`.
+This companion file is optional and the lab launcher saves it automatically.
+Zero/hidden addresses cannot resolve frames. Kernel names also support decoding
+of the specific preemption and socket-notification cases below. User function
+lookup through `addr2line` remains lazy: only selected report addresses are sent
+to it. See [the README](../README.md#library-and-implementation) for explicit
+library lookup.
 
-Missing user stacks remain missing; kernel frames are kept separately. The 8 KiB snapshot limit, unavailable executable files, build-ID mismatches, incomplete unwind information, and unavailable debug information can reduce stack coverage even when scheduler events are complete.
+Missing files, build-ID mismatches, incomplete unwind information, the stack
+snapshot limit, and unavailable debug data can reduce stack coverage even with
+complete scheduler events. Raw stack addresses still support grouping.
 
-Recorded loss, throttling, malformed records, and timestamp regressions stop Linux analysis. This prevents a known incomplete stream from producing an apparently valid diagnosis. Absence of these errors is a trace-integrity check, not a guarantee that every stack unwound or that scheduler wakes identify application requests.
+## Scheduler interpretation
 
-Decoder tests run with `cargo test`. One test passes a manufactured file directly through the native reader and checks event ordering, replay, stack ownership, interrupt wakes, integrity failures, ELF symbols, and source lines without tracing privileges:
+| Recorded event | Meaning used by perfeye |
+| --- | --- |
+| `sched_switch` | Close the outgoing RUN and start the incoming RUN. Blocked switch-out opens WAIT; runnable switch-out opens READY. |
+| Preemption flag | Mark involuntary preemption. Certain unflagged return-to-user rescheduling stacks also qualify; other runnable switches remain unclassified. |
+| `sched_waking` | Record the waking context and stack; make the recipient READY. |
+| `sched_wakeup_new` | Activate a newly created task. |
+| Interrupt-context wake | Retain timing and kernel wake evidence without linking the interrupted user thread or its user stack. |
+| Switch to/from TID zero | Begin/end scheduler-idle ownership, using a separate idle identity per CPU. |
+| Thread/process metadata | Supply IDs and names without using function symbols. |
+
+`sched_waking` precedes completion of wakeup/enqueue processing, so READY includes
+that processing as well as waiting for a CPU. The later `sched_wakeup` may be
+emitted in another context and is not substituted as the waker. See the
+[Linux scheduler tracepoints](https://github.com/torvalds/linux/blob/v6.8/include/trace/events/sched.h).
+
+Switch stacks belong to the outgoing thread; wake stacks belong to the waking
+context. Both are point observations. A preemption stack does not identify the
+code responsible for the whole preceding RUN interval.
+
+An unflagged runnable switch is recognized as preemption only when the direct
+kernel caller of `schedule` is `irqentry_exit_to_user_mode`,
+`syscall_exit_to_user_mode`, or `exit_to_user_mode_loop`. This avoids treating
+voluntary scheduling deeper in a call as return-to-user rescheduling. Missing
+or unfamiliar kernel frames leave it unclassified. The relevant kernel code is
+in the [return-to-user loop](https://github.com/torvalds/linux/blob/v6.8/kernel/entry/common.c)
+and [scheduler](https://github.com/torvalds/linux/blob/v6.8/kernel/sched/core.c).
+
+During exit, a sample's thread or process ID can be unavailable (`-1`, encoded
+as `4294967295`). The reader recovers the TID from the tracepoint context and
+the PID from COMM, FORK, EXIT, or earlier scheduler samples. EXIT metadata
+remains usable for the final switch. Missing ownership stays unknown; it does
+not assume TID equals PID. Other ownership conflicts remain errors.
+
+These events do not encode a general wake reason. Context flags identify hard
+interrupts, soft interrupts, and NMI execution. A wake without an identified
+thread or context remains unknown, not automatically a timeout. Kernel wake
+stacks can describe I/O completion but do not identify the particular request
+or measure device latency. CPU occupancy is scheduler ownership by non-idle
+threads, not a separate measurement of hardware sleep or interrupt execution.
+
+### Socket condition rechecks
+
+A Unix-domain socket read can free send-buffer space and notify a peer waiting
+for incoming data. The peer checks its condition and blocks again; this does
+not deliver a request or reply.
+
+When the peer's blocked kernel stack contains `unix_stream_data_wait` and its
+wake stack contains `unix_write_space`, the reader classifies the notification
+as a condition recheck. It cannot start or complete a call. Inside an existing
+call, its state timing and dependency remain; at the initiating caller, it does
+not carry that same call into subsequent caller work. The remembered read wait
+is cleared on wake or switch-in. A writer waiting for buffer space retains its
+ordinary wake semantics.
+
+The check requires matching resolved kernel frames at both events. Without
+these stacks the wake remains unclassified. If a real reply arrives while the
+caller is already runnable, no reply wake is recorded; the outer call may use a
+fallback boundary instead. General call rules are in
+[the path algorithm](path-findings.md).
+
+## Integrity and replay
+
+The reader checks header/feature tables, record sizes, sample layouts, and
+bounded timestamp ordering. Loss, throttling, malformed records, unsupported
+layouts, compressed recordings, and timestamp regressions stop analysis.
+Decoded events are stored once in a private compact replay cache, reused by
+inventory and target passes; analysis does not run `perf script`.
+
+Initial intervals without a known start are incomplete. No loss or continuity
+errors does not guarantee every stack unwound or every application request
+created a scheduler wake.
+
+## Labs and checks
+
+From the repository root:
 
 ```sh
+scripts/run-lab.sh rt-chain 1
+scripts/run-all-labs.sh 1
+cargo test
 cargo test native_perf_reader
 ```
 
-Live recordings are still needed to evaluate capture overhead, event loss, and stack coverage on a particular kernel and workload.
+The single launcher builds optimized binaries, starts lab processes blocked,
+starts recording, waits for perf's acknowledgement, and releases the workload.
+It saves `<preset>.data`, `.data.kallsyms`, PID/log files, and a report under
+`lab-output/`. The same preset's files are **overwritten on its next run**; save
+copies and the matching binary before rebuilding. The lab uses Unix-domain
+sockets; READY tests lower worker priority while pressure threads retain normal
+priority. The capture includes a short interval around the requested workload.
+
+Native-reader tests use manufactured recordings to check decoding, replay, and
+stack ownership without tracing permission. Saved-recording report checks can
+also run without capture privileges:
+
+```sh
+PERFEYE_REPORT_TRACE=lab-output/rt-chain.data cargo test --release --bin perfeye \
+  recorded_ -- --ignored --nocapture
+```
+
+These check report consistency, not capture overhead or every workflow. Live
+recordings are needed to evaluate event loss and stack coverage on a particular
+kernel and workload.
