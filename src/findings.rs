@@ -2,7 +2,7 @@
 //!
 //! These calculations use raw stack addresses and never resolve symbols or print.
 //! Node and wake indices belong to the graph supplied to the calculation. Thread
-//! IDs identify individual lifetimes; use [`Inventory::native_thread_id`] for display.
+//! IDs identify individual lifetimes; use [`TraceIndex::native_thread_id`] for display.
 //! Stack signatures hash all frames of the preferred user stack, or the kernel
 //! stack when no user capture exists. Grouping also keeps process identities separate.
 //!
@@ -36,7 +36,7 @@
 //!         for step in path {
 //!             let node = &target.graph.nodes[step.node];
 //!             println!("pid {}, tid {}: {} for {} ns", node.process_id,
-//!                 trace.inventory().native_thread_id(node.thread_id),
+//!                 trace.index().native_thread_id(node.thread_id),
 //!                 node.kind.label(), step.duration_ns());
 //!         }
 //!     }
@@ -45,13 +45,13 @@
 //! # }
 //! ```
 //!
-//! A collector can receive several target graphs from the same recording. Use
+//! A collector can receive several target graphs from the same trace. Use
 //! the returned `target_pid` to select the graph for details and stack indices.
 //! Nested calls can cover the same work, so totals across findings are not additive.
 
 use crate::event::WakeReason;
 use crate::graph::{EdgeKind, GraphBuilder, PathSegment, RunEnd, StateKind};
-use crate::inventory::{Inventory, RunSlice};
+use crate::trace_index::{RunSlice, TraceIndex};
 use std::collections::{HashMap, HashSet};
 
 mod cpu;
@@ -199,7 +199,7 @@ pub struct LatencyGroup {
 pub struct LatencySegment {
     /// CPU, READY, and WAIT time summed across occurrences of this visit.
     pub times: StateTimes,
-    /// Computed on demand from the recording's CPU slices.
+    /// Computed on demand from the trace's CPU slices.
     pub ready: Option<Box<ReadyEvidence>>,
     /// State contributions separated by process, thread, and blocking stack.
     pub contributors: HashMap<ContributorKey, Contributor>,

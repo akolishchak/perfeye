@@ -1,7 +1,7 @@
-//! Recording-wide thread metadata, measured CPU intervals, and wake events.
+//! Trace-wide thread metadata, measured CPU intervals, and wake events.
 //!
-//! Thread keys identify individual lifetimes; [`Inventory::native_thread_id`]
-//! gives the OS ID for display. Interval bounds are nanoseconds on the recording's
+//! Thread keys identify individual lifetimes; [`TraceIndex::native_thread_id`]
+//! gives the OS ID for display. Interval bounds are nanoseconds on the trace's
 //! clock. Stack addresses are leaf-first observations, not CPU-time attribution.
 
 use std::collections::{HashMap, HashSet};
@@ -51,7 +51,7 @@ pub struct RunSlice {
 }
 
 #[derive(Clone, Debug)]
-/// A recorded wake and its stack context. Use [`Inventory::wake_stacks`] for frames.
+/// A recorded wake and its stack context. Use [`TraceIndex::wake_stacks`] for frames.
 pub struct WakeRecord {
     /// Timestamp at which the recipient was made runnable.
     pub timestamp_ns: u64,
@@ -70,11 +70,11 @@ pub struct WakeRecord {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Destination for a stack capture delivered to an [`Inventory`].
+/// Destination for a stack capture delivered to a [`TraceIndex`].
 pub enum StackTarget {
-    /// Index into [`Inventory::run_slices`].
+    /// Index into [`TraceIndex::run_slices`].
     Run(usize),
-    /// Index into [`Inventory::wakes`].
+    /// Index into [`TraceIndex::wakes`].
     Wake(usize),
 }
 
@@ -105,15 +105,15 @@ pub struct ProcessSummary {
 }
 
 #[derive(Default)]
-/// Collects recording-wide measurements by implementing [`EventConsumer`].
+/// Collects trace-wide measurements by implementing [`EventConsumer`].
 /// Incomplete CPU intervals are excluded; quality counters retain full-file coverage
 /// even when [`Self::retain_from`] selects a smaller analysis window.
-pub struct Inventory {
+pub struct TraceIndex {
     /// Number of normalized events received.
     pub raw_events: u64,
     /// First event timestamp, or the selected window's start after clipping.
     pub first_timestamp_ns: Option<u64>,
-    /// Greatest recorded event timestamp; zero for an empty recording.
+    /// Greatest recorded event timestamp; zero for an empty trace.
     pub last_timestamp_ns: u64,
     /// Events with timestamps earlier than the greatest timestamp already received.
     pub timestamp_regressions: u64,
@@ -166,7 +166,7 @@ pub struct Inventory {
     wake_stack_ids: HashMap<u64, Vec<usize>>,
 }
 
-impl Inventory {
+impl TraceIndex {
     /// Return the OS thread ID for display, or `thread_id` if no remapping was recorded.
     /// Reused OS IDs can correspond to several distinct internal identities.
     pub fn native_thread_id(&self, thread_id: u64) -> u64 {
@@ -315,7 +315,7 @@ impl Inventory {
     }
 
     /// Return idle intervals in timestamp order, ending still-open intervals at the
-    /// last event. That final bound is the recording's end, not a recorded idle exit.
+    /// last event. That final bound is the trace's end, not a recorded idle exit.
     pub fn complete_idle_intervals(&self) -> Vec<CpuInterval> {
         let mut intervals = self.idle_intervals.clone();
         intervals.extend(
@@ -333,7 +333,7 @@ impl Inventory {
     }
 }
 
-impl EventConsumer for Inventory {
+impl EventConsumer for TraceIndex {
     type StackTarget = StackTarget;
 
     fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn window_clips_cpu_and_idle_without_dropping_metadata_or_loss() {
-        let mut inventory = Inventory::default();
+        let mut trace_index = TraceIndex::default();
         for e in [
             event(0, 20, EventKind::Lost),
             switch(10, 20, 10, 2),
@@ -560,9 +560,9 @@ mod tests {
             switch(30, 20, 10, 2),
             switch(40, 10, 20, 1),
         ] {
-            inventory.event(e).unwrap();
+            trace_index.event(e).unwrap();
         }
-        inventory.idle_intervals = vec![
+        trace_index.idle_intervals = vec![
             CpuInterval {
                 cpu_id: 1,
                 start_ns: 0,
@@ -574,12 +574,12 @@ mod tests {
                 end_ns: 35,
             },
         ];
-        inventory.idle_by_cpu.insert(2, 5);
-        inventory.retain_from(25);
-        assert_eq!(inventory.duration_ns(), 15);
-        assert_eq!(inventory.loss_markers, 1);
-        assert!(inventory.threads.contains_key(&10));
-        let summaries = inventory.process_summaries();
+        trace_index.idle_by_cpu.insert(2, 5);
+        trace_index.retain_from(25);
+        assert_eq!(trace_index.duration_ns(), 15);
+        assert_eq!(trace_index.loss_markers, 1);
+        assert!(trace_index.threads.contains_key(&10));
+        let summaries = trace_index.process_summaries();
         assert_eq!(
             summaries.iter().find(|p| p.process_id == 1).unwrap().cpu_ns,
             10
@@ -588,59 +588,59 @@ mod tests {
             summaries.iter().find(|p| p.process_id == 2).unwrap().cpu_ns,
             5
         );
-        let idle = inventory.complete_idle_intervals();
+        let idle = trace_index.complete_idle_intervals();
         assert_eq!(idle.len(), 2);
         assert!(idle.iter().all(|s| s.start_ns == 25));
-        assert_eq!(inventory.run_slices.len(), 2);
+        assert_eq!(trace_index.run_slices.len(), 2);
     }
 
     #[test]
     fn self_switch_does_not_split_cpu_work() {
-        let mut inventory = Inventory::default();
-        inventory.event(switch(10, 20, 10, 2)).unwrap();
-        inventory.event(switch(15, 10, 10, 1)).unwrap();
-        inventory.event(switch(20, 10, 20, 1)).unwrap();
-        let process = inventory
+        let mut trace_index = TraceIndex::default();
+        trace_index.event(switch(10, 20, 10, 2)).unwrap();
+        trace_index.event(switch(15, 10, 10, 1)).unwrap();
+        trace_index.event(switch(20, 10, 20, 1)).unwrap();
+        let process = trace_index
             .process_summaries()
             .into_iter()
             .find(|process| process.process_id == 1)
             .unwrap();
         assert_eq!(process.cpu_ns, 10);
         assert_eq!(process.run_slices, 1);
-        assert_eq!(inventory.self_switch_events, 1);
-        assert_eq!(inventory.switch_continuity_mismatches, 0);
-        assert_eq!(inventory.run_slices.len(), 1);
-        assert_eq!(inventory.run_slices[0].thread_id, 10);
-        assert_eq!(inventory.run_slices[0].cpu_id, 0);
-        assert_eq!(inventory.run_slices[0].start_ns, 10);
-        assert_eq!(inventory.run_slices[0].end_ns, 20);
-        assert!(!inventory.run_slices[0].preempted);
+        assert_eq!(trace_index.self_switch_events, 1);
+        assert_eq!(trace_index.switch_continuity_mismatches, 0);
+        assert_eq!(trace_index.run_slices.len(), 1);
+        assert_eq!(trace_index.run_slices[0].thread_id, 10);
+        assert_eq!(trace_index.run_slices[0].cpu_id, 0);
+        assert_eq!(trace_index.run_slices[0].start_ns, 10);
+        assert_eq!(trace_index.run_slices[0].end_ns, 20);
+        assert!(!trace_index.run_slices[0].preempted);
     }
 
     #[test]
     fn reconstructs_cpu_idle_intervals() {
-        let mut inventory = Inventory::default();
+        let mut trace_index = TraceIndex::default();
         let mut start = switch(100, 0, 0, 0);
         start.cpu_id = 3;
         start.kind = EventKind::Idle { entered: true };
-        inventory.event(start).unwrap();
+        trace_index.event(start).unwrap();
 
         let mut end = switch(140, 0, 0, 0);
         end.cpu_id = 3;
         end.kind = EventKind::Idle { entered: false };
-        inventory.event(end).unwrap();
+        trace_index.event(end).unwrap();
 
-        assert_eq!(inventory.idle_events, 2);
-        assert_eq!(inventory.idle_intervals.len(), 1);
-        assert_eq!(inventory.idle_intervals[0].cpu_id, 3);
-        assert_eq!(inventory.idle_intervals[0].start_ns, 100);
-        assert_eq!(inventory.idle_intervals[0].end_ns, 140);
+        assert_eq!(trace_index.idle_events, 2);
+        assert_eq!(trace_index.idle_intervals.len(), 1);
+        assert_eq!(trace_index.idle_intervals[0].cpu_id, 3);
+        assert_eq!(trace_index.idle_intervals[0].start_ns, 100);
+        assert_eq!(trace_index.idle_intervals[0].end_ns, 140);
     }
 
     #[test]
     fn retains_wake_stacks_for_backward_context() {
-        let mut inventory = Inventory::default();
-        let target = inventory
+        let mut trace_index = TraceIndex::default();
+        let target = trace_index
             .event(event(
                 100,
                 20,
@@ -652,32 +652,32 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
-        inventory.stack(
+        trace_index.stack(
             &[target],
             StackKind::Kernel,
             vec![1, 2],
             StackTiming::AtEvent,
         );
-        inventory.stack(
+        trace_index.stack(
             &[target],
             StackKind::User,
             vec![3, 4],
             StackTiming::Deferred,
         );
-        assert_eq!(inventory.wakes.len(), 1);
-        assert_eq!(inventory.wake_stacks(0), (&[1, 2][..], &[3, 4][..]));
+        assert_eq!(trace_index.wakes.len(), 1);
+        assert_eq!(trace_index.wake_stacks(0), (&[1, 2][..], &[3, 4][..]));
     }
 
     #[test]
     fn repeated_blocking_stacks_identify_wait_loop_iterations() {
-        let mut inventory = Inventory::default();
+        let mut trace_index = TraceIndex::default();
         for (thread_id, end_ns, stack) in [
             (10, 10, vec![1, 2]),
             (10, 20, vec![1, 2]),
             (10, 30, vec![3, 4]),
             (11, 40, vec![1, 2]),
         ] {
-            inventory.run_slices.push(RunSlice {
+            trace_index.run_slices.push(RunSlice {
                 thread_id,
                 cpu_id: 0,
                 start_ns: end_ns - 1,
@@ -690,7 +690,7 @@ mod tests {
             });
         }
         assert_eq!(
-            inventory.recurring_waits(),
+            trace_index.recurring_waits(),
             HashSet::from([(10, 10), (10, 20)])
         );
     }

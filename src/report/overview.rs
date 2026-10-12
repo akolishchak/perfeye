@@ -42,14 +42,14 @@ struct CpuRow {
 
 pub fn print_overview(
     trace: &PreparedTrace,
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     targets: &[(&ProcessSummary, &GraphBuilder)],
     repeated: &[Finding],
     limit: usize,
     detail_ids: &[(i32, bool)],
 ) {
-    let mut latency = latency_rows(inventory, targets, repeated);
-    let mut cpu = cpu_rows(inventory, targets, limit);
+    let mut latency = latency_rows(trace_index, targets, repeated);
+    let mut cpu = cpu_rows(trace_index, targets, limit);
     let mut requests = Vec::new();
     for site in latency
         .iter()
@@ -128,13 +128,13 @@ pub fn print_overview(
             state("READY", row.times.ready_ns, READY),
             state("WAIT", row.times.wait_ns, WAIT),
         );
-        if let Some(call) = location(&row.call, &resolved, inventory) {
+        if let Some(call) = location(&row.call, &resolved, trace_index) {
             println!("     {} {call}", color("call:", DIM));
         }
         let site = row
             .site
             .as_ref()
-            .and_then(|site| location(site, &resolved, inventory));
+            .and_then(|site| location(site, &resolved, trace_index));
         if row.largest_segment.is_some() || row.unlinked_wait > row.p95 / 2 {
             let mut evidence = Vec::new();
             if let Some(dominant) = row.dominant {
@@ -184,7 +184,7 @@ pub fn print_overview(
             );
             previous_process = Some(row.pid);
         }
-        let core = row.cpu as f64 * 100.0 / inventory.duration_ns().max(1) as f64;
+        let core = row.cpu as f64 * 100.0 / trace_index.duration_ns().max(1) as f64;
         let mut metrics = Vec::new();
         if row.burst_worst > 0 {
             metrics.push(format!(
@@ -213,7 +213,7 @@ pub fn print_overview(
         if let Some(site) = row
             .site
             .as_ref()
-            .and_then(|site| location(site, &resolved, inventory))
+            .and_then(|site| location(site, &resolved, trace_index))
         {
             evidence.push(format!(
                 "{} {site} ({}/{} samples)",
@@ -232,7 +232,7 @@ pub fn print_overview(
 }
 
 fn latency_rows(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     targets: &[(&ProcessSummary, &GraphBuilder)],
     findings: &[Finding],
 ) -> Vec<LatencyRow> {
@@ -325,9 +325,9 @@ fn latency_rows(
                                 && run.run_end == Some(RunEnd::Preempted)
                         })?
                         .cpu_id?;
-                    let index = scheduling.get_or_insert_with(|| SchedulingIndex::new(inventory));
+                    let index = scheduling.get_or_insert_with(|| SchedulingIndex::new(trace_index));
                     let analysis = index.analyze(
-                        inventory,
+                        trace_index,
                         &[ReadyInput {
                             thread_id: node.thread_id,
                             interval: ReadyInterval {
@@ -360,11 +360,11 @@ fn latency_rows(
                 .map(|&(pid, tid)| {
                     format!(
                         "{}({pid}/{})",
-                        inventory
+                        trace_index
                             .threads
                             .get(&tid)
                             .map_or("<unknown>", |info| info.process_name.as_str()),
-                        inventory.native_thread_id(tid)
+                        trace_index.native_thread_id(tid)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -404,7 +404,7 @@ fn site_from_node(node: &crate::graph::Node) -> Site {
 }
 
 fn cpu_rows(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     targets: &[(&ProcessSummary, &GraphBuilder)],
     limit: usize,
 ) -> Vec<CpuRow> {
@@ -416,7 +416,7 @@ fn cpu_rows(
         .take(limit)
         .map(|process| process.process_id)
         .collect();
-    thread_cpu_usage(inventory, &pids, 2)
+    thread_cpu_usage(trace_index, &pids, 2)
         .into_iter()
         .map(|usage| {
             let process = processes
@@ -428,7 +428,7 @@ fn cpu_rows(
                 .sample_slice
                 .filter(|_| usage.site_samples >= 2)
                 .map(|index| {
-                    let slice = &inventory.run_slices[index];
+                    let slice = &trace_index.run_slices[index];
                     Site {
                         pid: usage.process_id,
                         tid,
@@ -439,8 +439,8 @@ fn cpu_rows(
             let trigger = usage
                 .trigger
                 .map(|waker| {
-                    let info = inventory.threads.get(&waker);
-                    let native_waker = inventory.native_thread_id(waker);
+                    let info = trace_index.threads.get(&waker);
+                    let native_waker = trace_index.native_thread_id(waker);
                     format!(
                         "{}({}/{native_waker})",
                         info.map_or("?", |info| info.process_name.as_str()),
@@ -448,13 +448,13 @@ fn cpu_rows(
                     )
                 })
                 .unwrap_or_else(|| "—".to_owned());
-            let thread = inventory
+            let thread = trace_index
                 .thread_names
                 .get(&tid)
                 .filter(|name| !name.is_empty())
                 .map_or_else(
-                    || format!("tid {}", inventory.native_thread_id(tid)),
-                    |name| format!("tid {} {name:?}", inventory.native_thread_id(tid)),
+                    || format!("tid {}", trace_index.native_thread_id(tid)),
+                    |name| format!("tid {} {name:?}", trace_index.native_thread_id(tid)),
                 );
             CpuRow {
                 pid: usage.process_id,
@@ -537,7 +537,7 @@ fn latency_cell(row: &LatencyRow) -> String {
 fn location(
     site: &Site,
     resolved: &HashMap<SymbolRequest, Option<String>>,
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
 ) -> Option<String> {
     let lookup = |frames: &[u64], kernel: bool| -> Vec<String> {
         frames
@@ -559,7 +559,7 @@ fn location(
             .collect()
     };
     let user = lookup(&site.user, false);
-    let stem = inventory
+    let stem = trace_index
         .threads
         .get(&site.tid)
         .map(|thread| {

@@ -74,10 +74,10 @@ fn delegated_reply_events() -> Vec<(Event, Vec<u64>)> {
 }
 
 fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
-    let mut inventory = crate::inventory::Inventory::default();
+    let mut trace_index = crate::trace_index::TraceIndex::default();
     for (event, stack) in events {
-        if let Some(handle) = inventory.event(event.clone()).unwrap() {
-            inventory.stack(
+        if let Some(handle) = trace_index.event(event.clone()).unwrap() {
+            trace_index.stack(
                 &[handle],
                 StackKind::User,
                 stack.clone(),
@@ -85,9 +85,9 @@ fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
             );
         }
     }
-    let workers = crate::workers::Workers::discover(&inventory);
-    let mut graph = GraphBuilder::new(pid, "target".into(), &inventory.threads)
-        .with_recurring_waits(Arc::new(inventory.recurring_waits()))
+    let workers = crate::workers::Workers::discover(&trace_index);
+    let mut graph = GraphBuilder::new(pid, "target".into(), &trace_index.threads)
+        .with_recurring_waits(Arc::new(trace_index.recurring_waits()))
         .with_workers(Arc::new(workers));
     for (event, stack) in events {
         if let Some(handle) = graph.event(event.clone()).unwrap() {
@@ -810,7 +810,7 @@ fn short_wait_stacks_leave_the_existing_reply_boundary_unchanged() {
 #[ignore = "requires the saved trace.etl recording"]
 fn recorded_worker_uses_each_demonstrated_dispatch_wait() {
     let trace = crate::Trace::open(std::path::Path::new("trace.etl"), 0).unwrap();
-    let base = trace.inventory().first_timestamp_ns.unwrap();
+    let base = trace.index().first_timestamp_ns.unwrap();
     let graph = trace.analyze_target(5856).unwrap().graph;
     assert!(
         graph
@@ -831,7 +831,7 @@ fn recorded_worker_uses_each_demonstrated_dispatch_wait() {
 fn direct_blocking_switch_and_explicit_waker_need_no_platform_markers() {
     let threads = threads(&[(10, 1), (20, 2)]);
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-    // Recording context differs from the causal waker, and no wake reason is available.
+    // Trace context differs from the causal waker, and no wake reason is available.
     graph
         .event(event(
             10,

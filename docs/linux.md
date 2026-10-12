@@ -1,8 +1,8 @@
 # Linux capture and analysis
 
-Perfeye reads uncompressed, little-endian `perf.data` recordings on x86-64 and
+Perfeye reads uncompressed, little-endian `perf.data` traces on x86-64 and
 arm64. It parses the container and scheduler tracepoints directly, using layouts
-stored in the recording rather than the analysis host's kernel field offsets.
+stored in the trace rather than the analysis host's kernel field offsets.
 Recorded user stacks are unwound in-process with `framehop`, using register and
 stack snapshots, memory mappings, and matching ELF unwind information.
 
@@ -29,7 +29,7 @@ target/release/perfeye analyze trace.data
 target/release/perfeye analyze trace.data --pid 1234
 ```
 
-Choose a PID from the recording, not a later process list. System-wide capture
+Choose a PID from the trace, not a later process list. System-wide capture
 includes external dependencies and CPU competition. These events request stacks
 at scheduler switches and wakes; they do not enable periodic CPU sampling.
 Buffers are 1,024 pages **per CPU**, and each user-stack snapshot can contain up
@@ -37,16 +37,16 @@ to 8 KiB. Capture cost grows with scheduler activity; start with short windows.
 
 Capture needs permission to access scheduler tracepoints. The lab launcher uses
 sudo without changing system security settings; analysis runs unprivileged.
-Recordings contain stack memory and can include sensitive data.
+Traces contain stack memory and can include sensitive data.
 
 ## Keep matching symbols and binaries
 
 Keep captured executables and their debug files at their recorded locations.
 `--buildid-all` stores image build IDs; perfeye refuses to unwind or symbolize
-using a local image with a proven mismatch. Older recordings without build IDs
+using a local image with a proven mismatch. Older traces without build IDs
 remain readable but cannot detect a binary rebuilt in place.
 
-For kernel names, save the symbol table on the recording host while the same
+For kernel names, save the symbol table on the capture host while the same
 kernel is running, before rebooting:
 
 ```sh
@@ -131,9 +131,13 @@ fallback boundary instead. General call rules are in
 
 The reader checks header/feature tables, record sizes, sample layouts, and
 bounded timestamp ordering. Loss, throttling, malformed records, unsupported
-layouts, compressed recordings, and timestamp regressions stop analysis.
-Decoded events are stored once in a private compact replay cache, reused by
-inventory and target passes; analysis does not run `perf script`.
+layouts, compressed traces, and timestamp regressions stop analysis.
+
+During the initial read, the reader converts records into common events and
+reconstructs captured user stacks. It sends these to the TraceIndex while also
+saving them in a private temporary file. Each target graph reads that file,
+avoiding repeated decoding and stack reconstruction from `perf.data`. Analysis
+does not run `perf script`.
 
 Initial intervals without a known start are incomplete. No loss or continuity
 errors does not guarantee every stack unwound or every application request
@@ -151,15 +155,15 @@ cargo test native_perf_reader
 ```
 
 The single launcher builds optimized binaries, starts lab processes blocked,
-starts recording, waits for perf's acknowledgement, and releases the workload.
+starts capture, waits for perf's acknowledgement, and releases the workload.
 It saves `<preset>.data`, `.data.kallsyms`, PID/log files, and a report under
 `lab-output/`. The same preset's files are **overwritten on its next run**; save
 copies and the matching binary before rebuilding. The lab uses Unix-domain
 sockets; READY tests lower worker priority while pressure threads retain normal
 priority. The capture includes a short interval around the requested workload.
 
-Native-reader tests use manufactured recordings to check decoding, replay, and
-stack ownership without tracing permission. Saved-recording report checks can
+Native-reader tests use manufactured traces to check decoding, replay, and
+stack ownership without tracing permission. Saved-trace report checks can
 also run without capture privileges:
 
 ```sh
@@ -168,5 +172,5 @@ PERFEYE_REPORT_TRACE=lab-output/rt-chain.data cargo test --release --bin perfeye
 ```
 
 These check report consistency, not capture overhead or every workflow. Live
-recordings are needed to evaluate event loss and stack coverage on a particular
+traces are needed to evaluate event loss and stack coverage on a particular
 kernel and workload.

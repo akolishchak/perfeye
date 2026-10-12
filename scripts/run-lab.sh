@@ -90,7 +90,7 @@ sed -n \
 
 target_pid="$(sed -n 's/^PERFEYE_LAB BEGIN target_pid=\([0-9][0-9]*\).*/\1/p' "$lab_log")"
 if [[ -z "$target_pid" || ! -s "$pid_file" ]]; then
-    echo "run-lab: failed to inventory lab PIDs" >&2
+    echo "run-lab: failed to list lab PIDs" >&2
     exit 1
 fi
 

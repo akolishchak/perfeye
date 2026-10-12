@@ -2,7 +2,7 @@
 //! All matches use recorded thread identities, timestamps, and raw stack addresses.
 
 use crate::event::WakeReason;
-use crate::inventory::{Inventory, RunSlice};
+use crate::trace_index::{RunSlice, TraceIndex};
 use std::collections::{HashMap, HashSet};
 
 type WakeKey = (u64, u64, u64); // waker, recipient, timestamp
@@ -27,7 +27,7 @@ fn wait_stack(slice: &RunSlice) -> (bool, &[u64]) {
 }
 
 impl Workers {
-    pub fn discover(inventory: &Inventory) -> Self {
+    pub fn discover(trace_index: &TraceIndex) -> Self {
         // First identify receive loops from repeated blocking stacks and recorded
         // replies. A repeated wait alone could be a client waiting on a service.
         let mut blocked = HashMap::<u64, Vec<&RunSlice>>::new();
@@ -36,10 +36,10 @@ impl Workers {
         let mut first_calls = HashMap::new();
         let mut replies = HashSet::new();
         let mut reply_waits = HashSet::new();
-        for slice in inventory.run_slices.iter().filter(|slice| slice.blocked) {
+        for slice in trace_index.run_slices.iter().filter(|slice| slice.blocked) {
             blocked.entry(slice.thread_id).or_default().push(slice);
         }
-        for (index, wake) in inventory.wakes.iter().enumerate() {
+        for (index, wake) in trace_index.wakes.iter().enumerate() {
             incoming
                 .entry(wake.wakee_thread_id)
                 .or_default()
@@ -72,22 +72,22 @@ impl Workers {
                     continue;
                 }
                 let first =
-                    received.partition_point(|&i| inventory.wakes[i].timestamp_ns < after.end_ns);
+                    received.partition_point(|&i| trace_index.wakes[i].timestamp_ns < after.end_ns);
                 let since = position
                     .checked_sub(1)
                     .map_or(after.start_ns, |i| slices[i].end_ns);
                 // A reply can return through several threads. Follow captured
                 // wakes back to an outgoing call at this exact blocking stack.
                 if let Some(&index) = received.get(first).filter(|&&index| {
-                    let wake = &inventory.wakes[index];
+                    let wake = &trace_index.wakes[index];
                     wake.reason != Some(WakeReason::ConditionRecheck)
                         && (wake.kernel_stack.is_some() || wake.user_stack.is_some())
                 }) {
-                    let wake = &inventory.wakes[index];
+                    let wake = &trace_index.wakes[index];
                     let mut source = index;
-                    while let Some(sender) = inventory.wakes[source].waker_thread_id {
+                    while let Some(sender) = trace_index.wakes[source].waker_thread_id {
                         if sender == thread {
-                            let (kernel, user) = inventory.wake_stacks(source);
+                            let (kernel, user) = trace_index.wake_stacks(source);
                             if stack.1 == if stack.0 { user } else { kernel } {
                                 replies.insert((
                                     wake.waker_thread_id.unwrap(),
@@ -102,12 +102,13 @@ impl Workers {
                             break;
                         };
                         let end = sent.partition_point(|&i| {
-                            inventory.wakes[i].timestamp_ns < inventory.wakes[source].timestamp_ns
+                            trace_index.wakes[i].timestamp_ns
+                                < trace_index.wakes[source].timestamp_ns
                         });
                         let Some(&prior) = end.checked_sub(1).and_then(|i| sent.get(i)) else {
                             break;
                         };
-                        let previous = &inventory.wakes[prior];
+                        let previous = &trace_index.wakes[prior];
                         if previous.timestamp_ns < since
                             || previous.reason == Some(WakeReason::ConditionRecheck)
                             || (previous.kernel_stack.is_none() && previous.user_stack.is_none())
@@ -123,12 +124,12 @@ impl Workers {
                 let Some(before) = previous.insert(stack, after) else {
                     continue;
                 };
-                let first =
-                    received.partition_point(|&i| inventory.wakes[i].timestamp_ns < before.end_ns);
+                let first = received
+                    .partition_point(|&i| trace_index.wakes[i].timestamp_ns < before.end_ns);
                 let Some(&index) = received.get(first) else {
                     continue;
                 };
-                let wake = &inventory.wakes[index];
+                let wake = &trace_index.wakes[index];
                 let Some(caller) = wake.waker_thread_id else {
                     continue;
                 };
@@ -159,7 +160,7 @@ impl Workers {
         cycles.sort_unstable_by_key(|cycle| (cycle.wake, cycle.end_ns));
         let mut current = HashMap::<u64, usize>::new();
         for index in 0..cycles.len() {
-            let wake = &inventory.wakes[cycles[index].wake];
+            let wake = &trace_index.wakes[cycles[index].wake];
             // Delegation belongs to the sender's job only until that sender
             // returns to its receive wait; later jobs must get a different parent.
             cycles[index].parent = current
@@ -172,14 +173,14 @@ impl Workers {
         // to its dispatcher. Follow the recorded activation parents as well.
         let mut sites = HashMap::<u64, HashSet<(bool, &[u64])>>::new();
         for (index, cycle) in cycles.iter().enumerate() {
-            let wake = &inventory.wakes[cycle.wake];
+            let wake = &trace_index.wakes[cycle.wake];
             let thread = wake.wakee_thread_id;
             if let Some(outgoing) = outgoing.get(&thread) {
                 let first = outgoing
-                    .partition_point(|&i| inventory.wakes[i].timestamp_ns < wake.timestamp_ns);
+                    .partition_point(|&i| trace_index.wakes[i].timestamp_ns < wake.timestamp_ns);
                 let returned = outgoing[first..]
                     .iter()
-                    .map(|&i| &inventory.wakes[i])
+                    .map(|&i| &trace_index.wakes[i])
                     .take_while(|reply| reply.timestamp_ns <= cycle.end_ns)
                     .any(|reply| {
                         if reply.reason == Some(WakeReason::ConditionRecheck)
@@ -190,7 +191,7 @@ impl Workers {
                         let mut parent = Some(index);
                         while let Some(index) = parent {
                             let cycle = &cycles[index];
-                            if inventory.wakes[cycle.wake].waker_thread_id
+                            if trace_index.wakes[cycle.wake].waker_thread_id
                                 == Some(reply.wakee_thread_id)
                             {
                                 return true;
@@ -209,7 +210,7 @@ impl Workers {
         // is the same dispatch loop, even if that thread serves only one job.
         let mut receive_sites = HashMap::<i32, HashSet<&[u64]>>::new();
         for (&thread, stacks) in &sites {
-            if let Some(info) = inventory.threads.get(&thread) {
+            if let Some(info) = trace_index.threads.get(&thread) {
                 for &(user, stack) in stacks {
                     if user {
                         receive_sites
@@ -221,7 +222,7 @@ impl Workers {
             }
         }
         for (&thread, slices) in &blocked {
-            if let Some(stacks) = inventory
+            if let Some(stacks) = trace_index
                 .threads
                 .get(&thread)
                 .and_then(|info| receive_sites.get(&info.process_id))
@@ -248,7 +249,7 @@ impl Workers {
             }
         }
         // Receive sites are now known. Release these scan indexes before building
-        // the per-job histories, which can also be large on a busy recording.
+        // the per-job histories, which can also be large on a busy trace.
         drop((blocked, incoming, outgoing, cycles, current, first_calls));
         let mut workers = Self {
             replies,
@@ -269,10 +270,10 @@ impl Workers {
         let mut activations = Vec::<Activation>::new();
         let mut active = HashMap::<u64, usize>::new();
         let mut waiting = HashSet::new();
-        let mut slices = inventory.run_slices.iter().peekable();
+        let mut slices = trace_index.run_slices.iter().peekable();
         // Replay the known receive sites in time order. Keep ordinary waits inside
         // a job, but end that job when its thread returns to receiving new work.
-        for wake in &inventory.wakes {
+        for wake in &trace_index.wakes {
             // Process switch-outs first, including those at this wake's timestamp.
             // The receive wait must be known before the wake can start its next job.
             while slices

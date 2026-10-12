@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 /// A half-open interval when a thread was runnable but not executing.
-/// Bounds are absolute recording timestamps in nanoseconds.
+/// Bounds are absolute trace timestamps in nanoseconds.
 pub struct ReadyInterval {
     /// Inclusive start timestamp.
     pub start_ns: u64,
@@ -69,7 +69,7 @@ pub struct CompetitorStack {
 }
 
 /// Reusable CPU and idle-interval index for optional READY analysis.
-/// The source inventory must remain unchanged while this index is used.
+/// The source [`TraceIndex`] must remain unchanged while this scheduling index is used.
 ///
 /// Path grouping does not scan competing CPU activity. Build this index once
 /// when those observations are needed, then reuse it for the selected visits.
@@ -84,11 +84,11 @@ pub struct CompetitorStack {
 /// let trace = Trace::open(Path::new("trace.etl"), 0)?;
 /// let target = trace.analyze_target(1234)?;
 /// let mut latency = latency_findings(&target.graph);
-/// let index = SchedulingIndex::new(trace.inventory());
+/// let index = SchedulingIndex::new(trace.index());
 /// if let Some(group) = latency.patterns.first_mut() {
 ///     for visit in &mut group.visits {
 ///         if visit.times.ready_ns == 0 { continue; }
-///         index.analyze_segment(trace.inventory(), visit);
+///         index.analyze_segment(trace.index(), visit);
 ///         let evidence = visit.ready.as_ref().unwrap();
 ///         if evidence.idle_events_seen {
 ///             println!("{} of {} READY ns had no observed CPU idle",
@@ -113,35 +113,35 @@ pub struct SchedulingIndex {
 }
 
 impl SchedulingIndex {
-    /// Index one inventory's execution slices and merge its CPU idle intervals.
-    pub fn new(inventory: &Inventory) -> Self {
-        let cpu_count = inventory
+    /// Index a [`TraceIndex`]'s execution slices and merge its CPU idle intervals.
+    pub fn new(trace_index: &TraceIndex) -> Self {
+        let cpu_count = trace_index
             .run_slices
             .iter()
             .map(|slice| slice.cpu_id as usize + 1)
             .max()
             .unwrap_or(0);
         let mut slices_by_cpu = vec![Vec::new(); cpu_count];
-        for (index, slice) in inventory.run_slices.iter().enumerate() {
+        for (index, slice) in trace_index.run_slices.iter().enumerate() {
             slices_by_cpu[slice.cpu_id as usize].push(index);
         }
         for slices in &mut slices_by_cpu {
             if slices.windows(2).any(|pair| {
-                inventory.run_slices[pair[0]].start_ns > inventory.run_slices[pair[1]].start_ns
+                trace_index.run_slices[pair[0]].start_ns > trace_index.run_slices[pair[1]].start_ns
             }) {
-                slices.sort_unstable_by_key(|&index| inventory.run_slices[index].start_ns);
+                slices.sort_unstable_by_key(|&index| trace_index.run_slices[index].start_ns);
             }
         }
         Self {
-            idle_events_seen: inventory.idle_events > 0,
+            idle_events_seen: trace_index.idle_events > 0,
             idle_ranges: merge_intervals(
-                inventory
+                trace_index
                     .complete_idle_intervals()
                     .into_iter()
                     .map(|interval| (interval.start_ns, interval.end_ns))
                     .collect(),
             ),
-            slices_by_start: inventory
+            slices_by_start: trace_index
                 .run_slices
                 .iter()
                 .enumerate()
@@ -152,21 +152,21 @@ impl SchedulingIndex {
     }
 
     /// Attach READY displacement and saturation evidence to this latency segment.
-    /// The index and inventory must refer to the same recording.
-    pub fn analyze_segment(&self, inventory: &Inventory, segment: &mut LatencySegment) {
-        segment.ready = Some(Box::new(self.analyze(inventory, &ready_inputs(segment))));
+    /// This scheduling index and the [`TraceIndex`] must refer to the same trace.
+    pub fn analyze_segment(&self, trace_index: &TraceIndex, segment: &mut LatencySegment) {
+        segment.ready = Some(Box::new(self.analyze(trace_index, &ready_inputs(segment))));
     }
 
     /// Measure direct displacement and CPU occupancy during the supplied intervals.
-    /// Use the unchanged inventory passed to [`Self::new`]. Without idle records,
+    /// Use the unchanged [`TraceIndex`] passed to [`Self::new`]. Without idle records,
     /// only direct displacement is measured; saturation remains unknown.
-    pub fn analyze(&self, inventory: &Inventory, ready_inputs: &[ReadyInput]) -> ReadyEvidence {
-        scheduling_analysis_with_index(inventory, ready_inputs, self)
+    pub fn analyze(&self, trace_index: &TraceIndex, ready_inputs: &[ReadyInput]) -> ReadyEvidence {
+        scheduling_analysis_with_index(trace_index, ready_inputs, self)
     }
 }
 
 pub(super) fn scheduling_analysis_with_index(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     ready_inputs: &[ReadyInput],
     index: &SchedulingIndex,
 ) -> ReadyEvidence {
@@ -208,11 +208,11 @@ pub(super) fn scheduling_analysis_with_index(
         else {
             continue;
         };
-        let slice = &inventory.run_slices[slice_index];
+        let slice = &trace_index.run_slices[slice_index];
         if slice.thread_id == input.thread_id {
             continue;
         }
-        let process_id = inventory
+        let process_id = trace_index
             .threads
             .get(&slice.thread_id)
             .map(|info| info.process_id)
@@ -241,7 +241,7 @@ pub(super) fn scheduling_analysis_with_index(
     for slice_indices in &index.slices_by_cpu {
         let mut first_window = 0;
         for &slice_index in slice_indices {
-            let slice = &inventory.run_slices[slice_index];
+            let slice = &trace_index.run_slices[slice_index];
             while occupancy_windows
                 .get(first_window)
                 .is_some_and(|&(_, end_ns)| end_ns <= slice.start_ns)
@@ -259,7 +259,7 @@ pub(super) fn scheduling_analysis_with_index(
             if saturated_ns == 0 {
                 continue;
             }
-            let process_id = inventory
+            let process_id = trace_index
                 .threads
                 .get(&slice.thread_id)
                 .map(|info| info.process_id)

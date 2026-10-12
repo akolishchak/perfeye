@@ -1,5 +1,5 @@
 use perfeye::findings::{LatencyCollector as SubpathAccumulator, LatencyFinding as Finding};
-use perfeye::{AnalysisSummary, TargetAnalysis, Trace, inventory::ProcessSummary};
+use perfeye::{AnalysisSummary, TargetAnalysis, Trace, trace_index::ProcessSummary};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -95,7 +95,7 @@ pub fn analyze(scan: &Trace, options: &SelectionOptions) -> Result<SelectionResu
             .collect::<Vec<_>>(),
         options.targets,
         automatic,
-        scan.inventory().duration_ns() / 100,
+        scan.index().duration_ns() / 100,
     );
     Ok(SelectionResult {
         analyses,

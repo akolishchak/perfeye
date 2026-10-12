@@ -1,8 +1,8 @@
 # Windows capture and analysis
 
-Perfeye reads uncompressed 64-bit WPR `.etl` recordings on Windows, Linux, or
+Perfeye reads uncompressed 64-bit WPR `.etl` traces on Windows, Linux, or
 macOS. The Rust reader reconstructs scheduler events and their stacks; Windows
-analysis tools and Python are not required to read a recording. Use the supplied
+analysis tools and Python are not required to read a trace. Use the supplied
 [WPR profile](../scripts/platform/windows.wprp): not every ETL contains the
 scheduler events, stack records, and image metadata needed here.
 
@@ -27,14 +27,14 @@ wpr.exe -stop .\trace.etl -skipPdbGen -instancename perfeye-manual
 .\target\release\perfeye.exe analyze .\trace.etl --pid 1234
 ```
 
-Choose a PID from this recording. Omit `--pid` for automatic selection, or use
+Choose a PID from this trace. Omit `--pid` for automatic selection, or use
 `--process msedge.exe` to select matching recorded names. Analysis itself does
 not require Administrator permission. On Linux/macOS, build the same binary
 and use `target/release/perfeye analyze path/to/trace.etl`.
 
-`-instancename` identifies this recording session and stays last in each command.
+`-instancename` identifies this trace session and stays last in each command.
 To discard this session without saving, use
-`wpr.exe -cancel -instancename perfeye-manual`; do not cancel other recordings.
+`wpr.exe -cancel -instancename perfeye-manual`; do not cancel other traces.
 File mode can grow until stopped. `-skipPdbGen` skips generation of extra .NET
 native-image PDBs at stop; omit it if those generated symbols are wanted. Do not
 request ETL compression. These commands follow Microsoft's
@@ -81,6 +81,14 @@ address lies inside that function. Missing function symbols retain
 `module+offset <unresolved>` when the image mapping is known; no recorded mapping
 leaves a raw address. Diagnostics distinguish missing PDB identity, conflicting
 image metadata, and unmapped addresses. PDB inline call chains are not expanded.
+
+## Reading passes
+
+The reader loads the ETL into memory once. Events are stored in separate CPU
+buffers, so it lists their byte positions and sorts that list by event time.
+The TraceIndex pass and each target graph pass follow this same list, reading
+the corresponding bytes and converting them into common events. File loading
+and sorting happen once; event conversion happens on each pass.
 
 ## Scheduler and stack interpretation
 
@@ -135,7 +143,7 @@ From Administrator PowerShell in the repository:
 The single-run arguments are preset and seconds (1–60); defaults are `mix 4`.
 The suite runs 20 scenarios and then `mix`. It builds optimized binaries and
 runs transport, work-limit, and priority self-tests. Lab callers connect and
-entry threads exist before WPR starts; recording begins before the start gate
+entry threads exist before WPR starts; capture begins before the start gate
 releases requests. Each run owns its WPR instance and unique executable directory,
 so cleanup is restricted to that run. If local scripts are blocked, a policy
 override can be limited to one process:
@@ -165,7 +173,7 @@ recorded work, not nominal budgets, especially for captures made by older builds
 
 `cargo test` runs synthetic decoder and graph tests. Recorded tests are ignored
 by default because captures are not packaged. Report checks need only a supplied
-recording:
+trace:
 
 ```sh
 PERFEYE_REPORT_TRACE=path/to/trace.etl cargo test --release --bin perfeye recorded_ -- --ignored --nocapture
@@ -191,5 +199,5 @@ event counts and CPU accounting. For the 21-capture lab fixture, set
 requires each `.reference.tsv` and compares event counts and every process's CPU.
 The `windows_lab_analysis_boundaries` ignored test uses known lab roles and
 **writes** each capture's `.analysis-from.txt`; it is a fixture helper, not
-production request detection. [Worker checks](worker-boundaries.md#verify-on-saved-recordings)
+production request detection. [Worker checks](worker-boundaries.md#verify-on-saved-traces)
 cover recorded acknowledged delegation separately.

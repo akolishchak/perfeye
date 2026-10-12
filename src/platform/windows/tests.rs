@@ -140,13 +140,13 @@ fn fixture() -> Vec<u8> {
 #[test]
 fn windows_round_trip_and_incoming_stack_belong_to_previous_outgoing_run() {
     let trace = Trace::parse(fixture()).unwrap();
-    let mut inventory = crate::inventory::Inventory::default();
-    read(&trace, &mut inventory).unwrap();
-    assert_eq!(inventory.switch_events, 10);
-    assert_eq!(inventory.runnable_events, 2);
-    assert_eq!(inventory.switch_continuity_mismatches, 0);
-    assert_eq!(inventory.timestamp_regressions, 0);
-    let run = inventory
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read(&trace, &mut trace_index).unwrap();
+    assert_eq!(trace_index.switch_events, 10);
+    assert_eq!(trace_index.runnable_events, 2);
+    assert_eq!(trace_index.switch_continuity_mismatches, 0);
+    assert_eq!(trace_index.timestamp_regressions, 0);
+    let run = trace_index
         .run_slices
         .iter()
         .find(|s| s.thread_id == 10 && s.start_ns == 3000)
@@ -154,7 +154,7 @@ fn windows_round_trip_and_incoming_stack_belong_to_previous_outgoing_run() {
     assert_eq!((run.end_ns, run.preempted, run.cpu_id), (4000, true, 1));
     assert_eq!(run.user_stack, [0x4000]);
     assert_eq!(run.kernel_stack, [0xffff_8000_0000_0400]);
-    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &inventory.threads);
+    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &trace_index.threads);
     read(&trace, &mut graph).unwrap();
     graph.finalize();
     assert_eq!(graph.round_trips.len(), 1);
@@ -204,10 +204,10 @@ fn reused_windows_tid_has_distinct_lifetimes_and_native_display_id() {
         ],
     ))
     .unwrap();
-    let mut inventory = crate::inventory::Inventory::default();
-    read(&trace, &mut inventory).unwrap();
-    assert_eq!(inventory.switch_events, 6);
-    let ids: Vec<_> = inventory
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read(&trace, &mut trace_index).unwrap();
+    assert_eq!(trace_index.switch_events, 6);
+    let ids: Vec<_> = trace_index
         .run_slices
         .iter()
         .filter(|slice| slice.thread_id != u64::MAX)
@@ -219,12 +219,12 @@ fn reused_windows_tid_has_distinct_lifetimes_and_native_display_id() {
     assert_ne!(ids[1], ids[2]);
     assert_eq!(
         ids.iter()
-            .map(|&id| inventory.threads[&id].process_id)
+            .map(|&id| trace_index.threads[&id].process_id)
             .collect::<Vec<_>>(),
         [8, 16, 16]
     );
-    assert!(ids.iter().all(|&id| inventory.native_thread_id(id) == 10));
-    assert_eq!(inventory.wake_stacks(0).0, &[0xffff_8000_0000_0100]);
+    assert!(ids.iter().all(|&id| trace_index.native_thread_id(id) == 10));
+    assert_eq!(trace_index.wake_stacks(0).0, &[0xffff_8000_0000_0100]);
 }
 
 #[test]
@@ -258,10 +258,10 @@ fn exit_notification_does_not_start_a_request_and_process_exit_closes_backlog() 
         ],
     ))
     .unwrap();
-    let mut inventory = crate::inventory::Inventory::default();
-    read(&trace, &mut inventory).unwrap();
-    assert!(!inventory.threads.contains_key(&u64::MAX));
-    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &inventory.threads);
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read(&trace, &mut trace_index).unwrap();
+    assert!(!trace_index.threads.contains_key(&u64::MAX));
+    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &trace_index.threads);
     read(&trace, &mut graph).unwrap();
     graph.finalize();
     assert_eq!(graph.client_roots, 2); // Two activations by 20, none by terminating 30.
@@ -284,11 +284,11 @@ fn exit_notification_does_not_start_a_request_and_process_exit_closes_backlog() 
 #[test]
 fn windows_window_preserves_incoming_stacks_and_clips_cpu_exactly() {
     let trace = Trace::parse(fixture()).unwrap();
-    let mut inventory = crate::inventory::Inventory::default();
-    read(&trace, &mut inventory).unwrap();
-    inventory.retain_from(2000);
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read(&trace, &mut trace_index).unwrap();
+    trace_index.retain_from(2000);
     assert_eq!(
-        inventory
+        trace_index
             .process_summaries()
             .iter()
             .find(|p| p.process_id == 8)
@@ -299,7 +299,7 @@ fn windows_window_preserves_incoming_stacks_and_clips_cpu_exactly() {
     // Use the real file dispatch/filter, not a second implementation of it.
     let path = std::env::temp_dir().join(format!("perfeye-window-{}.etl", std::process::id()));
     std::fs::write(&path, fixture()).unwrap();
-    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &inventory.threads);
+    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &trace_index.threads);
     let result = crate::reader::read_trace_from(&path, &mut graph, 2000);
     std::fs::remove_file(&path).unwrap();
     result.unwrap();
@@ -337,9 +337,9 @@ fn dpc_wake_keeps_kernel_stack_without_inventing_a_waker() {
         ],
     ));
     let trace = Trace::parse(data).unwrap();
-    let mut inventory = crate::inventory::Inventory::default();
-    read(&trace, &mut inventory).unwrap();
-    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &inventory.threads);
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read(&trace, &mut trace_index).unwrap();
+    let mut graph = crate::graph::GraphBuilder::new(8, "target".into(), &trace_index.threads);
     read(&trace, &mut graph).unwrap();
     assert_eq!(graph.client_roots, 0);
     assert!(!graph.wake_sites[0].has_waker);
@@ -361,10 +361,10 @@ fn direct_handoff_keeps_the_waking_thread() {
             ],
         ));
         let trace = Trace::parse(data).unwrap();
-        let mut inventory = crate::inventory::Inventory::default();
-        read(&trace, &mut inventory).unwrap();
+        let mut trace_index = crate::trace_index::TraceIndex::default();
+        read(&trace, &mut trace_index).unwrap();
         assert_eq!(
-            inventory.wakes[0].waker_thread_id, expected,
+            trace_index.wakes[0].waker_thread_id, expected,
             "flags {flags}"
         );
     }
@@ -406,16 +406,16 @@ fn windows_switch_reasons() {
 #[ignore = "requires a supplied ETL; PERFEYE_WINDOWS_TRACE=path cargo test windows_recording -- --ignored --nocapture"]
 fn windows_recording() {
     let path = std::env::var_os("PERFEYE_WINDOWS_TRACE").expect("PERFEYE_WINDOWS_TRACE");
-    let mut inventory = crate::inventory::Inventory::default();
-    read_trace(Path::new(&path), &mut inventory).unwrap();
-    assert_eq!(inventory.switch_continuity_mismatches, 0);
-    assert_eq!(inventory.timestamp_regressions, 0);
+    let mut trace_index = crate::trace_index::TraceIndex::default();
+    read_trace(Path::new(&path), &mut trace_index).unwrap();
+    assert_eq!(trace_index.switch_continuity_mismatches, 0);
+    assert_eq!(trace_index.timestamp_regressions, 0);
     println!(
         "switches={} wakes={}",
-        inventory.switch_events, inventory.runnable_events
+        trace_index.switch_events, trace_index.runnable_events
     );
-    compare_reference(Path::new(&path), &inventory);
-    for process in inventory.process_summaries() {
+    compare_reference(Path::new(&path), &trace_index);
+    for process in trace_index.process_summaries() {
         println!(
             "pid={} cpu_ns={} {}",
             process.process_id, process.cpu_ns, process.process_name
@@ -423,7 +423,7 @@ fn windows_recording() {
     }
     if let Ok(pid) = std::env::var("PERFEYE_WINDOWS_PID") {
         let pid = pid.parse().unwrap();
-        let mut graph = crate::graph::GraphBuilder::new(pid, "lab".into(), &inventory.threads);
+        let mut graph = crate::graph::GraphBuilder::new(pid, "lab".into(), &trace_index.threads);
         read_trace(Path::new(&path), &mut graph).unwrap();
         graph.finalize();
         println!(
@@ -440,10 +440,10 @@ fn windows_recording() {
     }
 }
 
-fn compare_reference(path: &Path, inventory: &crate::inventory::Inventory) {
+fn compare_reference(path: &Path, trace_index: &crate::trace_index::TraceIndex) {
     let reference = std::fs::read_to_string(path.with_extension("reference.tsv"))
         .expect("run scripts/check-windows-etl.py first");
-    let actual: HashMap<_, _> = inventory
+    let actual: HashMap<_, _> = trace_index
         .process_summaries()
         .iter()
         .map(|p| (p.process_id, p.cpu_ns))
@@ -453,10 +453,10 @@ fn compare_reference(path: &Path, inventory: &crate::inventory::Inventory) {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
             ["switches", value] => {
-                assert_eq!(inventory.switch_events, value.parse::<u64>().unwrap())
+                assert_eq!(trace_index.switch_events, value.parse::<u64>().unwrap())
             }
             ["wakes", value] => {
-                assert_eq!(inventory.runnable_events, value.parse::<u64>().unwrap())
+                assert_eq!(trace_index.runnable_events, value.parse::<u64>().unwrap())
             }
             ["stack_records", value] => {
                 let trace = Trace::open(path).unwrap();
@@ -498,16 +498,16 @@ fn windows_lab_recordings_match_independent_oracle() {
             if path.extension().is_none_or(|ext| ext != "etl") {
                 continue;
             }
-            let mut inventory = crate::inventory::Inventory::default();
-            read_trace(&path, &mut inventory).unwrap();
-            compare_reference(&path, &inventory);
-            assert_eq!(inventory.timestamp_regressions, 0);
-            assert_eq!(inventory.switch_continuity_mismatches, 0);
+            let mut trace_index = crate::trace_index::TraceIndex::default();
+            read_trace(&path, &mut trace_index).unwrap();
+            compare_reference(&path, &trace_index);
+            assert_eq!(trace_index.timestamp_regressions, 0);
+            assert_eq!(trace_index.switch_continuity_mismatches, 0);
             println!(
                 "PASS {} switches={} wakes={}",
                 path.file_name().unwrap().to_string_lossy(),
-                inventory.switch_events,
-                inventory.runnable_events
+                trace_index.switch_events,
+                trace_index.runnable_events
             );
             count += 1;
         }

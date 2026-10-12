@@ -74,7 +74,7 @@ pub fn observed_cpu_site<'a>(
 /// let cpu = cpu_findings(&target.graph);
 /// if let Some(thread) = cpu.threads.first() {
 ///     println!("Busiest tid {}: {} ns CPU, {} preemptions",
-///         trace.inventory().native_thread_id(thread.thread_id),
+///         trace.index().native_thread_id(thread.thread_id),
 ///         thread.cpu_ns, thread.preemptions);
 ///     match observed_cpu_site(thread, &target.graph) {
 ///         Some(sample) => {
@@ -127,7 +127,7 @@ pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
     CpuFindings { total_ns, threads }
 }
 
-/// Per-thread measurements in nanoseconds; stack indices refer to inventory.run_slices.
+/// Per-thread measurements in nanoseconds; stack indices refer to [`TraceIndex::run_slices`].
 pub struct ThreadCpuUsage {
     /// Owning process ID.
     pub process_id: i32,
@@ -156,41 +156,41 @@ pub struct ThreadCpuUsage {
 /// `max_threads` limits each process separately; use `usize::MAX` for all threads.
 /// Results follow `pids` order, with threads ranked by CPU time within each process.
 pub fn thread_cpu_usage(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     pids: &[i32],
     max_threads: usize,
 ) -> Vec<ThreadCpuUsage> {
     let mut by_thread: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut by_cpu_start = HashMap::new();
-    for (index, slice) in inventory.run_slices.iter().enumerate() {
+    for (index, slice) in trace_index.run_slices.iter().enumerate() {
         by_thread.entry(slice.thread_id).or_default().push(index);
         by_cpu_start.insert((slice.cpu_id, slice.start_ns), index);
     }
-    let mut next_start = vec![None; inventory.run_slices.len()];
+    let mut next_start = vec![None; trace_index.run_slices.len()];
     for slices in by_thread.values_mut() {
-        slices.sort_unstable_by_key(|&index| inventory.run_slices[index].start_ns);
+        slices.sort_unstable_by_key(|&index| trace_index.run_slices[index].start_ns);
         for pair in slices.windows(2) {
-            next_start[pair[0]] = Some(inventory.run_slices[pair[1]].start_ns);
+            next_start[pair[0]] = Some(trace_index.run_slices[pair[1]].start_ns);
         }
     }
     let mut displaced: HashMap<u64, u64> = HashMap::new();
     // Credit only the immediate successor on the same CPU, until the victim
     // runs again. This measures observed displacement, not all later competition.
-    for (index, victim) in inventory.run_slices.iter().enumerate() {
+    for (index, victim) in trace_index.run_slices.iter().enumerate() {
         let Some(resume) = next_start[index].filter(|_| victim.preempted) else {
             continue;
         };
         let Some(&successor) = by_cpu_start.get(&(victim.cpu_id, victim.end_ns)) else {
             continue;
         };
-        let successor = &inventory.run_slices[successor];
+        let successor = &trace_index.run_slices[successor];
         if successor.thread_id != victim.thread_id {
             *displaced.entry(successor.thread_id).or_default() +=
                 successor.end_ns.min(resume).saturating_sub(victim.end_ns);
         }
     }
-    let mut wakes: HashMap<u64, Vec<&crate::inventory::WakeRecord>> = HashMap::new();
-    for wake in &inventory.wakes {
+    let mut wakes: HashMap<u64, Vec<&crate::trace_index::WakeRecord>> = HashMap::new();
+    for wake in &trace_index.wakes {
         wakes.entry(wake.wakee_thread_id).or_default().push(wake);
     }
     for events in wakes.values_mut() {
@@ -202,7 +202,7 @@ pub fn thread_cpu_usage(
         let mut threads: Vec<_> = by_thread
             .iter()
             .filter(|(tid, _)| {
-                inventory
+                trace_index
                     .threads
                     .get(tid)
                     .is_some_and(|thread| thread.process_id == pid)
@@ -213,9 +213,9 @@ pub fn thread_cpu_usage(
                     slices
                         .iter()
                         .map(|&index| {
-                            inventory.run_slices[index]
+                            trace_index.run_slices[index]
                                 .end_ns
-                                .saturating_sub(inventory.run_slices[index].start_ns)
+                                .saturating_sub(trace_index.run_slices[index].start_ns)
                         })
                         .sum::<u64>(),
                 )
@@ -236,7 +236,7 @@ pub fn thread_cpu_usage(
             // Preemption ends a slice, not a burst. Sum execution until a block;
             // time waiting for another CPU turn contributes no CPU to the burst.
             for &index in slices {
-                let slice = &inventory.run_slices[index];
+                let slice = &trace_index.run_slices[index];
                 burst_start.get_or_insert(slice.start_ns);
                 burst_cpu = burst_cpu.saturating_add(slice.end_ns.saturating_sub(slice.start_ns));
                 preemptions += usize::from(slice.preempted);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::event::{Event, EventConsumer, EventKind};
 use crate::graph::GraphBuilder;
-use crate::inventory::ThreadInfo;
+use crate::trace_index::ThreadInfo;
 
 fn event(timestamp_ns: u64, thread_id: u64, kind: EventKind) -> Event {
     Event {
@@ -268,7 +268,7 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
         })
         .collect();
     let mut graph = GraphBuilder::new(1, "target".to_owned(), &threads);
-    let mut inventory = Inventory::default();
+    let mut trace_index = TraceIndex::default();
     for e in [
         wake(10, 20, 10),
         event(11, 20, EventKind::Block),
@@ -285,7 +285,7 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
         event(36, 10, EventKind::Block),
         switch(37, 10, 20, RunEnd::RunnableOther),
     ] {
-        inventory.event(e.clone()).unwrap();
+        trace_index.event(e.clone()).unwrap();
         graph.event(e).unwrap();
     }
     graph.finalize();
@@ -339,7 +339,7 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
     graph.wake_sites[0].user_stack = vec![3];
     // Thread 70's untimed wake stacks are not requested. The initial caller
     // stack is requested because it is now shown separately.
-    let prepared = prepare_analysis(&inventory, &graph, 1);
+    let prepared = prepare_analysis(&trace_index, &graph, 1);
     let requests = reported_stack_requests(&graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 2));
     assert!(requests.iter().any(|request| request.address == 3));
@@ -359,7 +359,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
         assert_eq!(detail.finding, Some(index));
         let graph = &selection.analyses[detail.index].graph;
         assert_eq!(graph.target_pid, finding.target_pid);
-        let prepared = prepare_latency_finding(trace.inventory(), graph, finding);
+        let prepared = prepare_latency_finding(trace.index(), graph, finding);
         assert!(prepared.latency_only);
         assert!(prepared.cpu.threads.is_empty());
         assert_eq!(prepared.selected_patterns.len(), 1);
@@ -509,9 +509,9 @@ fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
 
 #[test]
 fn automatic_cpu_analysis_skips_latency_and_scheduling() {
-    let mut inventory = Inventory::default();
+    let mut trace_index = TraceIndex::default();
     for (tid, pid) in [(10, 1), (20, 2)] {
-        inventory.threads.insert(
+        trace_index.threads.insert(
             tid,
             ThreadInfo {
                 process_id: pid,
@@ -519,7 +519,7 @@ fn automatic_cpu_analysis_skips_latency_and_scheduling() {
             },
         );
     }
-    let mut graph = GraphBuilder::new(1, "target".into(), &inventory.threads);
+    let mut graph = GraphBuilder::new(1, "target".into(), &trace_index.threads);
     for event in [
         switch(1, 10, 20, RunEnd::Blocked),
         wake(10, 20, 10),
@@ -527,7 +527,7 @@ fn automatic_cpu_analysis_skips_latency_and_scheduling() {
         switch(20, 10, 20, RunEnd::Blocked),
         wake(22, 20, 10),
     ] {
-        inventory.event(event.clone()).unwrap();
+        trace_index.event(event.clone()).unwrap();
         if let Some(target) = graph.event(event).unwrap() {
             graph.stack(
                 &[target],
@@ -539,7 +539,7 @@ fn automatic_cpu_analysis_skips_latency_and_scheduling() {
     }
     graph.finalize();
     assert!(!graph.fallback_bursts.is_empty());
-    let prepared = prepare_automatic_cpu_analysis(&inventory, &graph, 3);
+    let prepared = prepare_automatic_cpu_analysis(&trace_index, &graph, 3);
     assert!(prepared.latency.patterns.is_empty());
     assert!(prepared.selected_patterns.is_empty());
     assert!(
@@ -567,7 +567,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
         })
         .collect();
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-    let mut inventory = Inventory::default();
+    let mut trace_index = TraceIndex::default();
     for (base, context) in [(0, 30), (100, 40)] {
         for event in [
             wake(base + 10, 20, 10),
@@ -586,7 +586,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
             wake(base + 70, 10, 20),
             switch(base + 72, 10, 20, RunEnd::Blocked),
         ] {
-            inventory.event(event.clone()).unwrap();
+            trace_index.event(event.clone()).unwrap();
             if let Some(target) = graph.event(event).unwrap() {
                 graph.stack(
                     &[target],
@@ -612,7 +612,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
     assert_eq!(group.visits[0].times.wait_ns, 80);
     assert_eq!(group.routes.len(), 1);
     assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
-    let prepared = prepare_analysis(&inventory, &graph, 3);
+    let prepared = prepare_analysis(&trace_index, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
     // Equal-duration representative is the last wait, interrupted context 40.
     assert!(requests.contains(&SymbolRequest {
@@ -692,7 +692,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         ),
     ]);
     let mut graph = GraphBuilder::new(1, "target".into(), &threads);
-    let mut inventory = Inventory::default();
+    let mut trace_index = TraceIndex::default();
     for event in [
         wake(10, 20, 10),
         switch(12, 20, 10, RunEnd::Blocked),
@@ -709,7 +709,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         wake(40, 10, 20),
         switch(42, 10, 20, RunEnd::Blocked),
     ] {
-        inventory.event(event.clone()).unwrap();
+        trace_index.event(event.clone()).unwrap();
         graph.event(event).unwrap();
     }
     for (index, node) in graph
@@ -727,7 +727,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     for site in &mut graph.wake_sites {
         site.user_stack = vec![if site.process_id == 2 { 300 } else { 400 }];
     }
-    let prepared = prepare_analysis(&inventory, &graph, 3);
+    let prepared = prepare_analysis(&trace_index, &graph, 3);
     let requests = reported_stack_requests(&graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 999));
     assert!(requests.iter().any(|request| request.address == 300));
@@ -752,7 +752,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
             _ => None,
         })
         .collect();
-    print_latency_diagnoses(&inventory, &graph, &prepared, &requests, &symbols);
+    print_latency_diagnoses(&trace_index, &graph, &prepared, &requests, &symbols);
 
     // A latency path can be supplied by a different process's graph. Its
     // heading, target role and CPU statistics must not come from that graph.
@@ -761,9 +761,9 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     let finding = accumulator.findings(1).remove(0);
     graph.target_pid = 3;
     graph.target_name = "unrelated".into();
-    let prepared = prepare_latency_finding(&inventory, &graph, &finding);
+    let prepared = prepare_latency_finding(&trace_index, &graph, &finding);
     assert!(prepared.cpu.threads.is_empty());
-    print_analysis(&inventory, &graph, &prepared, &requests, &symbols, false);
+    print_analysis(&trace_index, &graph, &prepared, &requests, &symbols, false);
 
     // A kernel-only wait without any symbols still has captured addresses.
     graph.nodes[0].user_stack.clear();

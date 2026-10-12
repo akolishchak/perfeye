@@ -1,7 +1,7 @@
 use super::*;
 
 struct RenderContext<'a> {
-    inventory: &'a Inventory,
+    trace_index: &'a TraceIndex,
     graph: &'a GraphBuilder,
     resolved: &'a HashMap<SymbolRequest, &'a Option<String>>,
 }
@@ -60,7 +60,7 @@ pub(super) fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> 
 }
 
 pub(super) fn print_latency_diagnoses(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     prepared: &PreparedReport,
     symbol_requests: &[SymbolRequest],
@@ -139,7 +139,7 @@ pub(super) fn print_latency_diagnoses(
             color(
                 format_args!(
                     "{role}{}",
-                    thread_label(inventory, graph, thread.0, thread.1)
+                    thread_label(trace_index, graph, thread.0, thread.1)
                 ),
                 THREAD,
             )
@@ -176,7 +176,7 @@ pub(super) fn print_latency_diagnoses(
             if expanded.contains(&visit) {
                 print_visit_evidence(
                     &RenderContext {
-                        inventory,
+                        trace_index,
                         graph,
                         resolved: &resolved,
                     },
@@ -231,14 +231,14 @@ fn print_visit_evidence(
     scheduling: Option<&SchedulingAnalysis>,
 ) {
     let RenderContext {
-        inventory,
+        trace_index,
         graph,
         resolved,
     } = context;
     for kind in material_states(work) {
         if kind == StateKind::Ready {
             print_scheduling_competition(
-                inventory,
+                trace_index,
                 graph,
                 work,
                 count,
@@ -253,7 +253,7 @@ fn print_visit_evidence(
                 println!(
                     "        evidence from {}",
                     color(
-                        thread_label(inventory, graph, node.process_id, node.thread_id),
+                        thread_label(trace_index, graph, node.process_id, node.thread_id),
                         THREAD
                     )
                 );

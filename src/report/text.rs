@@ -28,14 +28,14 @@ pub(super) fn state_color(kind: StateKind) -> &'static str {
 }
 
 pub(super) fn thread_label(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     process_id: i32,
     thread_id: u64,
 ) -> String {
     let process = graph.process_name(process_id);
-    let native_id = inventory.native_thread_id(thread_id);
-    match inventory
+    let native_id = trace_index.native_thread_id(thread_id);
+    match trace_index
         .thread_names
         .get(&thread_id)
         .filter(|name| !name.is_empty() && name.as_str() != process)

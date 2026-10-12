@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn print_scheduling_competition(
-    _inventory: &Inventory,
+    _trace_index: &TraceIndex,
     graph: &GraphBuilder,
     pattern: &LatencyWork,
     count: usize,

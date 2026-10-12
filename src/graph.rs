@@ -1,7 +1,7 @@
 //! Thread states and recorded wake links for one target process and its dependencies.
 //!
 //! RUN means executing, READY means able to run but waiting for CPU time, and
-//! WAIT means unable to run until woken. Times use the recording's clock in
+//! WAIT means unable to run until woken. Times use the trace's clock in
 //! nanoseconds; thread IDs identify lifetimes rather than reusable OS IDs.
 //! A critical path is the linked sequence with the greatest accumulated state time
 //! for a request. Separate requests retain separate histories when they share a thread.
@@ -13,7 +13,7 @@ pub use crate::event::RunEnd;
 use crate::event::{
     Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
 };
-use crate::inventory::ThreadInfo;
+use crate::trace_index::ThreadInfo;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 /// Whether a thread is executing, waiting for CPU time, or waiting to be woken.
@@ -67,7 +67,7 @@ pub struct WakeSite {
     /// Process owning the recorded stack context.
     pub process_id: i32,
     /// True when `thread_id` identifies the thread that caused the wake.
-    /// False for a recording context with no identified waking thread.
+    /// False for a trace context with no identified waking thread.
     pub has_waker: bool,
     /// Internal identity of the thread made runnable.
     pub wakee_thread_id: u64,
@@ -124,7 +124,7 @@ pub struct Node {
     pub kind: StateKind,
     /// Start timestamp.
     pub start_ns: u64,
-    /// End timestamp, or `None` if the state has not ended in the recording.
+    /// End timestamp, or `None` if the state has not ended in the trace.
     pub end_ns: Option<u64>,
     /// Logical CPU for RUN states, otherwise `None`.
     pub cpu_id: Option<u32>,
@@ -265,7 +265,7 @@ impl FallbackBurst {
 }
 
 #[derive(Default, Clone, Debug)]
-/// Recording-quality counters and unusual transitions encountered while building the graph.
+/// Trace-quality counters and unusual transitions encountered while building the graph.
 /// Counts describe observed records, not inferred performance problems.
 pub struct GraphIntegrity {
     /// Lost-event markers received.
@@ -356,7 +356,7 @@ pub struct GraphBuilder {
     pub call_paths: Vec<RoundTrip>,
     /// Activity ended at a blocking boundary without a confirmed reply.
     pub fallback_bursts: Vec<FallbackBurst>,
-    /// Recording quality and transition counters.
+    /// Trace quality and transition counters.
     pub integrity: GraphIntegrity,
     // Current state per tracked thread. Closed states stay in nodes for reconstruction.
     active_by_thread: HashMap<u64, usize>,
@@ -445,7 +445,7 @@ impl GraphBuilder {
     }
 
     /// Supply repeated blocking sites as `(internal_thread_id, wait_start_ns)`.
-    /// Obtain these from [`crate::inventory::Inventory::recurring_waits`].
+    /// Obtain these from [`crate::trace_index::TraceIndex::recurring_waits`].
     pub fn with_recurring_waits(mut self, waits: Arc<HashSet<(u64, u64)>>) -> Self {
         self.recurring_waits = waits;
         self
@@ -1488,7 +1488,7 @@ impl GraphBuilder {
             .count()
     }
 
-    /// Outer requests still open when the recording ends.
+    /// Outer requests still open when the trace ends.
     pub fn censored_root_count(&self) -> usize {
         self.roots
             .iter()

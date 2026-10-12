@@ -1,7 +1,7 @@
 use super::*;
 use crate::event::{Event, EventConsumer, EventKind};
 use crate::graph::{GraphBuilder, WakeSite};
-use crate::inventory::{CpuInterval, RunSlice, ThreadInfo};
+use crate::trace_index::{CpuInterval, RunSlice, ThreadInfo};
 
 fn event(timestamp_ns: u64, thread_id: u64, kind: EventKind) -> Event {
     Event {
@@ -475,15 +475,15 @@ fn cpu_code_site_requires_repeated_observation() {
 
 #[test]
 fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
-    let mut inventory = Inventory::default();
-    inventory.threads.insert(
+    let mut trace_index = TraceIndex::default();
+    trace_index.threads.insert(
         20,
         ThreadInfo {
             process_id: 2,
             process_name: "pressure".to_owned(),
         },
     );
-    inventory.run_slices.push(RunSlice {
+    trace_index.run_slices.push(RunSlice {
         thread_id: 20,
         cpu_id: 3,
         start_ns: 100,
@@ -494,7 +494,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         user_stack: vec![0xaaaa, 0xbbbb],
         user_stack_timing: None,
     });
-    inventory.run_slices.push(RunSlice {
+    trace_index.run_slices.push(RunSlice {
         thread_id: 20,
         cpu_id: 3,
         start_ns: 160,
@@ -514,13 +514,13 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         },
     }];
 
-    inventory.idle_events = 2;
-    inventory.idle_intervals.push(CpuInterval {
+    trace_index.idle_events = 2;
+    trace_index.idle_intervals.push(CpuInterval {
         cpu_id: 3,
         start_ns: 130,
         end_ns: 160,
     });
-    let analysis = SchedulingIndex::new(&inventory).analyze(&inventory, &inputs);
+    let analysis = SchedulingIndex::new(&trace_index).analyze(&trace_index, &inputs);
     let pressure = &analysis.threads[&20];
     assert_eq!(pressure.process_id, 2);
     assert_eq!(pressure.direct_ns, 50);
@@ -546,17 +546,17 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
             ..Contributor::default()
         },
     );
-    SchedulingIndex::new(&inventory).analyze_segment(&inventory, &mut segment);
+    SchedulingIndex::new(&trace_index).analyze_segment(&trace_index, &mut segment);
     let evidence = segment.ready.as_ref().unwrap();
     assert_eq!(evidence.saturated_ready_ns, analysis.saturated_ready_ns);
     assert_eq!(evidence.threads[&20].direct_ns, pressure.direct_ns);
 }
 
 #[test]
-fn cpu_inventory_findings_keep_single_raw_samples_and_burst_triggers() {
-    let mut inventory = Inventory::default();
+fn cpu_trace_index_findings_keep_single_raw_samples_and_burst_triggers() {
+    let mut trace_index = TraceIndex::default();
     for tid in [10, 20] {
-        inventory.threads.insert(
+        trace_index.threads.insert(
             tid,
             ThreadInfo {
                 process_id: 1,
@@ -571,7 +571,7 @@ fn cpu_inventory_findings_keep_single_raw_samples_and_burst_triggers() {
         (10, 50, 60, false),
         (10, 70, 90, false),
     ] {
-        inventory.run_slices.push(RunSlice {
+        trace_index.run_slices.push(RunSlice {
             thread_id: tid,
             cpu_id: 0,
             start_ns: start,
@@ -586,9 +586,9 @@ fn cpu_inventory_findings_keep_single_raw_samples_and_burst_triggers() {
     for time in [48, 68] {
         let mut event = wake(time, 20, 10);
         event.process_id = 1;
-        inventory.event(event).unwrap();
+        trace_index.event(event).unwrap();
     }
-    let rows = thread_cpu_usage(&inventory, &[1], usize::MAX);
+    let rows = thread_cpu_usage(&trace_index, &[1], usize::MAX);
     assert_eq!(rows.len(), 2);
     let thread = &rows[0];
     assert_eq!(
@@ -604,7 +604,7 @@ fn cpu_inventory_findings_keep_single_raw_samples_and_burst_triggers() {
     assert_eq!(thread.trigger, Some(20));
     assert_eq!(rows[1].displaced, 10);
     assert_eq!(
-        inventory.run_slices[thread.sample_slice.unwrap()].user_stack,
+        trace_index.run_slices[thread.sample_slice.unwrap()].user_stack,
         [100, 200, 300]
     );
 }

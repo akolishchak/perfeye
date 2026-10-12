@@ -1,146 +1,177 @@
 # perfeye
 
-Perfeye reconstructs CPU execution, scheduling delay, and blocking waits from
-scheduler recordings. It follows recorded wakes between threads, finds completed
-calls and one-way work, groups repeated calls, and reports their largest
-contributions. CPU usage is measured separately from call latency.
+Perfeye analyzes scheduler traces to measure CPU usage and show what contributes
+to latency. It follows recorded wakes between threads,
+finds calls that return to their starting thread, and groups repeated calls to
+show where most time goes. Work without a recorded return is analyzed separately.
 
-A **target** is the process whose graph is being analyzed. A **caller** is the
-thread whose wake starts a call. A **waker** makes another thread, the **wakee**,
-runnable. A **path** is an ordered sequence of thread states joined by
-continuations and recorded wakes. These terms describe scheduler observations;
-the recording does not supply an application request ID.
+A **trace** contains captured scheduler events and stacks. A **context switch**
+stops one thread and starts another on a CPU; a **wake** lets a blocked thread
+run again, though it may still wait for a CPU. Captured call stacks show the code at selected
+switches and wakes. Perfeye reconstructs scheduler-level calls, whose boundaries
+can differ from those of application operations.
 
 ## Analysis algorithm
 
-### 1. Prepare the recording and inventory
+Perfeye first measures execution across the trace and collects thread
+and scheduling information. It then builds a graph for each analyzed
+process, called the **target**, to follow work between threads.
 
-A platform reader converts native records into timestamped events shared by
-the analysis code:
+```mermaid
+flowchart TB
+    R["Trace<br/>thread events and captured stacks"] --> I["TraceIndex and worker information"]
+    R -->|events read again| G["A graph for each target process<br/>running, ready, and blocked states joined by wakes"]
+    I --> G
+    I --> C["CPU findings<br/>total execution and work between blocks"]
+    G --> C
+    G --> L["Latency findings<br/>completed paths and repeated-call groups"]
+    L --> O["Command-line report<br/>select findings, then look up names for selected stacks"]
+    C --> O
+```
+
+### 1. Prepare the trace and TraceIndex
+
+The first pass reads the whole trace and builds a **TraceIndex**: thread
+and process information, CPU execution intervals, stacks, wakes, idle intervals,
+and trace errors. The reader translates the file's records into a common
+event format so the same analysis code can handle every supported trace:
 
 | Input | Information used |
 | --- | --- |
-| Thread metadata | Process identity, thread-lifetime identity, native TID, optional names. |
-| Context switch | CPU, outgoing and incoming threads, outgoing state and switch reason. |
-| Block / wait | Optional block announcement or recorded wait information. |
-| Wake | Recipient, optional waking thread, optional reason, captured stack. |
-| Dispatch confirmation | Optional independent confirmation of the incoming thread. |
+| Thread information | Process ID (PID), thread ID (TID), optional names, and which lifetime the TID belongs to. |
+| Context switch | CPU, thread stopping, thread starting, and why the first thread stopped. |
+| Block / wait | A thread announcing that it will block, or additional wait information. |
+| Wake | Thread being woken, waking thread and reason when known, captured stack. |
+| macOS `MACH_DISPATCH` | Thread confirming that its context switch has completed. |
 | CPU idle | CPU entering or leaving idle. |
 | Process exit | Confirmation that the process has finished. |
-| Integrity records | Lost events, ordering problems, or stack-capture failures. |
+| Trace errors | Lost events, ordering problems, or stack-capture failures. |
 
-Context-switch and wake stacks contain raw instruction addresses. Native event
-layouts and stack-packet matching remain inside the reader. Internal thread IDs
-distinguish recorded lifetimes; the native TID is retained for display.
+User and kernel stacks are stored separately, attached to the switch or wake
+they describe. Reused OS thread IDs receive separate internal identities for
+each lifetime; reports retain the OS TID.
 
-The inventory reconstructs execution independently on each CPU. A switch closes
-the outgoing thread's RUN interval and opens one for the incoming thread.
-An outgoing thread different from the CPU's expected owner records a continuity
-mismatch. A self-switch leaves the existing interval open. The first outgoing
-interval has no known start and receives no invented duration. Separate dispatch
-records, when available, are checked against the switch's incoming thread.
+CPU execution is measured separately on each CPU. If a switch starts B at
+10 ms and the next stops B at 14 ms, B used that CPU for 4 ms. The TraceIndex
+adds all complete execution intervals to thread and process CPU totals, counting
+each interval once. An interval without a recorded start has no measured
+duration. A switch naming the same thread before and after leaves the current
+execution interval open.
 
-The inventory also saves thread/process metadata, execution slices, blocking
-stacks, wakes, idle intervals, and integrity counters. CPU totals count each
-recorded execution interval once, regardless of subsequent path selection.
+The records are also checked for agreement. If B starts but the next switch
+says C stops on that CPU, an intervening switch may be missing; the TraceIndex
+counts the discrepancy. The macOS reader additionally checks the thread emitting
+`MACH_DISPATCH` against the thread that the preceding switch started.
 
-Preparation is reused: Linux replays a decoded cache, Windows replays sorted
-record offsets, and macOS rereads the recording. Worker discovery is cached once
-per inventory. Target graphs share this data and are built independently; a
-bounded worker pool handles multiple targets.
+Before building graphs, perfeye identifies **workers**: threads that handle
+requests from other threads. It distinguishes waiting for a new request from
+waiting while handling an existing one, so idle time and later requests are kept
+separate. The checks in step 4 use the completed TraceIndex once; all target
+graphs share the results.
+
+Building each target graph requires two inputs: the trace's events, to
+reconstruct thread states and wakes, and the TraceIndex and worker
+information, to identify threads and separate requests. Only graph construction
+repeats for each target.
 
 ### 2. Build thread states and wake links
 
-A graph initially tracks every target thread. External threads are added when
-a wake carrying an open call reaches them. The initiating caller's identity and
-blocking/resume events are observed even if its own states are outside the graph.
+A graph initially tracks all threads of the target process. It adds threads from
+other processes when a wake connects them to an unfinished call. It also watches
+whether the thread that started the call blocks or resumes, even when that
+thread's own states are outside the graph.
 
-Each node describes one uninterrupted state, with thread, process, start/end
-times, and CPU for RUN. Intervals are half-open: `[start, end)`.
+Each graph node records one thread remaining in one state: its process, start
+and end times, and CPU if running. An interval includes its start but excludes
+its end, written `[start, end)`.
 
 | State | Starts | Ends | Time measured |
 | --- | --- | --- | --- |
-| RUN | Switch-in | Switch-out | CPU execution. |
-| READY | Wake or runnable switch-out | Switch-in | Waiting to be scheduled. |
-| WAIT | Blocking switch-out | Wake or switch-in | Blocked time. |
+| RUN | CPU starts running the thread | CPU stops running it | CPU execution. |
+| READY | Wake, or thread stops running but can still run | CPU starts running it | Waiting for CPU time. |
+| WAIT | Thread stops running because it is blocked | Wake, or CPU starts running it | Blocked time. |
 
-A block announcement followed by switch-out opens WAIT; a runnable switch-out
-opens READY. RUN endings distinguish blocking, involuntary preemption, voluntary
-yield, and other runnable switch-outs. Switch-in closes the preceding state
-and opens RUN. If a blocked thread switches in without a recorded wake, its
-timing is kept but the waking thread is unknown.
+A recorded block announcement also establishes WAIT when the thread stops
+running. Otherwise, a thread that can still run enters READY. The graph retains
+why RUN ended: blocking, **preemption** (the scheduler stops a runnable thread),
+voluntary yield, or another runnable stop. Starting RUN closes the preceding
+state. If a blocked thread runs without a recorded wake, its wait duration is
+kept but who woke it is unknown.
 
-Two kinds of edges connect nodes:
+Nodes are joined in two ways: consecutive states of the same thread, and a
+recorded wake from one thread's current state to another's new READY state.
+The wake link uses its exact timestamp; the waking thread may keep running.
+An ordered sequence through these links is a **path**.
 
-- **Continuation:** consecutive states of the same thread.
-- **Wake:** the waker's current state to the recipient's new READY state, at the
-  exact wake timestamp. The waker can keep running afterward.
-
-A timer or interrupt-context wake changes WAIT to READY without assigning a
-wake edge to the interrupted user thread. Its kernel wake stack remains evidence.
-A direct scheduler handoff changes CPU ownership but supplies no wake dependency
-by itself. Wakes of an already-READY or running thread are counted without
-creating another state transition.
+A wake caused by kernel interrupt handling, such as a timer or I/O completion,
+changes WAIT to READY without linking the interrupted user thread to the call.
+Its kernel stack is retained. A switch that hands the CPU directly to another
+thread does not establish a wake link by itself. A wake directed at a thread
+already READY or running is counted but creates no additional state transition.
 
 ### 3. Start calls and keep their histories separate
 
-A qualifying ordinary wake from outside the target starts an **outer call**.
-The saved start contains the caller, first recipient, and activation timestamp.
-An older, unrelated call carried by either thread can coexist with the new call.
-Different starts and overlapping calls from the same caller remain separate.
+A wake from outside the target can start a call. The waking thread is its
+**caller**; the call stores that thread, its first recipient, and the wake time.
+These **outer calls** are tracked separately, including overlapping calls from
+the same thread. A wake can start a new call even when its waking thread or
+recipient is already part of an unfinished call; both calls remain tracked.
 
-A demonstrated new worker job can also start a call within existing activity.
-The target calling an external thread can start a **nested call**. Recognized
-replies continue the existing call instead of starting a reversed call.
-Condition-recheck notifications and exit-cleanup wakes change scheduling state
-but do not initiate calls; a condition recheck cannot complete one either.
-The caller must have a known positive PID; Windows System (PID 4) is not excluded.
+When a worker is woken for a new request, perfeye can start a separate call.
+Step 4 explains how these wakes are distinguished from replies.
 
-Each state stores a separate history for each call reaching it. At a wake, the
-recipient's preceding WAIT and the waking thread can both carry that call.
-The graph retains the history with the greatest accumulated state time **within
-that call**, along with its exact predecessor node, predecessor-history index,
-and timestamp. Different calls meeting on the same worker are retained
-independently, rather than being discarded merely because their starts differ.
+The target waking a thread in another process can also start a **nested call**.
+A wake identified as a reply is assigned to the call it answers.
 
-There are separate retained histories for linked and unlinked waits. A WAIT
-keeps linked status when:
+A wake from a thread known to be exiting may notify another thread waiting for
+it to finish. These wakes are excluded from call creation.
 
-- it is an internal wait of a demonstrated worker job;
-- its waking thread carries the same linked call; or
-- there is no identified waking thread and the wait is not a recurring wait.
-
-An unmatched recurring wait loses that status. Keeping both versions prevents
-a longer, unlinked history from displacing a shorter linked completion.
-The completed-call collector accepts histories that retain linked status.
+For each call reaching a state, the graph saves accumulated time and a link to
+the previous state. When a thread is woken, a call's history can come from that
+thread's blocked state before the wake, from the waking thread, or both. For the
+same call, the longer accumulated path is retained. Different calls reaching
+the same state are kept separately.
 
 ### 4. Identify workers and delegated completion
 
-A **receive wait** is where a worker blocks for its next job. An **internal wait**
-occurs inside a job. This distinction keeps idle time and later jobs out of a
-completed call.
+The work a worker handles for one request is called a **job**.
+Perfeye identifies workers and job boundaries from repeated waits and replies
+in the TraceIndex, before building target graphs.
 
-Discovery requires a repeated full blocking stack, at least three frames, with
-a recorded incoming wake and a return wake to its caller or an earlier caller
-in the delegation chain between occurrences. Every demonstrated receive stack
-is retained. Full user stacks can identify the same receive loop on other
-threads in the same process; kernel stacks remain thread-specific.
+It looks for a thread blocking repeatedly at the same full stack, with at least
+three frames. Between two such blocks, the trace must show
+the thread being woken and then waking its caller, or an earlier caller if work
+was passed through several threads. All stacks satisfying this check are kept
+as places where the worker waits for jobs. A matching full user stack can identify
+the same loop on another thread in that process. Kernel stacks are matched only
+within the original thread.
 
-Caller reply waits are excluded. Discovery checks the direction of the earlier
-calls and follows captured wake links backward to the preceding blocking wait.
-If an outgoing call's full stack matches that blocking stack, its indirect
-return is a reply, not a new worker job. This check applies to each wait even
-when the same stack was learned as a receive site elsewhere.
+A client repeatedly waiting for replies can look similar. If the proposed
+worker called the proposed caller first, that exchange is treated as replies.
 
-A second chronological pass records jobs. A wake at a learned receive wait
-starts a job with its caller and any parent job. Returning to that receive wait
-ends the worker's branch. Other blocking stacks with sufficient frames and the
-same user/kernel kind can remain internal waits.
+Replies can also return through other threads: A wakes B and blocks, B wakes C,
+then C wakes A. To check for this, perfeye starts at C's wake of A and finds the
+most recent earlier wake received by C, then by that wake's sender, and so on.
+If it reaches a wake sent by A, it compares A's full stack at that wake with
+A's stack when A blocked. An exact match identifies C's wake as a reply.
+The search requires captured stacks and known waking threads, and stops at
+A's previous block before the wait being checked. That particular wait is
+classified as waiting for a reply, even if the same stack identifies a wait
+for new jobs elsewhere.
 
-For `A → B → C`, B may acknowledge A and return to its receive queue before C
-finishes. Discovery retains the original job on C and records the later result.
-B's acknowledgement then does not end A's call. Completion can be `C → A` or
-`C → B → A`; the latter restores B's original job when C wakes it.
+With these job-wait locations known, a second scan follows jobs in time order.
+A wake ending a job wait starts a job and records its caller and any job that
+passed work to it. Blocking again for the next job ends this worker's part of
+the current call. For other waits during an active job, perfeye uses the user
+stack if available, otherwise the kernel stack. It treats the wait as part of
+that job if this stack has at least three frames and at least one of that
+worker's known stacks for receiving new jobs is of the same type (user or
+kernel). The frame addresses may differ.
+
+For `A → B → C`, B may notify A and return to waiting for jobs before C finishes
+the work. Perfeye keeps C associated with the original job and uses its later
+reply to end A's call. C can return directly to A or through B; if it returns
+through B, that wake restores B's association with the original job.
 
 Suppose a caller starts a request, a dispatcher delegates it, and the caller
 blocks again after the acknowledgement.
@@ -155,269 +186,441 @@ Worker → Caller             Result
 The worker's result completes the request. The work after acknowledgement
 belongs to that same request.
 
-Later wakes without new delegated work do not extend that completed job.
-Unrecognized workers use the normal graph rules; missing or short stacks
-cannot establish receive/internal-wait classification.
-[Worker boundaries](docs/worker-boundaries.md) gives the recorded checks.
+The finished job's endpoint stays fixed through later
+notifications. Missing or short stacks leave a worker unrecognized; ordinary
+graph rules still apply.
+[Worker boundaries](docs/worker-boundaries.md) describes these checks in detail.
+
+#### Decide whether work after a wake still belongs to the call
+
+A wake identifies the sending and receiving threads.
+Suppose A starts a call on B. B does some work, blocks, and is later woken by D.
+Is B continuing A's call, or handling different work?
+
+```mermaid
+flowchart LR
+    B["B works on A's call"] --> W["B blocks"]
+    W -->|Still part of A's call?| R["B's work after the wake"]
+    D["Thread D"] -->|Wakes B| R
+```
+
+Counting B's later work in A's call without this check could join separate
+requests into one long call. For a path that passed the checks at earlier
+wakes, perfeye allows continuation past this wait if at least one holds:
+
+- B's wait was recognized as part of its current worker job.
+- D has a path from A's call that also passed the earlier checks. The wake
+  therefore connects B to work already followed from that call.
+- The waking thread is unknown, and B has no repeated wait at the same full
+  stack in the trace. This is a fallback when the waker is missing; a repeated
+  wait could separate requests.
+
+If none holds, the path remains stored and is excluded from completed-call
+findings, even if it later returns to A. Another path of A's call that passed
+all the checks can still complete the call. Qualifying and rejected paths are
+kept separately to preserve the qualifying path for reporting.
 
 ### 5. Save completions and fallback boundaries
 
-A completed call requires an ordinary recorded return to the **exact caller
-thread**, observed blocked after activation and not resumed since that block.
-Tracked external dependencies can return it too. Caller resume clears the
-waiting condition; a later block establishes it again.
+A call completes when work followed from its start wakes the **same caller
+thread**, which must have blocked after starting the call and still be blocked.
+The return may come from the first recipient or a thread it called, including
+in another process. If the caller resumes before that return, it must block
+again to meet the completion check.
 
-A known later delegated result postpones completion past an acknowledgement.
-Without that learned result, a helper notification can be saved as a provisional
-candidate while the original recipient continues working. Nested calls and
-their returns are saved separately. A final completion stops that call's
-branches; subsequent caller work cannot extend it.
+A captured caller block after the call began is required to confirm a reply.
+Other returns are counted as unconfirmed and leave the call open.
 
-The graph stores activation-to-response-wake time and, when the caller later
-runs, activation-to-resume time. A return without an observed caller block is
-counted as unconfirmed and leaves the call open.
+Early notifications are handled according to which thread replies first:
 
-An outer call without a reply may have a **fallback** end:
+- **The original recipient replies first.** In the PowerShell/Defender example,
+  Defender wakes PowerShell before its worker finishes. Before constructing the
+  graph, perfeye followed the worker's job through to its reply to PowerShell.
+  That later reply ends the call.
+- **A helper replies first.** Suppose A called B, and B called C. C wakes A while
+  B is still running, ready to run, or waiting within its current job. If worker
+  discovery did not identify a final reply, perfeye saves C's return as a possible
+  completion but keeps following B. B can later wake A and close the call:
 
-1. Count target branches of that call in RUN or READY.
-2. When none remain, save the last target contribution as a possible end.
-3. A later independent activation from the same caller, or recorded target exit,
-   confirms that end.
-
-A dependency returning to the target before confirmation resumes the call and
-replaces the possible end. External work alone cannot extend the target's
-stopping point through cleanup. An open call at recording end is **censored**:
-ending the recording does not establish completion.
-
-### 6. Reconstruct the longest saved path
-
-Accumulated time equals predecessor time plus the current state portion.
-A wake cuts the waker's contribution at that timestamp, not at its later
-switch-out. For example:
-
-```text
-T runs [1, 4) ms and wakes S at 3 ms.
-A path following T → S includes T's [1, 3) ms, not [1, 4) ms.
+```mermaid
+sequenceDiagram
+    participant A as Caller A
+    participant B as Thread B
+    participant C as Thread C
+    A->>B: Wakes B: starts the call
+    Note over A: A blocks
+    B->>C: Wakes C for part of the work
+    C->>A: Wakes A
+    Note over A,B: Save possible completion while B still has work
+    Note over A: A runs, then blocks again
+    B->>A: Wakes A
+    Note over A,B: Complete and close the call
 ```
 
-At a join, an 8 ms branch and a concurrent 7 ms branch contribute the longer
-history, not 15 ms of serial time. This selection is performed separately for
-each call and its linked/unlinked histories.
+Keeping the call open because B still has work applies only when a helper,
+such as C, wakes A. If B itself wakes A, perfeye closes the call unless the
+worker's job was followed through to a later reply to A, as in the
+PowerShell/Defender example.
 
-From each saved completion, the algorithm follows predecessor indices repeatedly
-back to the initial wake, through every intervening dependency, then reverses
-the complete sequence for display. The saved history index matters: one node
-may belong to several calls with different predecessors.
+A reply ends only the call it answers. If B calls C while handling A's call,
+C's reply to B lets B continue; A may still be waiting for B. Each call therefore
+has its own end. Once a final reply closes a call, all paths for that call stop
+there.
 
-**Path time** is the sum of these clipped RUN, READY, and WAIT portions. It is
-distinct from the separately stored response/resume timestamp differences.
-**Resource totals** count each complete RUN once, including work on branches
-not selected for a path. Nested calls and overlapping calls can contain the same
-work; sums across their groups are not distinct elapsed time or total CPU.
+The reply makes the caller ready to run, but it may still wait for a CPU.
+Perfeye therefore saves elapsed time from the initial wake to the reply and,
+when captured, to the caller's next execution. This separates time waiting for
+the reply from time waiting for a CPU afterward.
+
+#### When no reply is captured
+
+Without a reply, perfeye can still report where the target's activity stopped,
+using a **fallback** end. A target thread that blocks may still have unfinished
+work for the call: it could be waiting for another thread's result before
+continuing.
+
+When no target thread belonging to the call is running or ready to run, perfeye
+saves the end of the last target contribution as a possible endpoint. If a wake
+resumes the same call in the target, perfeye continues following it and
+reconsiders the endpoint. Contributions outside the target leave that endpoint
+unchanged.
+
+Perfeye can close the old call when the same caller starts a separate call or
+the target exits, using the saved endpoint as the fallback end.
+
+### 6. Select the longest path for each call
+
+A call may involve several threads working at once. Perfeye selects one path
+through that work, from the initial wake to the reply or fallback end. Its
+**path time** is the sum of CPU, READY, and WAIT along that sequence.
+
+The selection happens as events are read:
+
+1. **Extend the paths.** Follow each thread's state changes and the wakes that
+   connect it to other threads. When a participating thread A wakes B, the path
+   through B includes A's time only up to that wake. A may keep running, but
+   that is another branch.
+2. **Compare alternatives at a wake.** A resumed thread may already belong to
+   the call, and the waking thread may belong to it too. There are then two
+   paths to the resumed thread: through its own wait, or through the thread
+   that woke it. Compare their total times from the call's start to this wake.
+   Keep the longer path; on a tie, keep the path through the waking thread.
+   Adding both would count overlapping work and waiting twice.
+
+   ```mermaid
+   flowchart TD
+       W["Same call through<br/>the waiting thread"] --> P["Compare CPU + READY + WAIT<br/>Keep the greater total"]
+       C["Same call through<br/>the waking thread"] --> P
+       P --> R["Continue on the resumed thread"]
+   ```
+
+3. **Recover the whole sequence.** Once the call ends, follow the selected
+   states and wakes backward from its reply or fallback end, all the way to
+   the initial wake. Show that sequence in time order.
+
+These comparisons are made separately for each call, even when calls share a
+worker. Paths passing step 4's continuation checks are kept separately from
+rejected paths, preserving them for completed-call findings.
+
+Path time sums the intervals included in the path. Elapsed time is the
+difference between timestamps: the library saves when the call started,
+when its reply arrived, and when the caller next ran. These measurements can
+differ. Nested or overlapping calls can include the same work, so sums across
+calls may count it more than once.
 
 ### 7. Group repeated calls and select findings
 
-A group key contains the initial caller PID, completion mode, and the ordered
-activation, blocking, waking, and completion boundaries. Each boundary includes
-its operation, performing PID, receiving PID for wakes, and a fingerprint of
-the **full raw stack**. User frames are preferred; otherwise kernel frames are
-used, with the stack kind included in the key. Missing both prevents grouping.
+Repeated short calls can cost more than one slow call. Perfeye groups matching
+paths and adds their times: forty 5 ms calls have 200 ms total path time and
+rank above one 120 ms call.
 
-Different processes never share a boundary signature just because addresses
-match. TIDs and names are not keys, allowing equivalent calls across pool workers
-within the same process. Preemption stacks are evidence, not grouping boundaries.
-Display limits and symbol names do not affect grouping.
+To decide whether calls match, compare:
 
-Identical displayed routes can belong to different groups: deeper stack frames
-or another blocking/waking boundary can distinguish them.
+| Part of the call | Must match |
+| --- | --- |
+| Initial caller | Process ID. |
+| End | Reply or fallback. |
+| Ordered wakes and blocks | Event type, participating process IDs, and full captured stack addresses. |
 
-The graph supplies outer and nested completed calls, rather than only one
-outer path per activation. `LatencyCollector` accepts linked completed calls
-from all supplied graphs. Within a graph, observations with the same caller,
-first recipient, start, and end are counted once, keeping the longest path.
-When graphs supply the same group, the collector keeps the graph view with the
-greatest summed path time, rather than counting the views as additional calls.
+Use the full user stack when available, otherwise the full kernel stack;
+user and kernel stacks are compared separately. Thread IDs are ignored so
+different workers in one process can handle occurrences of the same call.
+Different processes remain separate.
 
-Automatic groups rank by **summed path time**. Median averages the middle two
-durations for an even count; p95 selects index `ceil(0.95 × (n − 1))` after
-sorting. CPU/READY/WAIT and the route come from that **same actual p95 occurrence**.
-Its summary and numbered detail refer to the same group and analysis view.
-A process's appearance elsewhere in the route does not assign that group to
-another graph.
+Matching uses all captured addresses. This distinguishes callers that share a
+syscall. Two displayed groups can look alike while differing in a deeper frame or
+another wake or block. Calls missing a required stack are excluded from
+grouping. Their measured execution still counts toward CPU usage.
 
-Explicit process details also include fallback groups. Their limited selection
-covers greatest total time, greatest p95, and worst single occurrence; duplicate
-choices are removed and remaining places filled by total time. Their representative
-route is the most frequent one, with route frequency shown when alternatives exist.
+**Count each call once.** The same call may appear in several target graphs.
+The completed-call collector includes outer and nested calls
+that passed the continuation checks, and removes duplicate views in two steps:
+
+1. Within each graph, count calls with the same caller thread, first recipient,
+   start time, and reply time once, retaining the longest path.
+2. For each group, choose the target graph with the greatest summed path time.
+   Use that graph for both the summary and its numbered detail.
+
+The chosen target identifies the graph used for this finding. The reported path
+time includes CPU, READY, and WAIT on threads from all processes along the path.
+
+**Rank the groups.** Automatic mode orders completed-call groups by total path
+time. Each group also reports its count, median, p95, and worst duration:
+the median is the middle duration; p95 is an observed duration at least as long
+as 95% of occurrences. The summary's thread sequence and CPU/READY/WAIT all
+come from that one p95 occurrence, so they describe work that actually happened
+together.
+
+Explicit process selection includes fallbacks too. It chooses findings with
+the greatest total, p95, and worst time, preserving both repeated costs and
+isolated slow calls. These details show the most frequent thread sequence and
+note alternatives.
+
+<details>
+<summary>Exact percentile and explicit-selection rules</summary>
+
+With `n` durations sorted in ascending order, p95 selects zero-based index
+`ceil(0.95 × (n − 1))`. The median averages the middle pair for an even count.
+Explicit details select greatest total time, then greatest p95, then greatest
+worst occurrence, up to `--top`. Duplicate choices count once; remaining places
+are filled by decreasing total time. When routes vary, the most frequent route's
+occurrence count is shown.
+
+</details>
 
 ### 8. Build ordered contributions and explain their time
 
-Adjacent selected states on one thread form a report step. Moving to another
-thread, or a recorded wake from another thread into READY, starts a new step.
-If that waker is missing from the timed predecessor sequence, its identity is
-inserted immediately before the recipient as an **untimed** step. Thus a
-recorded `B → A` wake remains visible even when the longest timed history came
-through A's preceding wait.
+The report turns the selected path into thread-by-thread **steps**, then shows
+which parts account for most of its time:
 
-All steps stay in path order. Within each step, CPU and READY contributors are
-identified by exact thread; WAIT contributors by process and full blocking stack.
-Different blocking sites retain separate evidence even when their times share
-one thread step. Matching positions aggregate across grouped occurrences.
+1. Combine consecutive states on one thread into a step. Returning to that
+   thread later starts another step: `A → B → A` stays in that order.
+2. Preserve the waking thread. If B wakes A but B's execution is outside the
+   selected path, show B immediately before A with no assigned duration.
+3. Within each step, add CPU and READY time, and combine waits with the same
+   full stack. Keep different wait stacks separate so the blocking locations
+   remain visible. Across repeated calls, combine matching step positions.
 
-Detail times are group averages: each selected state portion contributes once,
-and the step averages sum to the average path time. Percentages use the whole
-path as denominator. Summary state times instead describe its p95 occurrence.
-Printed rounding can make sums differ slightly.
+The summary identifies a finding; the detail explains its contributions:
 
-The largest step and steps contributing at least 20% of path time receive
-expanded evidence. Within an expanded step, the largest state and other states
-contributing at least 20% are examined. Each state keeps its largest contributor
-and up to two others contributing at least 20% of that state's time.
+| Report item | What it measures |
+| --- | --- |
+| Count, total, median, p95, worst | Durations across all occurrences in the group. |
+| Summary thread sequence and CPU/READY/WAIT | One actual occurrence: the p95 call. |
+| Detail step times and percentages | Averages across occurrences; the steps sum to average path time. |
 
-The summary's `most time` identifies the leading process in its largest state;
-`largest single segment` identifies one uninterrupted interval and its captured
-location. Those need not identify the same contributor. The initial caller's
-activation stack supplies the summary's call location and the detail's caller
-stack; latency details describe the selected call, while process CPU has its
-own details.
+Automatic details use the summary's p95 thread sequence. Their times are
+averages, so they can differ from the summary's p95 times. Printed sums may also
+differ slightly because of rounding.
+
+To focus on the bottlenecks, expand the largest step and other steps taking at
+least 20% of path time. Show the main CPU, READY, and WAIT contributions within
+those steps; keep smaller steps in path order.
+
+<details>
+<summary>Evidence limits within an expanded step</summary>
+
+The largest nonzero state total is always explained, along with other states
+accounting for at least 20% of step time. For each selected state, the report
+keeps the largest contributor and up to two others, each with at least 20% of
+that state's time.
+
+</details>
+
+The summary distinguishes repeated contributions from one long interval:
+
+| Label | Meaning |
+| --- | --- |
+| `most time` | The process contributing most to whichever of CPU, READY, or WAIT dominates the p95 path. |
+| `largest single segment` | The longest uninterrupted interval in that path, with its captured location. |
+| `call` | The stack where the caller woke the first recipient; also shown in details. |
+
+Many short intervals can outweigh one long interval, so the first two labels
+may name different processes. Process-wide CPU findings cover all execution,
+including work outside these latency paths.
 
 ## Stack evidence and symbols
 
-### Attachment
+Scheduler events measure time; stacks locate the code involved. Measured
+durations remain available when their code locations are unknown.
 
-Readers assemble stack packets and associate them with the triggering switch
-or wake using thread, CPU, and timestamp information. Context-switch evidence
-belongs to the outgoing RUN; some platforms deliver it later. In Windows,
-switch-in stacks describe that thread's previous switch-out and attach back to
-it, including across CPU migration.
+| Time being explained | Evidence used |
+| --- | --- |
+| WAIT | The blocking stack shows where the thread waited. The wake shows who ended the wait and its cause, when captured. |
+| CPU | A stack captured at preemption shows code observed when the thread stopped running. |
+| READY | Execution and preemption stacks of threads that ran while this thread waited for a CPU. |
 
-Kernel and user fragments may arrive separately. Pending user samples are kept
-per thread, so several requested boundaries can share a deferred sample across
-migration while retaining their individual kernel stacks. An intervening event
-without a sampling request does not acquire that sample. Capture timing is
-marked at-event, deferred, or unknown.
+A CPU stack locates code at one captured stop; function-level CPU duration
+remains unknown. It is evidence for paths that reach that preemption. A path
+leaving through an earlier wake uses evidence available by that wake. Repeated
+full stacks are preferred, but details can also show a single capture or
+unresolved addresses.
 
-### Interpretation
+For a WAIT with no identified waking thread, the report can show the kernel
+wake stack from its longest occurrence. **Interrupt context** means kernel
+interrupt handling ended the wait, for example on timer expiry or I/O
+completion. Perfeye attributes these wakes to interrupt handling. A wait resumed
+without a captured wake has an unknown cause; differing captured causes within
+a group are reported as varying.
 
-- **WAIT:** the preceding blocking RUN supplies the blocking stack. The later
-  wake supplies its recorded reason and, when known, waking thread. A wait with
-  no recorded wake has an unknown reason. Mixed reasons are identified; for a
-  material wait without a waker, the longest observed wait supplies its kernel
-  wake stack. An interrupt-context wake can be a timer or I/O completion, not
-  a reply from the interrupted user thread.
-- **CPU:** a preemption stack observes code at switch-out, not every instruction
-  executed during that RUN. Path evidence uses it only if the selected portion
-  reaches that actual switch-out. A path leaving earlier through a wake cannot
-  use a later preemption stack. Full raw sites are counted; the most frequent
-  site is preferred. When none repeats, detail can retain a single capture,
-  including unresolved frames. With no capture, measured CPU remains valid
-  but its code is not localized.
-- **READY:** the delayed thread is not executing and has no current stack.
-  Evidence comes from the scheduler and the threads running during its delay,
-  as described below.
+### Which event a stack describes
 
-One leaf-first stack shows up to **seven kernel frames followed by seven user
-frames**, with gaps identified. Selected tracing/context-switch capture frames
-are filtered before the limit; kernel operations, interrupt dispatch, and
-drivers such as win32k remain. Long symbols are shortened only for display.
+A stack record may arrive after the event it describes. The reader matches it
+using thread, CPU, and timestamp information. On Windows, a switch stack can
+arrive when the thread next runs, even on another CPU, but describes its earlier
+switch-out.
 
-Display symbol lookup happens **after grouping, ranking, and evidence selection**,
-for the selected stacks. Kernel-frame filtering can require looking up frames
-beyond the displayed seven. Image metadata identifies the module;
-matching build IDs or PDB GUID/age prevent using a different binary's symbols.
-A known module without a function name stays `module+offset <unresolved>`;
-an unmapped address stays raw. PDB nearest preceding symbols carry `[nearest]`,
-which does not establish function coverage. Symbols are unnecessary for path
-construction, worker recognition, and grouping. A reader can use kernel names
-to classify native scheduling/notification events, such as the Linux cases in
-the capture guide; this is separate from report symbol lookup.
+User and kernel stacks may arrive separately. Several events can request one
+delayed user capture from a thread; only those events receive it, and each
+retains its own kernel capture. Perfeye distinguishes stacks captured at the
+event, later, or at an unknown time. Format-specific matching is explained in
+the platform guides.
+
+### Names and displayed frames
+
+**Symbols** turn captured addresses into module and function names, sometimes
+with source lines. Lookup happens after selecting what to report:
+
+```text
+Build paths and groups → Select evidence → Look up names → Format the report
+```
+
+Captured addresses determine paths and groups. Lookup is limited to selected
+evidence. Separately, the Linux reader can use kernel names already in the trace
+to interpret scheduler events; see [its rules](docs/linux.md#scheduler-interpretation).
+
+Display each stack from the innermost function toward its callers: up to
+**seven kernel frames followed by seven user frames**. Mark gaps where frames
+were omitted. Remove known tracing and generic context-switch capture frames,
+while retaining other kernel operations, interrupts, and drivers such as
+win32k. Filtering may require names for more kernel frames than are ultimately
+shown. Long names are shortened only on screen.
+
+Debug information must match the executable build: an ELF build ID, or a
+Windows PDB's GUID and age, identifies the required files. Unresolved output
+distinguishes two cases:
+
+- `module+offset <unresolved>`: the module is known, but no function was resolved.
+- A raw address: no image mapping identifies its module.
+
+`[nearest]` means a preceding PDB symbol was used; the function containing the
+address remains unverified.
 
 ## READY competition and independent CPU usage
 
-READY duration is already included in path latency. Additional analysis explains
-observed scheduling conditions; it does not add another dependency duration.
+READY time is already part of path latency. To investigate why a runnable
+thread waited, perfeye examines other execution during that time. These
+observations explain the scheduling conditions; they add no time to the path.
 
-For each READY contribution, `SchedulingIndex` uses inventory execution and idle
-intervals:
+### Who ran while the thread waited
 
-1. Find parts with no observed CPU idle. Without idle records, saturation is
-   unknown rather than assumed.
-2. Merge overlapping selected windows before measuring competing execution, so
-   several delayed threads do not multiply the same CPU work.
-3. Intersect each CPU's RUN slices with those windows and sum by running thread.
-4. Accept preemption stacks only when their switch-out falls within a selected
-   window, not merely because the RUN overlaps it.
+**Direct displacement identifies the immediate replacement.** If a CPU runs
+`A → B → C → A` and A was preempted, the switch proves that B replaced A.
+Direct time counts B's first execution, ending when B stops or A runs again,
+whichever happens first. A can resume on another CPU.
 
-This is full observed CPU occupancy, not attribution of the delayed thread's
-entire wait to the busiest process. Concurrent competitors on multiple CPUs can
-sum to more than the READY duration. Time with an observed idle CPU remains
-unattributed: priority, affinity, throttling, or incomplete scheduling information
-can still matter.
+**All observed CPUs busy identifies competition during the delay.** For the
+selected READY intervals:
 
-For preemption, the same switch gives stronger evidence: the exact thread that
-immediately replaced the delayed thread on that CPU. **Direct displacement**
-counts only that replacement's immediate RUN, clipped if the delayed thread
-runs again. It is separate from total CPU occupancy.
+1. Use the CPU idle records to find periods when no observed CPU was idle.
+2. Merge overlapping periods to count each competing execution interval once.
+3. Measure other threads' CPU work within those periods. Use a competing
+   thread's stack only if its preemption occurred within the period examined.
 
-Independent CPU usage sums every target RUN by thread, including work outside
-completed calls. The average is relative to one CPU core:
-`100 × CPU time / analysis-window time`.
+Multiple CPUs can run simultaneously, so aggregate competing CPU time can
+exceed the READY duration. The same execution can appear in both the direct
+and all-CPUs-busy observations; their measurements are kept separate.
 
-A **burst** sums CPU work between blocking switch-outs; preemption does not end
-it, and READY time adds no CPU. An unfinished final burst is excluded from burst
-percentiles. `trigger` identifies a recorded waker associated with at least two
-bursts accounting for at least half the thread's CPU. `location` in the CPU
-summary requires a repeated preemption site; CPU detail also retains single or
-unresolved evidence.
+Without idle records, whether all CPUs were busy is unknown. Even with an
+observed idle CPU, the cause of the delay can remain unknown: priority, CPU
+restrictions, throttling, or missing data may matter. Library callers can request
+these observations for selected READY intervals through `SchedulingIndex`.
 
-The CPU overview shows each leading process's two busiest threads. CPU details
-require at least 1% average use of one core. They show up to `--top` threads,
-always keeping the busiest; each additional thread must account for at least
-20% of process CPU. Short CPU
-work still appears in latency contributions below this process-level threshold.
+### CPU usage beyond completed calls
+
+A busy process may have no completed calls. CPU usage is therefore measured
+independently: add all measured execution for each thread, then for its process,
+including work outside the reported latency paths.
+
+Percentages are relative to **one core**. One second of execution in a
+10-second window is 10%; 100% is one core used throughout that window.
+
+| CPU report field | Meaning |
+| --- | --- |
+| `CPU` | Total execution time and average use of one core. |
+| `burst` | CPU execution between blocks, reported as p95 and worst. Preemption pauses a burst; blocking ends it. READY time is excluded. |
+| `direct` | This thread's execution immediately after replacing preempted threads, measured as above. |
+| `location` | The most frequent repeated full preemption stack, showing where code was observed. |
+| `trigger` | A recorded waking thread associated with recurring bursts responsible for at least half this thread's CPU. |
+
+CPU usage includes unfinished final bursts; burst percentiles use bursts ending
+at a captured block.
+The overview requires a repeated stack for `location`; details can also show
+single captures and unresolved addresses.
+
+The overview shows the two busiest threads per leading process. CPU details
+require at least 1% average use of one core. CPU totals and latency paths include
+smaller contributions too.
+
+<details>
+<summary>CPU thread and trigger selection limits</summary>
+
+Details keep up to `--top` threads, always retaining the busiest. Each additional
+thread must account for at least 20% of that process's CPU. An overview location
+requires at least two matching full preemption stacks.
+
+A burst has an identified trigger only if exactly one wake was captured between
+the preceding block and first execution, and that wake has a known sender.
+The report shows a trigger only when it accounts for at least two bursts and
+at least half the thread's total CPU.
+
+</details>
 
 ## Capture integrity and limits
 
-Integrity checks are independent of path ranking. Recorded counters cover:
+Missing or inconsistent events can leave durations unknown and paths incomplete.
+Perfeye reports trace quality alongside its findings so these gaps are visible.
 
-- loss, out-of-order/out-of-range events, stack errors, and timestamp regressions;
-- per-CPU outgoing-thread continuity and optional dispatch-confirmation mismatch;
-- switches, self-switches, stack headers, and complete target RUN user/kernel
-  coverage;
-- unpaired, replaced, and incomplete stack records;
-- unexpected transitions, runnable events while already READY or RUN, and
-  switch-outs without the expected RUN;
-- direct handoffs, timer expirations, and implicit WAIT-to-RUN transitions;
-- cross-process wake links and activations without usable caller identity;
-- unconfirmed returns, histories meeting, abandoned calls, and calls still open
-  at recording end.
+Checks cover lost or out-of-order events, conflicting accounts of which thread
+ran on a CPU, unexpected state changes, and failed or unmatched stack captures.
+Coverage counts distinguish user stacks, kernel stacks, and switches. Unknown
+wakes, unconfirmed replies, and unfinished calls show where reconstruction
+lacked evidence. These counts describe input quality.
 
-Prefix/suffix states without both boundaries remain incomplete. Missing
-switch-out stacks do not erase measured execution. Stack coverage is separate
-from switch counts and separates kernel from user coverage. A reader rejects
-unsupported/corrupt inputs or reports the available failure markers; stack
-associations cannot cross a known event-loss gap.
+An interval stays incomplete if an endpoint is missing; measured CPU time stays
+valid when only its stack is missing. Readers reject unsupported or corrupt
+inputs, or expose their failure markers, and avoid matching stacks across a
+known gap of lost events. Calls still open when capture stops remain unfinished.
 
-Passing these checks establishes consistency of the **recorded event classes**,
-not that omitted events or application requests were captured. In particular:
+Even a trace passing these checks has limits:
 
-- A wake proves which recorded thread made another runnable, not the identity
-  of a message, file, socket, timer, or synchronization object.
-- Work sent to an already-runnable thread can have no wake link.
-- Shared workers can carry several calls. Separate histories preserve them but
-  cannot reveal which application item owns all shared execution.
-- Timer and implicit resume events retain timing without an identified waker.
-- A completed scheduler path, including one with a long wait, is not by itself
-  proof of user-visible slowdown or a violation of a latency requirement.
+- **Wake information.** Wakes identify the sending and receiving threads. The
+  associated message, file, socket, timer, or synchronization object remains
+  unidentified. Interrupt wakes and resumes without captured wakes may leave
+  the sender unknown.
+- **Some work has no wake link.** A thread already running or READY can receive
+  work without being woken. Keeping shared-worker calls separate cannot identify
+  every application request.
+- **Interpreting latency.** A long path may be expected work or normal waiting.
+  Each finding describes the activity captured in this trace. CPU and WAIT
+  remain separate measurements.
 
-Retained histories marked ambiguous are excluded by the corresponding completed
-path APIs; different call histories meeting alone do not impose that flag.
-Unfinished calls remain censored. No baseline or combined CPU/WAIT slowdown
-score is inferred.
+The platform guides explain reader checks. [The path guide](docs/path-findings.md)
+provides further call and reporting rules.
+
+<details>
+<summary>Compatibility flag in completed-path APIs</summary>
+
+The APIs retain an `ambiguous` flag and exclude paths with it set. Current graph
+construction leaves the flag unset and keeps separate histories for different
+calls meeting on a worker.
+
+</details>
 
 ## Build, capture, and run
 
-Build with a Rust toolchain supporting edition 2024:
+Build with a Rust toolchain supporting edition 2024. Analyze a trace with
+automatic selection, or choose processes by their captured PIDs or names:
 
 ```sh
 cargo build --release --bin perfeye
@@ -428,50 +631,70 @@ target/release/perfeye analyze trace.data --process firefox --pid 1234
 target/release/perfeye analyze trace.data --pid 1234 --from 0.5
 ```
 
-Process selectors can be repeated and their matches are combined without
-duplicate PIDs. An exact case-insensitive name match selects all recorded
-processes with that name; otherwise a case-insensitive substring match is used.
-PIDs must come from the recording. The process list includes Idle.
+`processes` lists the PIDs and names present in the trace, including Idle.
+Use those PIDs even if the processes have since exited. Repeated `--pid` and
+`--process` options combine their matches, counting each PID once. Name matching
+ignores case and prefers exact matches; if none exist, it uses substring matches.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--targets N` | Leading call groups and CPU processes in automatic mode; retained processes with explicit selectors. | 3 |
-| `--top N` | Findings/CPU threads per process detail; process-list length. | 3 |
-| `--jobs N` | Concurrent target analyses; a single target uses a direct pass. | Available CPUs, capped at 4 |
-| `--from SECONDS` | Window beginning this far after the recording's first event. | 0 |
+| `--targets N` | Maximum call groups and CPU processes in automatic mode, or processes kept with explicit selectors. | 3 |
+| `--top N` | Maximum findings or CPU threads per process detail; list length for `processes`. | 3 |
+| `--jobs N` | Maximum concurrent target analyses; one target is analyzed directly. | Available CPUs, capped at 4 |
+| `--from SECONDS` | Window beginning this far after the trace's first event. | 0 |
 
-`--from` clips measurements but keeps full-file metadata and integrity checks.
-Choose a known boundary before the work: cutting through a call can hide its
-start or make its return look like a new activation.
+`--from` starts measurement later in the trace. Perfeye still reads earlier
+thread and image information and checks the whole trace. Intervals crossing
+the chosen start are clipped to it. Choose a start before the interaction of
+interest: starting halfway through a call can hide its request and make the
+reply look like a new call.
 
 ### Automatic selection
 
-Automatic selection analyzes positive-PID processes with a cross-process wake,
-subsequent execution, and user-stack evidence, plus the leading CPU consumers
-without the wake/stack requirement. It shows up to N completed-call groups in
-latency order, then up to N CPU-process details meeting the 1%-core threshold.
-There can be 2N details, and several latency groups can involve the same process.
-Summary `[detail #N]` markers identify their matching details. With explicit
-selectors, up to N graphs are retained by outer-path latency measurements.
-Fallbacks do not enter automatic latency ranking; their CPU enters CPU usage.
+Without `--pid` or `--process`, perfeye selects findings by two independent
+criteria:
 
-Automatic and multi-process runs begin with separate `LATENCY` and `CPU USAGE`
-summaries. A single explicit target goes directly to details. Colors are green
-for CPU, yellow for READY, magenta for WAIT, and cyan for thread transitions.
-`NO_COLOR=1` disables colors; redirected reports are plain unless
-`CLICOLOR_FORCE=1` is set. Saved lab reports remain plain.
+| Summary | What leads the ranking |
+| --- | --- |
+| `LATENCY` | Largest total path time across repeated completed calls, including nested calls. |
+| `CPU USAGE` | Largest measured process CPU usage, including work with no completed call. |
 
-Capture and dependency guides:
+For latency analysis, consider processes with a positive PID that received a
+wake from another process and then ran with a captured user stack. Also analyze
+the leading CPU consumers independently. Group the completed calls as described
+in step 7 and rank CPU processes by all their measured execution.
 
-- [Linux](docs/linux.md): system-wide scheduler tracepoints captured with `perf`.
-  The native uncompressed, little-endian reader supports x86-64 and arm64.
-  `perf` is needed for capture, not analysis; GNU `addr2line` is optional for
-  report-selected function names and source lines.
+With `--targets N`, show up to N latency groups followed by up to N CPU processes
+using at least 1% of one core on average. Each summary entry has a matching
+`[detail #N]`, in the same order. There can be 2N details; different latency
+groups may use the same target graph. Fallback execution contributes to CPU
+usage.
+
+Explicit process selectors instead rank the matching processes by their
+outer-call and fallback latency totals, retaining up to N target graphs.
+Multiple selected targets get summaries; one selected target starts directly
+with details.
+
+CPU is green, READY yellow, WAIT magenta, and thread changes cyan. Use
+`NO_COLOR=1` to disable color, or `CLICOLOR_FORCE=1` to keep it in redirected
+output. Saved lab reports are always plain.
+
+### Capture the whole interaction
+
+Capture a short system-wide trace while reproducing the activity. A trace
+limited to one process can miss the other processes it waits for and the CPU
+work competing with it. Traces may contain sensitive names, paths, and stack
+memory.
+
+- [Linux](docs/linux.md): capture system-wide scheduler events with `perf`.
+  The native reader analyzes uncompressed, little-endian x86-64 and arm64 traces.
+  GNU `addr2line` is optional for function names and source lines in selected
+  report stacks.
 - [Windows](docs/windows.md): WPR with the supplied profile; uncompressed 64-bit
   ETL is readable on Windows, Linux, and macOS. Matching local PDBs supply names;
   Windows builds can download selected public PDBs.
-- macOS: native `ktrace` reader for `.atrc`; building needs Apple's developer
-  tools and framework. From the repository root, capture as administrator:
+- [macOS](docs/macos.md): native `ktrace` reader for `.atrc`; building needs Apple's developer
+  tools and `ktrace` framework. From the repository root, capture as administrator:
 
   ```sh
   sudo /usr/bin/trace record trace.atrc --overwrite --plan custom \
@@ -480,15 +703,24 @@ Capture and dependency guides:
   target/release/perfeye analyze trace.atrc --pid 1234
   ```
 
-Other than portable ETL, readers follow the build platform. Record a short
-system-wide window while reproducing the activity to include dependencies and
-CPU competition. Captures can contain sensitive names, paths, and stack memory.
+ETL analysis works across the supported platforms. Analyze Linux and macOS
+formats with a build for their own platform.
 
 ## Library and implementation
 
-The crate provides reading, inventory, graphs, grouped findings, CPU
-measurements, and optional READY evidence. Library calls return data/errors and
-do not print; automatic selection and terminal presentation belong to the CLI.
+The crate supplies measurements, paths, and their evidence as structured data,
+returns errors, and leaves printing to its caller. The binary selects targets
+and turns those results into a colored report.
+
+The normal library workflow is:
+
+1. Open a trace once to prepare its reader and build the TraceIndex.
+2. Analyze a chosen process to construct its graph.
+3. Get latency and CPU findings. Optionally examine competing execution during
+   selected READY intervals or resolve names for selected addresses.
+
+For example, this obtains latency groups and CPU usage, then adds READY
+observations to the groups:
 
 ```rust,no_run
 use perfeye::{
@@ -503,12 +735,12 @@ fn main() -> Result<(), String> {
     let mut latency = latency_findings(&target.graph);
     let cpu = cpu_findings(&target.graph);
 
-    // READY duration is already measured; request competition evidence as needed.
-    let scheduling = SchedulingIndex::new(trace.inventory());
+    // Optional: examine other threads' execution during each step's READY time.
+    let scheduling = SchedulingIndex::new(trace.index());
     for group in &mut latency.patterns {
         for step in &mut group.visits {
             if step.times.ready_ns > 0 {
-                scheduling.analyze_segment(trace.inventory(), step);
+                scheduling.analyze_segment(trace.index(), step);
             }
         }
     }
@@ -517,43 +749,63 @@ fn main() -> Result<(), String> {
 }
 ```
 
-`AnalysisSummary` measures outer round trips and fallbacks, not the CLI's grouped
-nested-call overview. `latency_findings` supplies one graph's completed calls and
-fallback groups; `LatencyCollector` merges linked completed calls across graphs.
-`latency_finding_details` reconstructs their contributing steps and p95 route.
-`cpu_findings` returns all target threads; `thread_cpu_usage` adds bursts,
-displacement, and triggers. Durations are nanoseconds; node/wake indices belong
-to their graph. Use `Inventory::native_thread_id` to display TIDs.
+The main analysis APIs are:
 
-Symbol resolution is explicit:
-`trace.prepared_trace().symbolicate` accepts selected `reader::SymbolRequest`
-addresses. Optional diagnostics use a caller-provided callback. Formatting,
-colors, frame limits, and symbol truncation remain in the binary.
-Generate API examples with `cargo doc --no-deps --open`.
+| Question | API |
+| --- | --- |
+| What are this target's outer-call and fallback totals? | `AnalysisSummary` |
+| Which completed calls and fallbacks repeat in this graph? | `latency_findings` |
+| Which completed-call groups lead across several target graphs? | `LatencyCollector` |
+| What steps and stacks explain a collected finding? | `latency_finding_details` |
+| Which target threads used CPU, and what stacks were captured? | `cpu_findings` |
+| What CPU bursts, direct displacement, and triggers were observed? | `thread_cpu_usage` |
+| Which execution overlapped selected READY intervals? | `SchedulingIndex` |
+
+`AnalysisSummary` gives outer-call and fallback totals for one target;
+`LatencyCollector` builds the grouped completed-call overview across targets,
+including nested calls. For collected findings, `target_pid` identifies the
+graph supplying the detail. References to nodes and wakes must be used with
+that graph.
+
+Durations use nanoseconds. Internal thread IDs distinguish reused TIDs;
+`TraceIndex::native_thread_id` returns the OS TID for display.
+
+To resolve names, pass selected addresses and their process/thread identities
+as `reader::SymbolRequest` values to `trace.prepared_trace().symbolicate`.
+An optional callback receives lookup diagnostics. The binary handles formatting,
+colors, displayed frame limits, and shortened names. API examples are available
+through `cargo doc --no-deps --open`.
+
+### Code map
 
 | Code | Responsibility |
 | --- | --- |
-| `src/event.rs`, `src/reader.rs` | Normalized event/stack contract, trace preparation, explicit symbol requests. |
-| `src/platform/` | Native decoding, stack assembly/association, image and symbol lookup. |
-| `src/inventory.rs` | CPU intervals, metadata, continuity checks. |
-| `src/workers.rs` | Receive waits, jobs, acknowledged delegation and final replies. |
+| `src/event.rs`, `src/reader.rs` | Common event/stack interface, trace preparation, explicit symbol requests. |
+| `src/platform/` | Format readers, matching stacks to events, module and symbol lookup. |
+| `src/trace_index.rs` | CPU intervals, thread/process information, trace checks. |
+| `src/workers.rs` | Worker job waits, delegated work, early notifications and final replies. |
 | `src/graph.rs`, `src/analyze.rs` | State/wake graphs, calls, completions, saved paths, per-target summaries. |
-| `src/findings/` | Grouping, ordered contributions, CPU and optional READY evidence. |
-| `src/selection.rs`, `src/report/` | CLI selection, display, lazy symbol requests. |
-| `src/bin/`, `scripts/platform/` | Lab workloads, native transport/priority/clock operations, capture adapters. |
+| `src/findings/` | Grouping, ordered contributions, CPU and optional READY analysis. |
+| `src/selection.rs`, `src/report/` | Command-line selection, display, selected-stack symbol requests. |
+| `src/bin/`, `scripts/platform/` | Lab workloads, platform communication/priority/clock operations, capture scripts. |
 
-A platform adapter supplies stable identities; ordered switches with outgoing
-state; optional block/wake reasons and wakers; idle records when supported;
-integrity markers; and stacks with defined ownership and collection timing.
-Unavailable information stays unknown rather than being fabricated.
+### Adding a trace format
 
-`EventConsumer::event` returns an optional opaque stack-storage handle. The
-reader matches/assembles native packets, then delivers frames with `stack`;
-several handles can share a deferred sample. `stack_status` carries capture
-expectations and orphan/replaced/incomplete status. Consumer errors stop reading.
-CPU/thread associations and loss handling stay in the decoder, shared by both
-inventory and graph passes. ETL sorts lightweight offsets from per-CPU buffers;
-Linux decodes its event stream and unwinds captured user snapshots in-process.
+A new reader converts its format into the common events used by TraceIndex and
+graph construction. It must order events by time, distinguish thread lifetimes,
+and match stacks to the events they describe. Supply switches with the outgoing
+thread's next state, wakes with known senders and causes, CPU idle periods when
+available, and trace errors. Leave unavailable information unknown.
+
+The event interface supports delayed stacks. `EventConsumer::event` returns an
+optional handle for attaching a stack to that event later. After matching a
+capture, pass its frames and event handles to `stack`; several events can share
+a delayed user capture. Also identify whether capture happened at the event or
+later, and use `stack_status` for expected, unmatched, replaced, or incomplete
+captures. Stop reading if the consumer returns an error.
+
+The Linux reader reconstructs user stacks directly from captured registers
+and stack memory. Platform guides give the existing formats and reader rules.
 
 ## Development and validation
 
@@ -562,13 +814,13 @@ cargo test
 scripts/run-lab.sh rt-cpu 1
 ```
 
-Linux/macOS capture uses sudo and reuses existing files for that preset under
-`lab-output/`. Windows uses `.\scripts\run-lab.ps1 rt-cpu 4` in Administrator
-PowerShell, saving each run separately. Preserve matching binaries/debug files.
+Linux/macOS labs capture with sudo and save each preset to fixed paths under
+`lab-output/`. Rerunning a preset replaces those files. On Windows, run
+`.\scripts\run-lab.ps1 rt-cpu 4` in Administrator PowerShell; it saves runs
+separately. Keep matching binaries and debug files with traces used for validation.
 
-Synthetic tests verify state transitions and specific path rules. Saved-recording
-checks additionally compare decode counts/CPU, contribution sums, wake order,
-and summary/detail identity. Platform guides retain the fixture examples and
-commands; passing tests is not proof that every application workflow was found.
-[The path guide](docs/path-findings.md) is a shorter walkthrough of the algorithm,
-not a replacement for the definitions and accounting rules above.
+Synthetic tests exercise state transitions and individual path rules. Saved
+traces test event counts, CPU totals, contribution sums, wake order, and agreement
+between summaries and details. Platform guides provide capture examples and
+validation commands; [the path guide](docs/path-findings.md) covers finer call
+and reporting rules.

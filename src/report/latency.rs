@@ -12,32 +12,32 @@ pub fn reported_stack_requests(
 }
 
 pub fn prepare_analysis(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
     let latency = latency_candidates(graph);
     let selected = diagnosis_pattern_indices(&latency.patterns, limit);
-    prepare_report(inventory, graph, latency, selected, limit, false)
+    prepare_report(trace_index, graph, latency, selected, limit, false)
 }
 
 pub fn prepare_latency_finding(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     finding: &Finding,
 ) -> PreparedReport {
     let latency = latency_finding_details(graph, finding);
     let selected = (0..latency.patterns.len().min(1)).collect();
-    prepare_report(inventory, graph, latency, selected, 1, true)
+    prepare_report(trace_index, graph, latency, selected, 1, true)
 }
 
 pub fn prepare_automatic_cpu_analysis(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     limit: usize,
 ) -> PreparedReport {
     PreparedReport {
-        cpu: prepare_cpu_report(graph, inventory.duration_ns(), limit),
+        cpu: prepare_cpu_report(graph, trace_index.duration_ns(), limit),
         latency: LatencyCandidates::default(),
         selected_patterns: Vec::new(),
         latency_only: false,
@@ -45,7 +45,7 @@ pub fn prepare_automatic_cpu_analysis(
 }
 
 fn prepare_report(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     mut latency: LatencyCandidates,
     selected_patterns: Vec<usize>,
@@ -53,13 +53,13 @@ fn prepare_report(
     latency_only: bool,
 ) -> PreparedReport {
     if !selected_patterns.is_empty() {
-        let index = SchedulingIndex::new(inventory);
+        let index = SchedulingIndex::new(trace_index);
         for &pattern_index in &selected_patterns {
             let pattern = &mut latency.patterns[pattern_index];
             for visit_index in expanded_visits(pattern) {
                 let visit = &mut pattern.visits[visit_index];
                 if material_states(visit).contains(&StateKind::Ready) {
-                    index.analyze_segment(inventory, visit);
+                    index.analyze_segment(trace_index, visit);
                 }
             }
         }
@@ -70,7 +70,7 @@ fn prepare_report(
         cpu: if latency_only {
             CpuReport::default()
         } else {
-            prepare_cpu_report(graph, inventory.duration_ns(), limit)
+            prepare_cpu_report(graph, trace_index.duration_ns(), limit)
         },
         latency_only,
     }

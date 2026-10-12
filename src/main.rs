@@ -1,10 +1,10 @@
-use perfeye::{Trace, event, graph, inventory, reader};
+use perfeye::{Trace, event, graph, reader, trace_index};
 
 mod report;
 mod selection;
 
-use inventory::Inventory;
 use selection::{DetailKind, SelectionOptions};
+use trace_index::TraceIndex;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -126,7 +126,7 @@ fn run() -> Result<(), String> {
     }
     let processes = scan.processes();
     if options.list_only {
-        report::print_processes(scan.inventory(), processes, options.top);
+        report::print_processes(scan.index(), processes, options.top);
         return Ok(());
     }
     let result = selection::analyze(&scan, &options.analysis)?;
@@ -159,7 +159,7 @@ fn run() -> Result<(), String> {
             .collect();
         report::print_overview(
             scan.prepared_trace(),
-            scan.inventory(),
+            scan.index(),
             &overview_targets,
             &result.subpaths,
             options.analysis.targets,
@@ -180,7 +180,7 @@ fn run() -> Result<(), String> {
         }
         print_analysis(
             scan.prepared_trace(),
-            scan.inventory(),
+            scan.index(),
             &result.analyses[detail.index].graph,
             options.top,
             result.automatic,
@@ -193,7 +193,7 @@ fn run() -> Result<(), String> {
 
 fn print_analysis(
     trace: &reader::PreparedTrace,
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &graph::GraphBuilder,
     top: usize,
     automatic: bool,
@@ -201,11 +201,11 @@ fn print_analysis(
     finding: Option<&perfeye::findings::LatencyFinding>,
 ) {
     let prepared = if let Some(finding) = finding {
-        report::prepare_latency_finding(inventory, graph, finding)
+        report::prepare_latency_finding(trace_index, graph, finding)
     } else if automatic {
-        report::prepare_automatic_cpu_analysis(inventory, graph, top)
+        report::prepare_automatic_cpu_analysis(trace_index, graph, top)
     } else {
-        report::prepare_analysis(inventory, graph, top)
+        report::prepare_analysis(trace_index, graph, top)
     };
     let symbol_requests = report::reported_stack_requests(graph, &prepared);
     let symbols = match trace.symbolicate_with(&symbol_requests, &mut |message| {
@@ -218,7 +218,7 @@ fn print_analysis(
         }
     };
     report::print_analysis(
-        inventory,
+        trace_index,
         graph,
         &prepared,
         &symbol_requests,

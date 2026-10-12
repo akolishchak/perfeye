@@ -14,7 +14,7 @@ struct Sample {
 mod tests {
     use super::*;
     use crate::event::{Event, EventConsumer, EventKind, StackKind, StackTiming};
-    use crate::inventory::ThreadInfo;
+    use crate::trace_index::ThreadInfo;
 
     fn graph(base: u64, pid: i32, caller: u64, wake_stack: Vec<u64>) -> GraphBuilder {
         let threads = HashMap::from([
@@ -238,7 +238,7 @@ impl LatencyCollector {
         }
     }
 
-    /// Combine collectors from the same recording, deferring duplicate removal until ranking.
+    /// Combine collectors from the same trace, deferring duplicate removal until ranking.
     pub fn merge(&mut self, other: Self) {
         for (key, samples) in other.groups {
             self.groups.entry(key).or_default().extend(samples);

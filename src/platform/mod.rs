@@ -13,7 +13,7 @@ use linux as native;
 use macos::reader as native;
 
 /// Read events and matched stacks into a consumer. Use [`prepare_trace`] to obtain
-/// a reusable recording handle as well.
+/// a reusable trace handle as well.
 /// `.etl` selects the Windows reader; other files use the host's native reader.
 /// File, decoding, and consumer errors are returned to the caller.
 pub fn read_trace<C: crate::event::EventConsumer>(
@@ -29,7 +29,7 @@ pub fn read_trace<C: crate::event::EventConsumer>(
     native::read_trace(path, consumer)
 }
 
-/// A recording with cached data for repeated event replay and selected symbol lookup.
+/// A trace with cached data for repeated event replay and selected symbol lookup.
 /// Created by [`prepare_trace`]; preparing or replaying it does not resolve symbols.
 pub struct PreparedTrace {
     path: std::path::PathBuf,
@@ -76,7 +76,7 @@ impl PreparedTrace {
     }
 }
 
-/// Read events into a consumer and keep the recording ready for further replays.
+/// Read events into a consumer and keep the trace ready for further replays.
 /// Uses the same format selection and error handling as [`read_trace`].
 pub fn prepare_trace<C: crate::event::EventConsumer>(
     path: &std::path::Path,
@@ -98,7 +98,7 @@ pub fn prepare_trace<C: crate::event::EventConsumer>(
 
 /// Resolve selected addresses directly from a file, with results in request order.
 /// See [`PreparedTrace::symbolicate`] for result meanings and external dependencies.
-/// Reuse a prepared recording when performing multiple lookups.
+/// Reuse a prepared trace when performing multiple lookups.
 pub fn symbolicate_trace(
     path: &std::path::Path,
     requests: &[crate::reader::SymbolRequest],

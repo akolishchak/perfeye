@@ -1,7 +1,7 @@
 //! A tiny manufactured perf.data file exercises the native reader without
 //! perf_event_open privileges. It is not a live capture validation.
 use super::*;
-use crate::inventory::Inventory;
+use crate::trace_index::TraceIndex;
 use std::process::Command;
 
 fn u32le(bytes: &mut Vec<u8>, value: u32) {
@@ -308,25 +308,25 @@ fn native_perf_reader() {
     let vaddr = u64::from_str_radix(segment[2].trim_start_matches("0x"), 16).unwrap() & !4095;
     let data = fixture(&binary, address + 4, (vaddr, offset), (u32::MAX, u32::MAX));
     fs::write(&temporary.0, &data).unwrap();
-    let mut inventory = Inventory::default();
-    read_trace(&temporary.0, &mut inventory).unwrap();
-    assert_eq!(inventory.switch_events, 4);
-    assert_eq!(inventory.runnable_events, 3);
-    assert_eq!(inventory.timestamp_regressions, 0);
-    assert_eq!(inventory.switch_continuity_mismatches, 0);
-    assert!(!inventory.threads.contains_key(&u64::from(u32::MAX)));
-    assert_eq!(inventory.thread_names[&20], "client");
-    assert_eq!(inventory.threads[&20].process_id, 2);
-    assert_eq!(inventory.threads[&10].process_name, "target");
+    let mut trace_index = TraceIndex::default();
+    read_trace(&temporary.0, &mut trace_index).unwrap();
+    assert_eq!(trace_index.switch_events, 4);
+    assert_eq!(trace_index.runnable_events, 3);
+    assert_eq!(trace_index.timestamp_regressions, 0);
+    assert_eq!(trace_index.switch_continuity_mismatches, 0);
+    assert!(!trace_index.threads.contains_key(&u64::from(u32::MAX)));
+    assert_eq!(trace_index.thread_names[&20], "client");
+    assert_eq!(trace_index.threads[&20].process_id, 2);
+    assert_eq!(trace_index.threads[&10].process_name, "target");
     assert_eq!(
-        inventory
+        trace_index
             .run_slices
             .iter()
             .filter(|slice| slice.preempted)
             .count(),
         1
     );
-    assert_eq!(inventory.run_slices[1].user_stack, [address + 4]);
+    assert_eq!(trace_index.run_slices[1].user_stack, [address + 4]);
     let symbols = symbolicate_trace(
         &temporary.0,
         &[SymbolRequest {
@@ -354,7 +354,7 @@ fn native_perf_reader() {
     assert!(!location.starts_with("??"), "missing fixture DWARF");
     assert!(symbol.ends_with(&format!(" ({location})")), "{symbol}");
 
-    let mut graph = crate::graph::GraphBuilder::new(1, "target".into(), &inventory.threads);
+    let mut graph = crate::graph::GraphBuilder::new(1, "target".into(), &trace_index.threads);
     read_trace(&temporary.0, &mut graph).unwrap();
     assert_eq!(
         graph.wake_sites.len(),
@@ -372,7 +372,7 @@ fn native_perf_reader() {
     assert_eq!(graph.wake_sites[1].kernel_stack, [0xffff_ffff_8100_0010]);
     for kind in [2, 5, 13] {
         fs::write(&temporary.0, with_integrity_record(data.clone(), kind)).unwrap();
-        let result = read_trace(&temporary.0, &mut Inventory::default());
+        let result = read_trace(&temporary.0, &mut TraceIndex::default());
         assert!(
             result.is_err(),
             "integrity record {kind} was silently accepted"
@@ -384,11 +384,11 @@ fn native_perf_reader() {
             fixture(&binary, address + 4, (vaddr, offset), ids),
         )
         .unwrap();
-        let mut inventory = Inventory::default();
-        read_trace(&temporary.0, &mut inventory).unwrap();
-        assert_eq!(inventory.switch_events, 4, "{ids:?}");
-        assert_eq!(inventory.runnable_events, 3, "{ids:?}");
-        assert_eq!(inventory.threads[&20].process_id, 2, "{ids:?}");
-        assert_eq!(inventory.switch_continuity_mismatches, 0, "{ids:?}");
+        let mut trace_index = TraceIndex::default();
+        read_trace(&temporary.0, &mut trace_index).unwrap();
+        assert_eq!(trace_index.switch_events, 4, "{ids:?}");
+        assert_eq!(trace_index.runnable_events, 3, "{ids:?}");
+        assert_eq!(trace_index.threads[&20].process_id, 2, "{ids:?}");
+        assert_eq!(trace_index.switch_continuity_mismatches, 0, "{ids:?}");
     }
 }

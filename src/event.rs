@@ -1,7 +1,7 @@
 //! Events consumed by analysis, independent of a trace format or OS.
 //!
 //! Thread IDs identify one thread lifetime, even if the OS later reuses its ID.
-//! Timestamps are nanoseconds on the recording's clock, not offsets from zero.
+//! Timestamps are nanoseconds on the trace's clock, not offsets from zero.
 //! A switch names the outgoing thread in `thread_id` and the incoming thread in
 //! `kind`. A wake records who was made runnable and, when known, who woke it.
 //! The thread interrupted during a wake is not necessarily the thread causing it.
@@ -9,7 +9,7 @@
 /// One scheduler event and the thread context recorded with it.
 #[derive(Clone, Debug)]
 pub struct Event {
-    /// Time on the recording's clock, in nanoseconds.
+    /// Time on the trace's clock, in nanoseconds.
     pub timestamp_ns: u64,
     /// Internal ID for this thread lifetime; may differ from the OS thread ID.
     pub thread_id: u64,
@@ -23,11 +23,11 @@ pub struct Event {
     pub process_name: String,
     /// Recorded thread name, or an empty string if unavailable.
     pub thread_name: String,
-    /// Scheduler action or recording-quality marker.
+    /// Scheduler action or trace-quality marker.
     pub kind: EventKind,
 }
 
-/// Scheduler actions normalized across recording formats.
+/// Scheduler actions normalized across trace formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventKind {
     /// One thread stops running and another starts on the same CPU.
@@ -59,13 +59,13 @@ pub enum EventKind {
         /// True on entry to idle, false on exit.
         entered: bool,
     },
-    /// The recording reports lost events.
+    /// The trace reports lost events.
     Lost,
     /// The reader reports an event recorded out of order.
     OutOfOrder,
-    /// The recording reports an event outside its expected time range.
+    /// The trace reports an event outside its expected time range.
     Past,
-    /// The recording reports a stack-capture error.
+    /// The trace reports a stack-capture error.
     StackError,
     /// Confirmed process termination, after its final running thread stops.
     ProcessExit,
@@ -82,7 +82,7 @@ pub enum RunEnd {
     Preempted,
     /// Voluntarily gave up the CPU while remaining runnable.
     Yielded,
-    /// Remained runnable, but the recording gives no more specific reason.
+    /// Remained runnable, but the trace gives no more specific reason.
     RunnableOther,
 }
 

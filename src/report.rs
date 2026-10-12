@@ -4,8 +4,8 @@ use rustc_demangle::try_demangle;
 
 use crate::event::WakeReason;
 use crate::graph::{GraphBuilder, RunEnd, StateKind, format_duration};
-use crate::inventory::{Inventory, ProcessSummary};
 use crate::reader::SymbolRequest;
+use crate::trace_index::{ProcessSummary, TraceIndex};
 
 mod cpu;
 mod latency;
@@ -51,7 +51,7 @@ pub struct PreparedReport {
     latency_only: bool,
 }
 
-pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limit: usize) {
+pub fn print_processes(trace_index: &TraceIndex, processes: &[ProcessSummary], limit: usize) {
     println!("{}", color("Top processes by reconstructed CPU work", BOLD));
     println!(
         "  {:>7}  {:>12}  {:>8}  {:>7}  name",
@@ -69,13 +69,13 @@ pub fn print_processes(inventory: &Inventory, processes: &[ProcessSummary], limi
     }
     println!(
         "Trace window: {} ({} raw events)",
-        format_duration(inventory.duration_ns()),
-        inventory.raw_events
+        format_duration(trace_index.duration_ns()),
+        trace_index.raw_events
     );
 }
 
 pub fn print_analysis(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     prepared: &PreparedReport,
     symbol_requests: &[SymbolRequest],
@@ -91,7 +91,7 @@ pub fn print_analysis(
     println!(
         "{} {heading} — {} trace",
         color("PERFEYE", BOLD),
-        format_duration(inventory.duration_ns())
+        format_duration(trace_index.duration_ns())
     );
     if !prepared.latency_only {
         let (expected_user, user_stacks, kernel_only_stacks) = graph
@@ -119,30 +119,30 @@ pub fn print_analysis(
             );
         }
     }
-    if inventory.loss_markers > 0
-        || inventory.timestamp_regressions > 0
-        || inventory.switch_continuity_mismatches > 0
-        || inventory.dispatch_target_mismatches > 0
-        || inventory.stack_errors > 0
+    if trace_index.loss_markers > 0
+        || trace_index.timestamp_regressions > 0
+        || trace_index.switch_continuity_mismatches > 0
+        || trace_index.dispatch_target_mismatches > 0
+        || trace_index.stack_errors > 0
     {
         println!(
             "{} capture anomalies: loss {}, timestamp regressions {}, CPU continuity {}, dispatch {}, stack errors {}",
             color("WARNING:", WARNING),
-            inventory.loss_markers,
-            inventory.timestamp_regressions,
-            inventory.switch_continuity_mismatches,
-            inventory.dispatch_target_mismatches,
-            inventory.stack_errors,
+            trace_index.loss_markers,
+            trace_index.timestamp_regressions,
+            trace_index.switch_continuity_mismatches,
+            trace_index.dispatch_target_mismatches,
+            trace_index.stack_errors,
         );
     }
     println!();
 
     if cpu_first {
-        print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+        print_target_cpu_usage(trace_index, graph, &prepared.cpu, symbol_requests, symbols);
     } else {
-        print_latency_diagnoses(inventory, graph, prepared, symbol_requests, symbols);
+        print_latency_diagnoses(trace_index, graph, prepared, symbol_requests, symbols);
         if !prepared.latency_only {
-            print_target_cpu_usage(inventory, graph, &prepared.cpu, symbol_requests, symbols);
+            print_target_cpu_usage(trace_index, graph, &prepared.cpu, symbol_requests, symbols);
         }
     }
 }

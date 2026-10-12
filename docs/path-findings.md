@@ -7,12 +7,12 @@ thread states and wake links. Separate calls can use the same worker.
 A **raw stack** is the captured sequence of instruction addresses, before
 function-name lookup.
 
-## 1. Read the recording and identify workers
+## 1. Read the trace and identify workers
 
-Build an inventory of thread identities, CPU intervals, blocking stacks, and
+Build a `TraceIndex` of thread identities, CPU intervals, blocking stacks, and
 wakes. Internal thread IDs distinguish recorded lifetimes; native TIDs are kept
 for display. Full raw stacks identify recurring waits and demonstrated worker
-receive loops. Worker discovery is cached once per recording and shared by all
+receive loops. Worker discovery is cached once per trace and shared by all
 target graphs. See [worker boundaries](worker-boundaries.md) for its rules.
 
 ## 2. Build each target graph in timestamp order
@@ -85,7 +85,7 @@ Outer calls without a reply can have a **fallback** boundary: the last target
 activity before all target threads carrying that call are blocked. A subsequent
 independent activation from the same caller, or target-process exit, confirms
 that stopping point. A linked dependency returning to the target can move the
-stopping point later. Ending the recording alone does not confirm completion.
+stopping point later. Ending the trace alone does not confirm completion.
 
 ## 6. Reconstruct the saved sequence
 
@@ -95,7 +95,7 @@ dependencies outside the target, not just one preceding thread. Partial
 intervals are clipped at the saved wake timestamps.
 
 Path time is the sum of selected RUN, READY, and WAIT portions. It is not the sum
-of all concurrently executing branches. CPU inventory is separate: each recorded
+of all concurrently executing branches. CPU accounting is separate: each recorded
 CPU interval is counted once, irrespective of how many paths contain it.
 
 ## 7. Group repeated calls and rank them

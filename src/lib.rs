@@ -1,6 +1,7 @@
 //! Scheduler trace reading and performance analysis.
 //!
 //! [`Trace::open`] reads thread metadata, CPU intervals, and wakes.
+//! [`Trace::index`] provides these measurements through [`trace_index::TraceIndex`].
 //! [`Trace::analyze_target`] reconstructs linked activity for a chosen process.
 //! [`findings`] groups completed paths and measures CPU usage. READY is time
 //! a thread could run but had to wait for a CPU; its competition evidence is optional.
@@ -9,7 +10,7 @@
 //!
 //! # Analyze one process
 //!
-//! Supply a PID from the recording. This example's application prints the results;
+//! Supply a PID from the trace. This example's application prints the results;
 //! the library calls themselves do not. CPU totals describe the process, while
 //! latency groups describe linked calls and may include work in other processes.
 //!
@@ -37,9 +38,9 @@ pub mod analyze;
 pub mod event;
 pub mod findings;
 pub mod graph;
-pub mod inventory;
 mod platform;
 pub mod reader;
+pub mod trace_index;
 mod workers;
 
 pub use analyze::{AnalysisSummary, TargetAnalysis, Trace};

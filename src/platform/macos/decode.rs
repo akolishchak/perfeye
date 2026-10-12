@@ -224,7 +224,7 @@ impl<T: Copy + Eq> Decoder<T> {
 mod tests {
     use super::*;
     use crate::graph::{GraphBuilder, StateKind};
-    use crate::inventory::{Inventory, ThreadInfo};
+    use crate::trace_index::{ThreadInfo, TraceIndex};
     use std::ops::{Deref, DerefMut};
 
     struct Replay<C: EventConsumer> {
@@ -270,7 +270,7 @@ mod tests {
         raw.args[1] = incoming;
         raw
     }
-    fn inventory_switch(time: u64, outgoing: u64, incoming: u64, pid: i32) -> RawRecord {
+    fn trace_index_switch(time: u64, outgoing: u64, incoming: u64, pid: i32) -> RawRecord {
         let mut raw = switch(time, outgoing, incoming);
         raw.process_id = pid;
         raw.process_name = format!("p{pid}");
@@ -414,7 +414,7 @@ mod tests {
                     },
                 )]);
                 let mut graph = Replay::new(GraphBuilder::new(1, "target".into(), &threads));
-                let mut inventory = Replay::new(Inventory::default());
+                let mut trace_index = Replay::new(TraceIndex::default());
                 let sample_end = |time, requested| {
                     let mut e = event(time, 10, PERF_SAMPLE | DBG_FUNC_END, 0xc);
                     e.args[1] = if requested { SAMPLE_META_UPEND } else { 0 };
@@ -457,7 +457,7 @@ mod tests {
                         e
                     }),
                 ) {
-                    inventory.event(e.clone()).unwrap();
+                    trace_index.event(e.clone()).unwrap();
                     graph.event(e).unwrap();
                 }
                 let runs: Vec<_> = graph.complete_nodes(StateKind::Run).collect();
@@ -468,7 +468,7 @@ mod tests {
                         .all(|run| run.user_stack_timing == Some(StackTiming::Deferred))
                 );
                 assert!(
-                    inventory
+                    trace_index
                         .run_slices
                         .iter()
                         .filter(|slice| slice.thread_id == 10)
@@ -485,7 +485,7 @@ mod tests {
                 assert_eq!(runs[0].duration_ns(), Some(5));
                 assert_eq!(runs[1].duration_ns(), Some(2));
                 assert_eq!(
-                    inventory.run_slices[0].end_ns - inventory.run_slices[0].start_ns,
+                    trace_index.run_slices[0].end_ns - trace_index.run_slices[0].start_ns,
                     5
                 );
             }
@@ -494,48 +494,56 @@ mod tests {
 
     #[test]
     fn attaches_user_stack_to_the_completed_machine_wide_slice() {
-        let mut inventory = Replay::new(Inventory::default());
-        inventory.event(inventory_switch(10, 20, 10, 2)).unwrap();
-        inventory.event(inventory_switch(20, 10, 20, 1)).unwrap();
+        let mut trace_index = Replay::new(TraceIndex::default());
+        trace_index
+            .event(trace_index_switch(10, 20, 10, 2))
+            .unwrap();
+        trace_index
+            .event(trace_index_switch(20, 10, 20, 1))
+            .unwrap();
 
-        let mut header = inventory_switch(21, 10, 10, 1);
+        let mut header = trace_index_switch(21, 10, 10, 1);
         header.debug_id = PERF_STK_UHDR;
         header.args = [0, 2, 0, 0];
-        inventory.event(header).unwrap();
+        trace_index.event(header).unwrap();
 
-        let mut data = inventory_switch(22, 10, 10, 1);
+        let mut data = trace_index_switch(22, 10, 10, 1);
         data.debug_id = PERF_STK_UDATA;
         data.args = [0xaaaa, 0xbbbb, 0, 0];
-        inventory.event(data).unwrap();
+        trace_index.event(data).unwrap();
 
-        assert_eq!(inventory.run_slices[0].user_stack, [0xaaaa, 0xbbbb]);
+        assert_eq!(trace_index.run_slices[0].user_stack, [0xaaaa, 0xbbbb]);
     }
 
     #[test]
     fn wake_stack_is_not_attached_to_a_run_slice() {
-        let mut inventory = Replay::new(Inventory::default());
-        inventory.event(inventory_switch(10, 20, 10, 2)).unwrap();
-        let mut wake = inventory_switch(15, 10, 30, 1);
+        let mut trace_index = Replay::new(TraceIndex::default());
+        trace_index
+            .event(trace_index_switch(10, 20, 10, 2))
+            .unwrap();
+        let mut wake = trace_index_switch(15, 10, 30, 1);
         wake.debug_id = MACH_MKRUNNABLE;
-        inventory.event(wake).unwrap();
-        let mut header = inventory_switch(16, 10, 0, 1);
+        trace_index.event(wake).unwrap();
+        let mut header = trace_index_switch(16, 10, 0, 1);
         header.debug_id = PERF_STK_UHDR;
         header.args[1] = 1;
-        inventory.event(header).unwrap();
-        let mut data = inventory_switch(17, 10, 0, 1);
+        trace_index.event(header).unwrap();
+        let mut data = trace_index_switch(17, 10, 0, 1);
         data.debug_id = PERF_STK_UDATA;
         data.args[0] = 0xaaaa;
-        inventory.event(data).unwrap();
-        inventory.event(inventory_switch(20, 10, 20, 1)).unwrap();
-        let mut header = inventory_switch(21, 10, 0, 1);
+        trace_index.event(data).unwrap();
+        trace_index
+            .event(trace_index_switch(20, 10, 20, 1))
+            .unwrap();
+        let mut header = trace_index_switch(21, 10, 0, 1);
         header.debug_id = PERF_STK_UHDR;
         header.args[1] = 1;
-        inventory.event(header).unwrap();
-        let mut data = inventory_switch(22, 10, 0, 1);
+        trace_index.event(header).unwrap();
+        let mut data = trace_index_switch(22, 10, 0, 1);
         data.debug_id = PERF_STK_UDATA;
         data.args[0] = 0xbbbb;
-        inventory.event(data).unwrap();
+        trace_index.event(data).unwrap();
 
-        assert_eq!(inventory.run_slices[0].user_stack, [0xbbbb]);
+        assert_eq!(trace_index.run_slices[0].user_stack, [0xbbbb]);
     }
 }

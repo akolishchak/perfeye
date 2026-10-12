@@ -1,19 +1,19 @@
-//! Trace inventory and analysis for an explicitly chosen target.
+//! Trace preparation and analysis for an explicitly chosen target.
 
 use crate::event::{
     Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
 };
 use crate::graph::GraphBuilder;
-use crate::inventory::{Inventory, ProcessSummary, StackTarget};
 use crate::reader::{self, PreparedTrace};
+use crate::trace_index::{ProcessSummary, StackTarget, TraceIndex};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// A recording whose events and metadata can be reused to analyze several processes.
+/// A trace whose events and metadata can be reused to analyze several processes.
 pub struct Trace {
     prepared: PreparedTrace,
-    inventory: Inventory,
+    trace_index: TraceIndex,
     processes: Vec<ProcessSummary>,
     eligible: HashSet<i32>,
     recurring_waits: OnceLock<Arc<HashSet<(u64, u64)>>>,
@@ -51,33 +51,33 @@ pub struct TargetAnalysis {
 }
 
 impl Trace {
-    /// Read a recording, starting analysis `from_ns` nanoseconds after its first event.
-    /// Zero selects the whole recording. Returns an error for an unreadable trace
+    /// Read a trace, starting analysis `from_ns` nanoseconds after its first event.
+    /// Zero selects the whole trace. Returns an error for an unreadable trace
     /// or an offset at or beyond its end; no symbols are resolved.
     pub fn open(path: &Path, from_ns: u64) -> Result<Self, String> {
         if !path.is_file() {
             return Err(format!("trace file does not exist: {}", path.display()));
         }
-        // Build metadata and match stack captures across the full recording first.
+        // Build metadata and match stack captures across the full trace first.
         // Clipping earlier could lose context needed by events inside the window.
         let mut discovery = Discovery::new(from_ns);
         let prepared = reader::prepare_trace(path, &mut discovery)?;
         let start_ns = if from_ns == 0 {
             0
         } else {
-            if from_ns >= discovery.inventory.duration_ns() {
+            if from_ns >= discovery.trace_index.duration_ns() {
                 return Err("--from is at or beyond the end of this trace".to_owned());
             }
-            let start = discovery.inventory.first_timestamp_ns.unwrap() + from_ns;
-            discovery.inventory.retain_from(start);
+            let start = discovery.trace_index.first_timestamp_ns.unwrap() + from_ns;
+            discovery.trace_index.retain_from(start);
             start
         };
         let eligible = discovery.eligible_processes();
-        let inventory = discovery.inventory;
-        let processes = inventory.process_summaries();
+        let trace_index = discovery.trace_index;
+        let processes = trace_index.process_summaries();
         Ok(Self {
             prepared,
-            inventory,
+            trace_index,
             processes,
             eligible,
             recurring_waits: OnceLock::new(),
@@ -87,11 +87,11 @@ impl Trace {
     }
 
     /// Recorded CPU slices, wakes, metadata, and integrity counters for the window.
-    pub fn inventory(&self) -> &Inventory {
-        &self.inventory
+    pub fn index(&self) -> &TraceIndex {
+        &self.trace_index
     }
 
-    /// Reusable full recording for event replay or explicit symbol resolution.
+    /// Reusable full trace for event replay or explicit symbol resolution.
     pub fn prepared_trace(&self) -> &PreparedTrace {
         &self.prepared
     }
@@ -116,18 +116,18 @@ impl Trace {
             .iter()
             .find(|process| process.process_id == pid)
             .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"))?;
-        // Worker boundaries depend on the recording, not the chosen target.
+        // Worker boundaries depend on the trace, not the chosen target.
         // Discover them once and share them across target replays.
         let recurring_waits = self
             .recurring_waits
-            .get_or_init(|| Arc::new(self.inventory.recurring_waits()));
+            .get_or_init(|| Arc::new(self.trace_index.recurring_waits()));
         let workers = self
             .workers
-            .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.inventory)));
+            .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.trace_index)));
         let mut graph = GraphBuilder::new(
             target.process_id,
             target.process_name.clone(),
-            &self.inventory.threads,
+            &self.trace_index.threads,
         )
         .with_recurring_waits(Arc::clone(recurring_waits))
         .with_workers(Arc::clone(workers));
@@ -181,11 +181,11 @@ impl Trace {
 
 #[derive(Default)]
 struct Discovery {
-    inventory: Inventory,
+    trace_index: TraceIndex,
     from_ns: u64,
     first_ns: Option<u64>,
     // Earliest qualifying wake per thread pair; process identities are checked
-    // after discovery, when metadata from the entire recording is available.
+    // after discovery, when metadata from the entire trace is available.
     external_wakes: HashMap<(u64, u64), u64>,
 }
 
@@ -199,15 +199,15 @@ impl Discovery {
 
     fn eligible_processes(&self) -> HashSet<i32> {
         let user_processes: HashSet<_> = self
-            .inventory
+            .trace_index
             .run_slices
             .iter()
             .filter(|slice| !slice.user_stack.is_empty())
-            .filter_map(|slice| self.inventory.threads.get(&slice.thread_id))
+            .filter_map(|slice| self.trace_index.threads.get(&slice.thread_id))
             .map(|thread| thread.process_id)
             .collect();
         let last_run: HashMap<_, _> =
-            self.inventory
+            self.trace_index
                 .run_slices
                 .iter()
                 .fold(HashMap::new(), |mut runs, slice| {
@@ -219,8 +219,8 @@ impl Discovery {
         self.external_wakes
             .iter()
             .filter_map(|(&(waker_tid, wakee_tid), &at_ns)| {
-                let waker = self.inventory.threads.get(&waker_tid)?;
-                let wakee = self.inventory.threads.get(&wakee_tid)?;
+                let waker = self.trace_index.threads.get(&waker_tid)?;
+                let wakee = self.trace_index.threads.get(&wakee_tid)?;
                 (waker.process_id > 0
                     && wakee.process_id > 0
                     && waker.process_id != wakee.process_id
@@ -256,7 +256,7 @@ impl EventConsumer for Discovery {
                 .entry((waker, wakee))
                 .or_insert(event.timestamp_ns);
         }
-        self.inventory.event(event)
+        self.trace_index.event(event)
     }
 
     fn stack(
@@ -266,10 +266,10 @@ impl EventConsumer for Discovery {
         frames: Vec<u64>,
         timing: StackTiming,
     ) {
-        self.inventory.stack(targets, kind, frames, timing);
+        self.trace_index.stack(targets, kind, frames, timing);
     }
 
     fn stack_status(&mut self, thread_id: u64, targets: &[Self::StackTarget], status: StackStatus) {
-        self.inventory.stack_status(thread_id, targets, status);
+        self.trace_index.stack_status(thread_id, targets, status);
     }
 }

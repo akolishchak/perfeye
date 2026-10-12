@@ -49,13 +49,13 @@ pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Ve
 }
 
 pub(super) fn print_target_cpu_usage(
-    inventory: &Inventory,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     report: &CpuReport,
     symbol_requests: &[SymbolRequest],
     symbols: &[Option<String>],
 ) {
-    let trace_ns = inventory.duration_ns();
+    let trace_ns = trace_index.duration_ns();
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
     let total_cpu_ns = report.total_ns;
     let average_cores = if trace_ns == 0 {
@@ -90,7 +90,7 @@ pub(super) fn print_target_cpu_usage(
             "  {} {} — {} total CPU",
             color(format_args!("#{:<2}", rank + 1), BOLD),
             color(
-                thread_label(inventory, graph, thread.process_id, thread.thread_id),
+                thread_label(trace_index, graph, thread.process_id, thread.thread_id),
                 THREAD,
             ),
             color(format_duration(thread.cpu_ns), CPU),
