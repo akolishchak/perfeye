@@ -9,8 +9,12 @@ categories = ["development-tools::profiling"]
 include = [
     "Cargo.toml",
     "README.md",
+    "CORE.md",
     "build.rs",
     "docs/*.md",
+    "scripts/capture.sh",
+    "scripts/capture.ps1",
+    "scripts/platform/windows.wprp",
     "src/**/*.rs",
     "src/bin/lab/mach_ipc.c",
     "src/platform/macos/ktrace.c",

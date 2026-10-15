@@ -1,8 +1,21 @@
 # macOS reader
 
 Perfeye reads `.atrc` traces on macOS through Apple's `ktrace` framework.
-Build requirements and capture commands are in
-[the README](../README.md#build-capture-and-run).
+Building requires Apple's developer tools and the `ktrace` framework.
+
+## Capture
+
+From the repository root, capture a 10-second system-wide trace while
+reproducing the activity, then analyze it:
+
+```sh
+./scripts/capture.sh trace.atrc 10
+cargo run --release --bin perfeye -- analyze trace.atrc
+```
+
+The script requests sudo, captures switches and wakes with their stacks, and
+refuses existing output files. See [Reading the report](../README.md#reading-the-report)
+for the output fields.
 
 ## Reading passes
 

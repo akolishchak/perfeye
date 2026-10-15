@@ -14,6 +14,16 @@ with `Get-Command wpr.exe`. Building on Windows requires Rust's
 `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools with the
 Windows SDK.
 
+To capture a 10-second window while reproducing the activity, then analyze it:
+
+```powershell
+.\scripts\capture.ps1 .\trace.etl 10
+cargo run --release --bin perfeye -- analyze .\trace.etl
+```
+
+The script uses its own WPR session and refuses existing output files. For
+manual control of when capture starts and stops:
+
 ```powershell
 cargo build --release --bin perfeye
 wpr.exe -start ".\scripts\platform\windows.wprp!Perfeye" -filemode -instancename perfeye-manual
@@ -124,7 +134,7 @@ layouts, thread ownership, and per-CPU switch continuity. Compressed buffers,
 stack-key records, and unsupported scheduler layouts are rejected. No loss and
 consistent switches do not guarantee complete stacks or identify application
 requests. See [the path rules](path-findings.md) for call boundaries and
-[the README](../README.md#8-build-ordered-contributions-and-explain-their-time)
+[the README](../README.md#reading-the-report)
 for report contributions and their interpretation.
 
 `--from SECONDS` can exclude initialization when a boundary is known. It clips

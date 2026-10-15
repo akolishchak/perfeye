@@ -13,8 +13,16 @@ Python and libtraceevent are not runtime dependencies.
 
 ## Record an application
 
-From the repository root, build the analyzer and capture a short system-wide
-window while reproducing the activity:
+From the repository root, capture a 10-second system-wide trace while
+reproducing the activity:
+
+```sh
+./scripts/capture.sh trace.data 10
+cargo run --release --bin perfeye -- analyze trace.data
+```
+
+The script saves kernel symbols alongside the trace and refuses existing output
+filenames. To capture directly with `perf` instead:
 
 ```sh
 cargo build --release --bin perfeye
@@ -54,12 +62,12 @@ sudo cat /proc/kallsyms > trace.data.kallsyms
 chmod 600 trace.data.kallsyms
 ```
 
-This companion file is optional and the lab launcher saves it automatically.
+This companion file is optional; the capture script and lab launcher save it automatically.
 Zero/hidden addresses cannot resolve frames. Kernel names also support decoding
 of the specific preemption and socket-notification cases below. User function
 lookup through `addr2line` remains lazy: only selected report addresses are sent
-to it. See [the README](../README.md#library-and-implementation) for explicit
-library lookup.
+to it. See [the README](../README.md#code-quick-start) for explicit symbol lookup
+in code.
 
 Missing files, build-ID mismatches, incomplete unwind information, the stack
 snapshot limit, and unavailable debug data can reduce stack coverage even with
