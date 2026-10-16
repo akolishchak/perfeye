@@ -24,3 +24,15 @@ to build `TraceIndex`. The current reader retains only the trace's
 path, not converted events. For each target graph, it reopens the trace and
 converts its records again; the TraceIndex and worker information are shared,
 not rebuilt.
+
+## Scheduler checks
+
+Context switches identify the outgoing and incoming threads. The TraceIndex
+checks that each outgoing thread matches the one previously started on that
+CPU; a mismatch can indicate a missing or incorrect event. A switch naming the
+same thread on both sides leaves its execution interval open. Intervals without
+a captured start receive no measured duration.
+
+macOS also emits `MACH_DISPATCH` after a context switch. Perfeye checks its
+thread against the incoming thread from the preceding switch. Linux and Windows
+readers do not supply this additional confirmation.

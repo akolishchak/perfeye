@@ -92,6 +92,20 @@ Automatic latency details follow the same p95 thread sequence shown in the
 summary. Their average times can differ from its p95 values. Printed sums may
 also differ slightly because of rounding.
 
+<details>
+<summary>Exact percentile and explicit-detail selection rules</summary>
+
+With `n` durations sorted in ascending order, p95 selects zero-based index
+`ceil(0.95 × (n − 1))`. The median averages the middle pair for an even count.
+
+Explicit process details include completed calls and fallbacks. They select
+groups with the greatest total time, then greatest p95, then greatest worst
+occurrence, up to `--top`. Duplicate choices count once; remaining places are
+filled by decreasing total time. Each group uses its most frequent thread
+sequence and notes alternatives, showing that sequence's occurrence count.
+
+</details>
+
 ### Follow the thread steps
 
 A **step** contains consecutive activity on one thread. Returning to that
@@ -105,7 +119,7 @@ so a wake from B to A remains visible as `B → A`.
 
 A completion line marks the reply to the caller. Explicit process reports can
 also include **fallbacks**, ending at the target's last followed activity
-without a confirmed reply. [CORE.md](CORE.md#5-save-completions-and-fallback-boundaries)
+without a confirmed reply. [CORE.md](CORE.md#4-determine-replies-delegated-completion-and-fallback-ends)
 explains how those boundaries are established.
 
 ### Find the largest contributions
@@ -336,7 +350,7 @@ criteria:
 For latency analysis, perfeye considers processes with a positive PID that
 received a wake from another process and then ran with a captured user stack.
 It also analyzes the leading CPU consumers independently. Completed calls are
-grouped using the [core grouping rules](CORE.md#6-group-repeated-calls-and-select-findings).
+grouped using the [core grouping rules](CORE.md#5-group-repeated-calls-and-rank-their-total-time).
 CPU processes are ranked by all their measured execution.
 
 With `--targets N`, show up to N latency groups followed by up to N CPU processes
