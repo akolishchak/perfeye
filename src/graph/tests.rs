@@ -639,7 +639,29 @@ fn completing_a_nested_call_preserves_its_enclosing_request() {
         switch_with_reason(12, 20, 10, RunEnd::Blocked),
         wake(15, 10, 30),
         switch_with_reason(16, 10, 30, RunEnd::Blocked),
-        wake(20, 30, 10),
+    ] {
+        graph.event(event).unwrap();
+    }
+    // At 20, the enclosing call can follow thread 10's wait or thread 30's
+    // work. Both cover 10 ns since its start; the wake should select thread 30.
+    let waiting = graph.candidates(graph.active_by_thread[&10], 20);
+    let waking = graph.candidates(graph.active_by_thread[&30], 20);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waking.len(), 2); // Enclosing and nested calls stay separate.
+    let enclosing = waking
+        .iter()
+        .find(|path| path.root == waiting[0].root)
+        .unwrap();
+    assert_eq!(waiting[0].score_ns, 10);
+    assert_eq!(enclosing.score_ns, waiting[0].score_ns);
+
+    graph.event(wake(20, 30, 10)).unwrap();
+    let resumed = &graph.nodes[graph.active_by_thread[&10]];
+    assert_eq!(resumed.paths.len(), 1);
+    let predecessor = resumed.paths[0].predecessor.as_ref().unwrap();
+    assert_eq!(graph.nodes[predecessor.node].thread_id, 30);
+    assert_eq!(resumed.paths[0].score_before_ns, 10);
+    for event in [
         switch_with_reason(21, 30, 10, RunEnd::Blocked),
         wake(30, 10, 20),
     ] {
@@ -647,6 +669,7 @@ fn completing_a_nested_call_preserves_its_enclosing_request() {
     }
     let outer = graph.round_trips.first().unwrap();
     assert_eq!((outer.start_ns, outer.response_wake_ns), (10, 30));
+    assert_eq!(graph.critical_path_ns(outer), Some(20));
     assert_eq!(
         graph.round_trip_route(outer),
         [(2, 20), (1, 10), (3, 30), (1, 10), (2, 20)]

@@ -3,8 +3,8 @@
 //! RUN means executing, READY means able to run but waiting for CPU time, and
 //! WAIT means unable to run until woken. Times use the trace's clock in
 //! nanoseconds; thread IDs identify lifetimes rather than reusable OS IDs.
-//! A critical path is the linked sequence with the greatest accumulated state time
-//! for a request. Separate requests retain separate histories when they share a thread.
+//! A critical path follows recorded wakes through a request's thread states.
+//! Separate requests retain separate histories when they share a thread.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
@@ -93,7 +93,7 @@ struct Predecessor {
 
 #[derive(Clone, Debug)]
 struct PathInfo {
-    // Longest path for this request up to the start of the containing node.
+    // Accumulated state time up to the start of the containing node.
     score_before_ns: u64,
     // Index in GraphBuilder::roots, identifying the request's original activation.
     root: usize,
@@ -729,27 +729,22 @@ impl GraphBuilder {
 
     fn choose_candidates(
         &mut self,
-        mut left: Vec<Candidate>,
-        right: Vec<Candidate>,
+        mut waiting: Vec<Candidate>,
+        waking: Vec<Candidate>,
     ) -> Vec<Candidate> {
-        if left.len() + right.len() <= 1 {
-            left.extend(right);
-            return left;
+        if waiting.len() + waking.len() <= 1 {
+            waiting.extend(waking);
+            return waiting;
         }
         let mut by_root: HashMap<(usize, bool), Candidate> = HashMap::new();
-        // Only competing branches of the same request can replace each other.
-        // Keep distinct requests, and keep linked and unlinked histories separate
-        // when call tracking needs that distinction.
-        for candidate in left.into_iter().chain(right) {
-            match by_root.entry((candidate.root, self.track_calls && candidate.linked)) {
-                Entry::Vacant(entry) => {
-                    entry.insert(candidate);
-                }
-                Entry::Occupied(mut entry) if candidate.score_ns >= entry.get().score_ns => {
-                    entry.insert(candidate);
-                }
-                Entry::Occupied(_) => {}
-            }
+        // Both histories cover the same request start through this wake. Insert
+        // the waking thread last so its work explains the recipient's wait.
+        // Separate requests and linked/unlinked histories keep their own entries.
+        for candidate in waiting.into_iter().chain(waking) {
+            by_root.insert(
+                (candidate.root, self.track_calls && candidate.linked),
+                candidate,
+            );
         }
         if by_root.len() > 1 {
             // Different requests may use the same worker. Their recorded
@@ -1509,7 +1504,7 @@ impl GraphBuilder {
                 .count()
     }
 
-    /// Reconstruct this graph's longest saved sequence for `trip`, in forward order.
+    /// Reconstruct this graph's saved sequence for `trip`, in forward order.
     /// Each segment ends where its request continued; no saved sequence yields an empty vector.
     pub fn critical_path(&self, trip: &RoundTrip) -> Vec<PathSegment> {
         self.path_to(trip.terminal.as_ref())
@@ -1533,7 +1528,7 @@ impl GraphBuilder {
         route
     }
 
-    /// Reconstruct this graph's longest saved fallback sequence, in forward order.
+    /// Reconstruct this graph's saved fallback sequence, in forward order.
     pub fn fallback_critical_path(&self, burst: &FallbackBurst) -> Vec<PathSegment> {
         self.path_to(burst.terminal.as_ref())
     }
