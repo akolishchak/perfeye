@@ -1,53 +1,29 @@
 ## How perfeye works
 
-Perfeye measures CPU usage and follows work between threads using scheduler
-events. A **wake** makes a blocked thread able to run, although it may still
-wait for a CPU.
+Perfeye measures how threads spend time on the CPU, waiting for a CPU, and
+blocked. Scheduler events provide those intervals. Perfeye then uses wakes
+and captured stacks to reconstruct the work that connects them.
 
-A **call** is the work perfeye tracks from a selected starting wake. The thread
-causing that wake is the call's **caller**. A **reply** is a wake back to that
-caller from a thread followed as part of the call. Perfeye uses replies to
-determine when the call finishes; work without a confirmed reply can have a
-**fallback** end.
+A **wake** makes a blocked thread able to run. A **call** is the work perfeye
+follows from a selected starting wake; the thread causing that wake is its
+**caller**. The work can spread across threads and processes. A **path** is one
+ordered sequence of thread states and wakes through that work.
 
-A call can involve several threads and processes. A **worker** handles work
-started by other threads and may pass some of it to another worker. Perfeye
-separates successive calls while following work passed between workers. These
-calls describe recorded scheduling activity; their boundaries can differ from
-application operations.
+Call boundaries are inferred from scheduling activity and can differ from
+the boundaries of application operations.
+The following sections explain the evidence used and the choices made when
+that evidence is incomplete.
 
 ### 1. Measure execution and reconstruct thread states
 
-The reader converts each platform's trace events into a common format. Its first
-pass builds a **TraceIndex** containing thread identities, CPU execution
-intervals, wakes, stacks, CPU idle intervals, and trace errors. User and kernel
-stacks remain distinct. Reused OS thread IDs receive separate internal
-identities; reports retain the original IDs.
-
+The reader converts each supported trace format into common scheduler events.
 Context switches show when a thread starts and stops running on a CPU. If B
 starts at 10 ms and stops at 14 ms, B used that CPU for 4 ms. Perfeye counts
 each complete execution interval once toward thread and process CPU totals,
-including work outside the calls it finds. Missing interval starts have no
-measured duration. Lost or inconsistent events are reported and limit which
-paths can be reconstructed.
+including work outside the calls it finds. An interval without a recorded
+start has no measured duration.
 
-Perfeye builds a graph for each analyzed process, called the **target**. Each
-graph reads the trace events again, using the TraceIndex and the worker
-boundaries described in section 3. The index and worker analysis are computed
-once and reused by all target graphs.
-
-```mermaid
-flowchart TB
-    T["Trace events and stacks"] --> I["TraceIndex"]
-    I --> W["Identify worker boundaries"]
-    T -->|events read again| G["Graph for each target"]
-    I --> G
-    W --> G
-    I --> C["Measured CPU totals"]
-    G --> L["Calls and their CPU, READY, WAIT time"]
-```
-
-The graph divides each thread's time into three states:
+Switches and wakes divide each thread's time into three states:
 
 | State | Starts | Ends | Time measured |
 | --- | --- | --- | --- |
@@ -55,211 +31,290 @@ The graph divides each thread's time into three states:
 | READY | Wake, or thread leaves the CPU while still able to run | CPU starts running it | Waiting for CPU time. |
 | WAIT | Thread stops running because it is blocked | Wake, or CPU starts running it | Blocked time. |
 
-Consecutive states of one thread are connected. A recorded wake also connects
-the **waking thread**, which causes the wake, to the **woken thread** entering
-READY. A **path** is one ordered sequence of thread states and wakes followed
-for a call. One call can have several paths when its work branches between
-threads. The graph starts with all target threads and adds threads in other
-processes as wakes connect them to calls being followed.
+Consecutive states describe one thread's activity. A wake connects the
+**waking thread**, which causes the wake, to the **woken thread** entering
+READY. These connections allow a path to follow work between threads.
 
-Interrupt handling can wake a thread, for example when a timer expires or I/O
-completes. Perfeye keeps the timing and kernel stack, but leaves the interrupted
-user thread out of that wake connection. Switching the CPU between two threads
-alone establishes no wake connection. If a blocked thread runs without a
-recorded wake, its WAIT duration is retained with no known waking thread. Work
-arriving while a thread is already RUN or READY may have no new wake transition
-to follow.
+Some wakes occur in interrupt handling, for example when a timer expires or
+I/O completes. The thread interrupted on that CPU may have been doing unrelated
+work. Perfeye retains the wake's timing and kernel stack while leaving that
+thread out of the connection. A CPU switch alone supplies no wake connection.
+If a blocked thread runs without a recorded wake, its WAIT duration is retained
+with no identified waking thread. Work arriving at a thread already RUN or
+READY may have no wake transition to follow.
+
+The first pass builds a **TraceIndex** containing thread identities, execution
+intervals, wakes, stacks, CPU idle intervals, and trace errors. User and kernel
+stacks remain distinct. Reused OS thread IDs receive separate internal
+identities; reports retain the original IDs. Lost or inconsistent events are
+reported and limit which paths can be reconstructed.
+
+Each analyzed process is a **target**. Its graph starts with the target's
+threads and follows calls into other processes. A path can therefore include
+substantial time outside the target. Each graph reads the events again and
+uses the TraceIndex, reply checks, and worker information computed once for
+the trace:
+
+```mermaid
+flowchart TB
+    T["Trace events and stacks"] --> I["TraceIndex"]
+    I --> W["Identify replies and worker boundaries"]
+    T -->|events read again| G["Graph for each target"]
+    I --> G
+    W --> G
+    I --> C["Measured CPU totals"]
+    G --> L["Calls and their CPU, READY, WAIT time"]
+```
 
 ### 2. Start calls and follow their wake links
 
-A wake into the target from another process can start an **outer call**. When
-the target wakes a thread in another process, that can start a **nested call**.
-A wake recognized as starting new work on a worker can also start a call,
-including within one process. Each call identifies its caller, first woken
-thread, and starting timestamp. The caller remains the same throughout the
-call; the waking thread can differ at each subsequent wake. Replies are assigned
-to the calls they answer. Wakes caused by thread exit do not start new calls.
+The starting wake gives a call a caller, a first woken thread, and a start
+time. Subsequent wakes can carry the work to more threads. The caller remains
+fixed throughout the call; the thread causing each subsequent wake can change.
 
-Each new call is tracked separately from unfinished calls involving the waking
-or woken thread. Several calls can therefore pass through the same thread,
-including overlapping calls from the same caller.
+The target determines which starting wakes the graph considers:
 
-Within a call, a thread can wake another and keep running itself. This creates
-branches. When branches of the same call meet at a wake, perfeye keeps the path
-with the greatest accumulated CPU + READY + WAIT; on a tie, it keeps the waking
-thread's path. Their times can overlap, so adding them would double-count part
-of the call.
+- Another process waking the target can start an **outer call**.
+- The target waking another process can start a **nested call**.
+- A wake identified as starting a new worker job can start a call, including
+  within one process. Section 3 explains how jobs are identified.
 
-A path following a wake includes the waking thread's execution only up to that
-wake. For example, if T runs from 1 to 4 ms and wakes S at 3 ms, the path through
-T → S includes T's execution from 1 to 3 ms. **Path time** is the sum of the
-CPU, READY, and WAIT intervals along the selected sequence. With no gaps in
-the captured events, a completed path's time equals the elapsed time from its
-starting wake to its reply.
+A thread can handle several calls during a trace. When a wake starts a new
+call, perfeye tracks it separately from unfinished calls involving the same
+threads. This also allows overlapping calls from the same caller.
+
+Within a call, B may wake C and later block. When C wakes B, perfeye can reach
+B through its wait or through C's activity. Both paths cover the same elapsed
+time from the call's start. Perfeye follows C's path to show the activity that
+ended B's wait. That time is counted once. Each call is handled separately.
+
+A path that leaves a running thread through a wake includes execution only up
+to that wake. For example, if T runs from 1 to 4 ms and wakes S at 3 ms, the
+path through T → S includes T's execution from 1 to 3 ms. **Path time** is the
+sum of the CPU, READY, and WAIT intervals along the selected sequence. With
+no gaps, a completed path's time equals the elapsed time from its starting
+wake to its reply.
+
+#### Distinguish replies from new calls
+
+A wake back to the caller can be a **reply** to work already being followed.
+Perfeye checks for replies before treating a wake as the start of new work.
+For a call being tracked, it looks for a wake back to its blocked caller along
+the call's wake links. Section 4 explains which reply ends the call. Wakes
+caused by thread exit do not start calls.
+
+Reply checks also run before graph construction. They help recognize replies
+even where a target graph has not tracked the original call. Starting at a
+wake that ends a wait, perfeye follows earlier wakes backward to see whether
+the waiting thread began the exchange. If it finds an outgoing wake from that
+thread with the same full stack as its blocking stack, it identifies the
+incoming wake as a reply. The graph uses this result to avoid starting a call
+in the reverse direction. Worker identification also uses it to distinguish
+waiting for a reply from waiting for new work.
+
+The [detailed reply checks](docs/worker-boundaries.md#identify-receive-waits)
+describe the backward search and its stopping conditions.
 
 ### 3. Recognize workers and separate their jobs
 
-A **job** is the work a worker handles after a wake identified as starting new
-work. One call can include jobs on several workers. A worker can block between
-jobs or during a job. Distinguishing these waits determines job boundaries and
-which blocked time belongs to the call.
+A **worker** handles work started by other threads. Each piece of work it
+handles is a **job**; one call can involve jobs on several workers.
 
-Perfeye learns where workers wait for new jobs from the TraceIndex, before
-building any target graph:
+Recognizing workers serves two purposes. It lets perfeye follow work passed
+to another worker through that worker's final reply, even if the caller was
+woken earlier. Recognizing when a worker finishes a request and returns to
+waiting for new work tells perfeye where that worker's contribution to the
+call ends. The example in section 4 shows a caller receiving an initial reply
+and then waiting for a worker's completion event.
 
-1. Find a thread blocking repeatedly at the same full stack, with at least
-   three frames.
-2. Between two such blocks, require another thread to wake the worker and the
-   worker to wake that thread back. Waking an earlier thread that passed work
-   along the chain also qualifies.
-3. Check whether the apparent worker was actually waiting for a reply to its
-   own call. If it called the other thread first, that exchange is treated as
-   replies. For an indirect reply, follow earlier wakes back to a call started
-   by the waiting thread. Compare the full stack at its starting wake with the
-   stack where it blocked. An exact match identifies that wait as a reply wait.
+#### Find where a worker waits for its next job
 
-All stacks that pass these checks are retained. The same full user stack can
-identify another worker in that process; kernel-stack matches apply only to
-the original thread. A particular wait identified as waiting for a reply is
-excluded even if its stack identifies a wait for new jobs elsewhere.
-The [worker checks](docs/worker-boundaries.md#identify-receive-waits) describe
-the backward search and its stopping conditions.
-
-Using these locations, perfeye follows jobs and the work they pass to other
-threads. A wake ending a wait for new jobs starts a job. Returning to that wait
-ends the worker's part of the call. If another worker is still handling work
-passed to it, that job continues. Its reply can reach the caller directly or
-through the first worker, restoring that worker's part of the call.
-
-Other waits during a job are treated as part of it when their captured stack
-has at least three frames and the same user/kernel kind as one of the worker's
-stacks for waiting for new jobs. This check uses the user stack when available,
-otherwise the kernel stack. Missing or short stacks can prevent recognition;
-ordinary call tracking still applies to unrecognized workers.
-
-#### Decide whether resumed work belongs to an earlier call
-
-After a thread blocks, its next wake might start a different call. Continuing
-the earlier call through that wake could include the new call's time. When a
-wake ends a wait, a path through that wait can be used to report a completed
-call if it passed the earlier checks and at least one condition holds:
-
-- The wait is inside the worker's current job.
-- The waking thread brings a path from the same call that passed these checks
-  at earlier waits.
-- The waking thread is unknown and the waiting thread has no repeated wait
-  at this full stack in the trace.
-
-The last rule allows continuation when the waking thread is unknown and no
-recurring wait suggests a boundary between calls. A path that fails a check
-remains stored but cannot later be used to report a completed call. Another
-path for the same call can still qualify. Perfeye keeps the two cases separately
-when choosing the longest path, preserving the qualifying path.
-
-### 4. Determine replies, delegated completion, and fallback ends
-
-To complete a call, perfeye looks for a reply to its caller. The reply must come
-from a thread connected to the call through recorded wakes. The caller must
-have blocked since starting the call and still be blocked when the reply
-arrives. Which reply ends the call depends on the work still pending.
-
-#### When work was passed to another thread
-
-The first woken thread may wake the caller before another worker finishes.
-If worker analysis identified a later reply from work passed to that worker,
-the later reply determines the call's end. The earlier wake leaves the call open.
-
-This captured PowerShell/Defender exchange shows why. Each arrow is a recorded
-wake:
+A worker commonly returns to the same waiting loop after handling a job.
+Repeated blocking at the same full stack suggests such a loop. Perfeye looks
+for a cycle: the thread blocks, another thread wakes it, it wakes that thread
+back, and it blocks at the same stack again. A reply to an earlier thread in
+the call's wake chain also qualifies.
 
 ```mermaid
 sequenceDiagram
-    participant P as PowerShell
-    participant D as Defender dispatcher
-    participant W as Defender worker
-    P->>D: Starts the call
-    D->>W: Passes work to the worker
-    D->>P: Early wake
-    Note over P: Blocks waiting for the worker's reply
-    W->>P: Reply ending the call
+    participant C as Caller
+    participant W as Worker
+    Note over W: Waiting for new work
+    C->>W: Wake
+    Note over W: Handles job 1
+    W->>C: Reply
+    Note over W: Waits for new work at the same full stack
+    C->>W: Wake
+    Note over W: Handles job 2
+```
+
+A caller repeatedly waiting for a service's replies can produce a similar
+cycle. Perfeye excludes waits identified as waiting for replies. It also checks
+who woke whom first: if the proposed worker was the first to wake the other
+thread, their exchanges are excluded from worker identification.
+
+Qualifying blocking stacks must have at least three frames, and all qualifying
+locations are retained. The same full user stack can identify workers on other
+threads in the same process. Kernel-stack matches apply only to the original
+thread.
+
+The same captured stack can occur when waiting for new work or waiting for a
+reply. When the wake links show that the thread was waiting for a reply, that
+evidence takes precedence over the stack match. Perfeye still accounts for
+the wait.
+
+#### Follow jobs through other workers
+
+A worker can ask another worker to do part of the work. The first worker may
+then wait for a new job while the second worker is still working on the
+existing call. Perfeye keeps following the second worker. Its reply can reach
+the caller directly or wake the first worker to continue processing.
+
+A worker can also block during a job. Perfeye retains these waits when their
+captured stack has at least three frames and the same user/kernel kind as a
+known stack for waiting for new jobs. It uses the user stack when available,
+otherwise the kernel stack. This is a broad check for continuing work inside
+a job. Missing or short stacks can prevent recognition; ordinary call tracking
+still applies to unrecognized workers.
+
+The [worker checks](docs/worker-boundaries.md) describe how jobs and their
+delegated replies are reconstructed from the TraceIndex.
+
+#### Keep separate jobs out of one call's latency
+
+A worker can block during a job, or after completing it while waiting for a
+new job.
+Continuing a call through a wait between jobs could include both idle time
+and the next job in its latency.
+
+Perfeye checks each wait before using a path in completed-call ranking.
+Continuation is allowed when at least one of these applies:
+
+- **The wait is inside a worker job.** The job boundaries described above
+  place this wait within ongoing work.
+- **Recorded wakes connect the call to the waking thread.** Perfeye has
+  followed wakes from the call's start to the thread that now ends the wait.
+  That thread's wake connects the resumed work to the call.
+- **No waking thread is identified, and no repeated wait was found.** An
+  interrupt can resume work without a waking thread. In this case, perfeye
+  permits continuation if the waiting thread has not been observed blocking
+  more than once with the same full stack in the trace. Repetition may indicate
+  a loop waiting for new jobs. Allowing continuation in its absence is an
+  assumption; missing stacks can also hide repetition.
+
+The checks apply from the call's start forward in time, including every wait
+on the path through the waking thread. Once a path fails, it remains stored
+but is excluded from completed-call ranking. Another path for the same call
+can still qualify. Passing and failing paths are kept separate when selecting
+the path through a wake, preserving a qualifying alternative.
+
+### 4. Determine replies, delegated completion, and fallback ends
+
+A reply is a wake of the caller caused by a thread followed as part of the
+call. The caller must have blocked since starting the call and still be
+blocked when the reply arrives. A reply can arrive while other work in the
+call is unfinished, so perfeye considers that work when choosing the end.
+
+#### When work was passed to another thread
+
+If worker recognition identified a later reply from delegated work, that
+reply determines the call's end. An earlier wake leaves the call open.
+
+In this sequence, the caller receives an initial reply, then waits for an
+event that the worker signals when its work is complete. Each arrow is a
+recorded wake:
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant H as Request handler
+    participant W as Worker
+    C->>H: Starts the call
+    H->>W: Passes work to the worker
+    H->>C: Initial reply
+    Note over C: Blocks waiting for completion
+    W->>C: Signals completion
 ```
 
 Following the worker includes the work pending after the initial reply. [Delegated reply example](docs/worker-boundaries.md#captured-example)
 
-When no later worker reply was identified, a reply from the first woken thread
-closes the call. If another thread replies, perfeye checks the first woken thread:
-while it is still RUN, READY, or waiting within its job, this reply is saved as
-a possible call end and that thread's work is followed further. Otherwise,
-the reply closes the call.
+When no later worker reply is known, a reply from the first woken thread
+closes the call. A reply from another thread may arrive while the first woken
+thread is still working: RUN, READY, or waiting within its job. Perfeye saves
+that reply as a possible end and keeps following the continuing work.
+Otherwise, the reply closes the call.
 
-A saved end can be reported if its path passes the continuation and stack checks.
-A later reply can provide another end and close the call; the earlier saved end
-remains available.
+Keeping the possible end preserves the observed response to the caller.
+Following the continuing work allows a later reply to supply another end.
+Both saved ends can be considered for reporting if their paths pass the wait
+and stack checks. Once a final reply closes the call, all its branches stop;
+later work cannot extend its latency.
 
 Nested calls have their own ends. For A → B → C, C's reply to B ends B's call
-to C while A may still be waiting for B. Once a final reply closes a call,
-all its branches stop. Later wakes leave its end unchanged.
+to C while A may still be waiting for B.
 
-The caller may still need a CPU after the reply wakes it. Perfeye saves both
-the time to the reply and, when observed, the time until the caller runs again.
+After a reply, the caller may still wait for a CPU. Perfeye saves both the time
+to the reply and, when observed, the time until the caller runs again.
 
 #### When no reply is captured
 
-An outer call can have a **fallback** end at its last followed target activity.
-When all target threads working on the call have blocked, perfeye saves the
-end of the last target contribution. This remains a possible end because
-the target may be waiting for another thread's reply. If the same call resumes
-in the target, the end is reconsidered. Work elsewhere leaves it unchanged.
+For an outer call, perfeye can use the end of its last target activity as a
+**fallback** end. When all target threads working on the call have blocked,
+it saves that point as a possible end. Blocking could mean the target is
+waiting for another thread's reply, so the point remains provisional.
 
-A separate new call from the same caller confirms the saved end, unless
-an identified worker reply for the old call is still pending. Target-process
-exit also confirms the saved end. The call's time stops at that saved point,
-even if confirmation arrives later. Calls still open when the trace ends remain
-unfinished.
+When the caller starts a new call, perfeye checks whether a worker is still
+expected to reply to the previous call:
 
-From a saved reply or fallback end, perfeye follows the chosen thread states
-and wakes backward to the initial wake. Reversing the sequence gives the full
-path in time order, including work in other processes.
+- If so, perfeye keeps following the previous call until that reply.
+- Otherwise, perfeye ends the previous call at the saved point.
+
+Target-process exit also confirms the saved end. The reported duration stops
+at the saved point, even when confirmation comes later.
+
+The target may pass work to a helper in another process and then block. If
+the call is reported as a fallback, it ends at the target's last activity,
+even if the helper keeps working on the call.
+
+Stopping capture provides no evidence that work finished. Calls still open
+at the end of the trace remain unfinished.
 
 ### 5. Group repeated calls and rank their total time
 
-Repeated short calls can cost more than one slow call. Perfeye groups matching
+Repeated short calls can accumulate substantial time. Perfeye groups matching
 paths and adds their times: forty 5 ms calls have 200 ms total path time and
 rank above one 120 ms call.
 
-Calls match when these parts agree:
+Calls belong to the same group when they have the same caller process and
+the same sequence of wakes and blocks. At each step, the participating process
+IDs and full captured stacks must match. Calls ending with a reply are grouped
+separately from calls ending with a fallback.
 
-| Part of the call | Must match |
-| --- | --- |
-| Caller | Process ID. |
-| End | Reply or fallback. |
-| Ordered wakes and blocks | Event type, participating process IDs, and full captured stack addresses. |
+Full-stack matching separates calls that share a syscall but have different
+calling code. Matching uses the user stack when available, otherwise the
+kernel stack, keeping the two kinds distinct. Thread IDs are ignored so
+workers in one process can handle occurrences of the same call. Different
+processes remain separate.
 
-Matching uses the full user stack when available, otherwise the full kernel
-stack, keeping the two kinds distinct. Thread IDs are ignored so workers in
-one process can handle occurrences of the same call. Different processes remain
-separate. Symbols are unnecessary for matching; names can be resolved later for
-selected evidence.
+Matching uses addresses, so symbols are needed only for selected evidence
+being displayed. Groups can look alike in a report when a deeper frame or
+another wake or block differs. Calls missing a required stack are excluded
+from grouping; their measured CPU usage remains counted.
 
-Full-stack matching distinguishes calls that share a syscall but have different
-calling code. Groups may look alike in a report because a deeper frame or
-another wake or block differs. Calls missing a required stack are excluded from
-grouping; their measured CPU usage remains counted.
+A target graph may contain several paths for the same call. That call may
+also appear in graphs built for other targets. Perfeye keeps the longest
+duplicate within each graph, then uses one
+graph for each group: the graph with the greatest summed call time. Keeping
+the whole group from one graph makes its totals and detailed paths consistent.
+The [grouping rules](docs/path-findings.md#7-group-repeated-calls-and-rank-them)
+give the exact occurrence matching criteria.
 
-The same call can appear in several target graphs. To count each occurrence
-once, perfeye first removes duplicate paths within a group in each graph:
-the caller thread, first woken thread, start time, and reply time must match,
-and the longest path is kept. For each group, it then chooses the target graph
-with the greatest summed path time. That graph supplies the entire finding.
+A finding's target identifies the graph that supplied it. The path time
+includes CPU, READY, and WAIT on every process in that path. Separate calls,
+including nested calls, can overlap and include the same work; totals across
+groups are therefore not additive.
 
-The target identifies which graph supplied the finding. Its path time includes
-CPU, READY, and WAIT on every process along the path. Separate calls, including
-nested calls, can overlap and include the same work; totals across groups are
-therefore not additive.
-
-Automatic mode ranks completed-call groups by total path time. It selects an
-actual occurrence at the group's 95th percentile, keeping that occurrence's
-path and CPU/READY/WAIT together. Explicit process analysis includes fallbacks
-and also selects findings for unusually slow individual calls. See
-[Reading the report](README.md#reading-the-report) for statistics, display
-choices, and CPU competition evidence.
+Automatic mode ranks completed-call groups by total path time. Explicit
+process analysis also includes fallbacks and selects unusually slow individual
+calls. See [Reading the report](README.md#reading-the-report) for statistics,
+representative occurrences, and CPU competition evidence.
