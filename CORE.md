@@ -302,11 +302,6 @@ Matching uses addresses, so symbols are needed only for selected evidence
 being displayed. Groups can look alike in a report when a deeper frame or
 another wake or block differs. Calls missing a required stack are excluded
 from grouping; their measured CPU usage remains counted.
-
-Repeated saved completions of the same recorded call count as one occurrence.
-Separate activations remain separate occurrences, even when their stacks match.
-All groups come from the same graph; summary statistics and detailed evidence
-therefore refer to the same calls.
 The [grouping rules](docs/path-findings.md#7-group-repeated-calls-and-rank-them)
 give the exact occurrence matching criteria.
 
