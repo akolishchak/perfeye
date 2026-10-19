@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 type WakeKey = (u64, u64, u64); // waker, recipient, timestamp
 
-/// Evidence shared by all target graphs; identities refer to individual waits and wakes.
+/// Trace evidence reused by analysis; identities refer to individual waits and wakes.
 #[derive(Default)]
 pub(crate) struct Workers {
     pub activations: HashSet<WakeKey>,

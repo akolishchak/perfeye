@@ -1,4 +1,4 @@
-//! Thread states and recorded wake links for one target process and its dependencies.
+//! Thread states and recorded wake links for selected processes and their dependencies.
 //!
 //! RUN means executing, READY means able to run but waiting for CPU time, and
 //! WAIT means unable to run until woken. Times use the trace's clock in
@@ -7,6 +7,7 @@
 //! Separate requests retain separate histories when they share a thread.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub use crate::event::RunEnd;
@@ -92,11 +93,18 @@ struct Predecessor {
 }
 
 #[derive(Clone, Debug)]
+struct PreviousPath {
+    // One-based node index lets Option use zero for an initial activation.
+    node: NonZeroUsize,
+    path: usize,
+}
+
+#[derive(Clone, Debug)]
 struct PathInfo {
     // Accumulated state time up to the start of the containing node.
     score_before_ns: u64,
-    // Index in GraphBuilder::roots, identifying the request's original activation.
-    root: usize,
+    // Index in GraphBuilder::roots. Keeping it to 32 bits reduces per-state storage.
+    root: u32,
     ambiguous: bool,
     // Thread awaiting this branch's return. For A -> B -> C, C's caller is B,
     // while root still identifies A's request. Returning to B restores B's caller.
@@ -107,7 +115,8 @@ struct PathInfo {
     // Whether this history still passes the WAIT-continuation rules. Once cleared,
     // it remains available as context but cannot enter completed_call_paths.
     linked: bool,
-    predecessor: Option<Predecessor>,
+    // The predecessor ends at this state's start, so no per-entry timestamp is needed.
+    predecessor: Option<PreviousPath>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,11 +145,12 @@ pub struct Node {
     pub user_stack_timing: Option<StackTiming>,
     /// A user capture was expected, even if no frames arrived.
     pub user_stack_expected: bool,
-    /// Why a RUN state ended; absent for other states or an unfinished RUN.
+    /// Why a RUN state ended. A RUN without a recorded switch-out contributes
+    /// no measured CPU, even if another switch-in closes its graph state.
     pub run_end: Option<RunEnd>,
     /// Recorded cause of the wake ending a WAIT, if available.
     pub wake_reason: Option<WakeReason>,
-    paths: Vec<PathInfo>,
+    paths: Box<[PathInfo]>,
 }
 
 impl Node {
@@ -329,10 +339,8 @@ pub enum StackTarget {
 /// Prefer [`crate::Trace::analyze_target`] for analysis with automatically discovered
 /// worker-job boundaries. Node and wake indices belong only to this graph.
 pub struct GraphBuilder {
-    /// Process selected for analysis.
-    pub target_pid: i32,
-    /// Recorded target name.
-    pub target_name: String,
+    /// Processes treated as one target. Actual process identities remain on nodes.
+    pub target_pids: HashSet<i32>,
     target_threads: HashSet<u64>,
     thread_process: HashMap<u64, i32>,
     process_names: HashMap<i32, String>,
@@ -370,7 +378,7 @@ pub struct GraphBuilder {
     total_cpu_work_ns: u64,
     target_cpu_work_ns: u64,
     dependency_cpu_work_ns: u64,
-    target_exited: bool,
+    exited_targets: HashSet<i32>,
     /// Additional wait markers for target threads.
     pub target_wait_events: u64,
     /// Explicit blocking announcements for target threads.
@@ -391,9 +399,20 @@ impl GraphBuilder {
     /// Feed ordered events, then call [`Self::finalize`]. Worker discovery is provided
     /// by [`crate::Trace::analyze_target`], rather than this constructor.
     pub fn new(target_pid: i32, target_name: String, threads: &HashMap<u64, ThreadInfo>) -> Self {
+        let mut graph = Self::for_targets(&[target_pid], threads);
+        graph.process_names.insert(target_pid, target_name);
+        graph
+    }
+
+    /// Create one graph whose target includes every supplied process ID.
+    /// Dependencies outside this set are followed through recorded wakes.
+    pub fn for_targets(target_pids: &[i32], threads: &HashMap<u64, ThreadInfo>) -> Self {
+        let target_pids: HashSet<_> = target_pids.iter().copied().collect();
         let target_threads = threads
             .iter()
-            .filter_map(|(&thread_id, info)| (info.process_id == target_pid).then_some(thread_id))
+            .filter_map(|(&thread_id, info)| {
+                target_pids.contains(&info.process_id).then_some(thread_id)
+            })
             .collect();
         let thread_process = threads
             .iter()
@@ -405,10 +424,8 @@ impl GraphBuilder {
                 process_names.insert(info.process_id, info.process_name.clone());
             }
         }
-        process_names.insert(target_pid, target_name.clone());
         Self {
-            target_pid,
-            target_name,
+            target_pids,
             target_threads,
             thread_process,
             process_names,
@@ -434,7 +451,7 @@ impl GraphBuilder {
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
             dependency_cpu_work_ns: 0,
-            target_exited: false,
+            exited_targets: HashSet::new(),
             target_wait_events: 0,
             target_block_events: 0,
             target_runnable_events: 0,
@@ -477,9 +494,9 @@ impl GraphBuilder {
             .unwrap_or("<unknown>")
     }
 
-    /// Whether a state belongs to the selected target process.
+    /// Whether a state's process belongs to the joined target.
     pub fn is_target_node(&self, node: &Node) -> bool {
-        node.process_id == self.target_pid
+        self.target_pids.contains(&node.process_id)
     }
 
     fn candidates(&self, node_id: usize, until_ns: u64) -> Vec<Candidate> {
@@ -489,12 +506,12 @@ impl GraphBuilder {
         node.paths
             .iter()
             .enumerate()
-            .filter(|(_, path)| path.active && self.roots[path.root].open)
+            .filter(|(_, path)| path.active && self.roots[path.root as usize].open)
             .map(|(index, path)| Candidate {
                 score_ns: path
                     .score_before_ns
                     .saturating_add(until_ns.saturating_sub(node.start_ns)),
-                root: path.root,
+                root: path.root as usize,
                 ambiguous: path.ambiguous,
                 caller: path.caller,
                 linked: path.linked,
@@ -530,14 +547,15 @@ impl GraphBuilder {
             user_stack_expected: false,
             run_end: None,
             wake_reason: None,
-            paths,
+            // Closed states retain these entries for reconstruction. Avoid
+            // carrying temporary Vec growth capacity through the whole graph.
+            paths: paths.into_boxed_slice(),
         });
         self.active_by_thread.insert(thread_id, id);
-        if self.nodes[id].process_id == self.target_pid
-            && matches!(kind, StateKind::Run | StateKind::Ready)
+        if self.is_target_node(&self.nodes[id]) && matches!(kind, StateKind::Run | StateKind::Ready)
         {
             for path in &self.nodes[id].paths {
-                let root = &mut self.roots[path.root];
+                let root = &mut self.roots[path.root as usize];
                 if root.open {
                     root.target_active_count += 1;
                     root.target_dormant_since_ns = None;
@@ -547,18 +565,18 @@ impl GraphBuilder {
         id
     }
 
-    fn finish_node(&mut self, node_id: usize, end_ns: u64) {
+    fn finish_node(&mut self, node_id: usize, end_ns: u64, measure_cpu: bool) {
         let node = &mut self.nodes[node_id];
         if node.end_ns.is_some() {
             self.integrity.unexpected_state_transitions += 1;
             return;
         }
         node.end_ns = Some(end_ns.max(node.start_ns));
-        if node.kind == StateKind::Run {
+        if node.kind == StateKind::Run && measure_cpu {
             self.last_closed_run.insert(node.thread_id, node_id);
             let duration = end_ns.saturating_sub(node.start_ns);
             self.total_cpu_work_ns = self.total_cpu_work_ns.saturating_add(duration);
-            if node.process_id == self.target_pid {
+            if self.target_pids.contains(&node.process_id) {
                 self.target_cpu_work_ns = self.target_cpu_work_ns.saturating_add(duration);
             } else {
                 self.dependency_cpu_work_ns = self.dependency_cpu_work_ns.saturating_add(duration);
@@ -577,8 +595,7 @@ impl GraphBuilder {
         // Close the thread's current state and carry its live request paths
         // into the new state unless a wake supplied explicit paths.
         let previous = self.active_by_thread.remove(&thread_id);
-        let previous_is_target =
-            previous.is_some_and(|id| self.nodes[id].process_id == self.target_pid);
+        let previous_is_target = previous.is_some_and(|id| self.is_target_node(&self.nodes[id]));
         let candidates = if explicit_paths.is_none() || previous_is_target {
             previous
                 .map(|id| self.candidates(id, at_ns))
@@ -590,10 +607,11 @@ impl GraphBuilder {
             // Save a possible fallback endpoint before closing the state. If the
             // wake drops this request, its discarded state must not extend that endpoint.
             for candidate in &candidates {
-                if explicit_paths
-                    .as_ref()
-                    .is_some_and(|paths| !paths.iter().any(|path| path.root == candidate.root))
-                {
+                if explicit_paths.as_ref().is_some_and(|paths| {
+                    !paths
+                        .iter()
+                        .any(|path| path.root as usize == candidate.root)
+                }) {
                     continue;
                 }
                 let terminal = &mut self.roots[candidate.root].target_terminal;
@@ -606,11 +624,11 @@ impl GraphBuilder {
             }
         }
         if let Some(id) = previous {
-            if self.nodes[id].process_id == self.target_pid
+            if self.is_target_node(&self.nodes[id])
                 && matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready)
             {
                 for path in self.nodes[id].paths.iter().filter(|path| path.active) {
-                    let root = &mut self.roots[path.root];
+                    let root = &mut self.roots[path.root as usize];
                     root.target_active_count = root.target_active_count.saturating_sub(1);
                     if root.open
                         && root.target_active_count == 0
@@ -620,7 +638,10 @@ impl GraphBuilder {
                     }
                 }
             }
-            self.finish_node(id, at_ns);
+            // A second switch-in can follow a missing switch-out at capture
+            // boundaries. It closes the state without establishing CPU duration.
+            let measure_cpu = kind != StateKind::Run || self.nodes[id].kind != StateKind::Run;
+            self.finish_node(id, at_ns, measure_cpu);
         }
 
         let paths = match explicit_paths {
@@ -631,7 +652,7 @@ impl GraphBuilder {
         if kind == StateKind::Wait && self.workers.job_ends.contains(&(thread_id, at_ns)) {
             // The worker has returned to receiving jobs. Keep its preceding
             // work for reconstruction, but do not carry a job through idle time.
-            self.nodes[node].paths.clear();
+            self.nodes[node].paths = Box::default();
         }
         if let Some(previous) = previous {
             self.edges.push(Edge {
@@ -653,7 +674,7 @@ impl GraphBuilder {
         nested: bool,
     ) -> Option<PathInfo> {
         let client_process_id = self.process_id_for_thread(client_thread_id);
-        if client_process_id <= 0 || (!nested && client_process_id == self.target_pid) {
+        if client_process_id <= 0 || (!nested && self.target_pids.contains(&client_process_id)) {
             self.integrity.unattributed_target_activations += 1;
             return None;
         }
@@ -710,7 +731,7 @@ impl GraphBuilder {
         }
         Some(PathInfo {
             score_before_ns: 0,
-            root,
+            root: u32::try_from(root).expect("too many calls in one graph"),
             ambiguous: false,
             caller: client_thread_id,
             active: true,
@@ -759,12 +780,15 @@ impl GraphBuilder {
     fn path_from(candidate: Candidate) -> PathInfo {
         PathInfo {
             score_before_ns: candidate.score_ns,
-            root: candidate.root,
+            root: u32::try_from(candidate.root).expect("too many calls in one graph"),
             ambiguous: candidate.ambiguous,
             caller: candidate.caller,
             active: true,
             linked: candidate.linked,
-            predecessor: Some(candidate.predecessor),
+            predecessor: Some(PreviousPath {
+                node: NonZeroUsize::new(candidate.predecessor.node + 1).unwrap(),
+                path: candidate.predecessor.path,
+            }),
         }
     }
 
@@ -785,7 +809,7 @@ impl GraphBuilder {
             return;
         }
         path.active = false;
-        if node.process_id == self.target_pid
+        if self.target_pids.contains(&node.process_id)
             && matches!(node.kind, StateKind::Run | StateKind::Ready)
         {
             let root = &mut self.roots[candidate.root];
@@ -909,7 +933,10 @@ impl GraphBuilder {
             .copied()
             .filter(|thread_id| {
                 self.active_by_thread.get(thread_id).is_some_and(|node| {
-                    self.nodes[*node].paths.iter().any(|path| path.root == root)
+                    self.nodes[*node]
+                        .paths
+                        .iter()
+                        .any(|path| path.root as usize == root)
                 })
             })
             .collect();
@@ -920,11 +947,11 @@ impl GraphBuilder {
             let has_live_path = self.nodes[node]
                 .paths
                 .iter()
-                .any(|path| path.active && self.roots[path.root].open);
+                .any(|path| path.active && self.roots[path.root as usize].open);
             if !has_live_path {
                 self.dependency_threads.remove(&thread_id);
                 self.active_by_thread.remove(&thread_id);
-                self.finish_node(node, at_ns);
+                self.finish_node(node, at_ns, true);
                 self.pending_block.remove(&thread_id);
             }
         }
@@ -984,7 +1011,7 @@ impl GraphBuilder {
                     && node
                         .paths
                         .iter()
-                        .any(|path| path.root == candidate.root && path.active)
+                        .any(|path| path.root as usize == candidate.root && path.active)
             };
             let root = &self.roots[candidate.root];
             let reply = &self.wake_sites[wake_site];
@@ -1326,7 +1353,7 @@ impl GraphBuilder {
             .collect();
         if self.track_calls {
             for path in &mut chosen {
-                let root = &self.roots[path.root];
+                let root = &self.roots[path.root as usize];
                 if self.wake_sites[root.activation_wake_site].wakee_thread_id == wakee {
                     // A helper returning to the original callee cannot change
                     // who called that callee within this request.
@@ -1382,7 +1409,7 @@ impl GraphBuilder {
                     self.unrooted_calls.insert((wakee, waker));
                 }
                 if let Some(previous) = self.active_by_thread.remove(&wakee) {
-                    self.finish_node(previous, at_ns);
+                    self.finish_node(previous, at_ns, true);
                 }
                 self.dependency_threads.remove(&wakee);
                 self.pending_block.remove(&wakee);
@@ -1562,14 +1589,18 @@ impl GraphBuilder {
                 start_ns: node.start_ns,
                 end_ns: until_ns.max(node.start_ns),
             });
-            let Some(info) = node.paths.get(path_index).filter(|info| info.root == root) else {
+            let Some(info) = node
+                .paths
+                .get(path_index)
+                .filter(|info| info.root as usize == root)
+            else {
                 break;
             };
             let Some(predecessor) = &info.predecessor else {
                 break;
             };
-            node_id = predecessor.node;
-            until_ns = predecessor.until_ns;
+            node_id = predecessor.node.get() - 1;
+            until_ns = node.start_ns;
             path_index = predecessor.path;
         }
         path.reverse();
@@ -1607,12 +1638,17 @@ impl EventConsumer for GraphBuilder {
     type StackTarget = StackTarget;
 
     fn event(&mut self, event: Event) -> Result<Option<StackTarget>, String> {
-        if self.target_exited {
+        if self.exited_targets.len() == self.target_pids.len() {
             return Ok(None);
         }
         self.last_timestamp_ns = self.last_timestamp_ns.max(event.timestamp_ns);
         let target = match event.kind {
-            EventKind::ProcessExit if event.process_id == self.target_pid => {
+            EventKind::ProcessExit if self.target_pids.contains(&event.process_id) => {
+                self.exited_targets.insert(event.process_id);
+                // A joined target remains live while any selected process remains.
+                if self.exited_targets.len() != self.target_pids.len() {
+                    return Ok(None);
+                }
                 for root in 0..self.roots.len() {
                     if let Some(end_ns) = self.roots[root]
                         .target_terminal
@@ -1622,7 +1658,6 @@ impl EventConsumer for GraphBuilder {
                         self.close_root(root, end_ns, true);
                     }
                 }
-                self.target_exited = true;
                 None
             }
             EventKind::Lost => {
@@ -1720,7 +1755,7 @@ impl EventConsumer for GraphBuilder {
                 }
             }
             StackStatus::Header(kind) if targets.iter().any(|target|
-                matches!(target, StackTarget::Run(node) if self.nodes[*node].process_id == self.target_pid)) => {
+                matches!(target, StackTarget::Run(node) if self.is_target_node(&self.nodes[*node]))) => {
                 match kind {
                     StackKind::Kernel => self.integrity.target_kernel_headers += 1,
                     StackKind::User => self.integrity.target_user_headers += 1,

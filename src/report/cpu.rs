@@ -5,8 +5,17 @@ pub(super) fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
         && cpu_ns.saturating_mul(100) >= trace_ns.saturating_mul(MIN_TARGET_CPU_CORE_PERCENT)
 }
 
-pub(super) fn prepare_cpu_report(graph: &GraphBuilder, trace_ns: u64, limit: usize) -> CpuReport {
+pub(super) fn prepare_cpu_report(
+    graph: &GraphBuilder,
+    trace_ns: u64,
+    limit: usize,
+    pid: Option<i32>,
+) -> CpuReport {
     let mut report = cpu_findings(graph);
+    if let Some(pid) = pid {
+        report.threads.retain(|thread| thread.process_id == pid);
+        report.total_ns = report.threads.iter().map(|thread| thread.cpu_ns).sum();
+    }
     if !sustained_target_cpu_usage(report.total_ns, trace_ns) {
         report.threads.clear();
     } else {

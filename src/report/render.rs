@@ -123,15 +123,10 @@ pub(super) fn print_latency_diagnoses(
             continue;
         };
         let caller = (activation.process_id, activation.thread_id);
-        let target_pid = if prepared.latency_only {
-            activation.wakee_process_id
-        } else {
-            graph.target_pid
-        };
         let label = |thread: (i32, u64)| {
             let role = if thread == caller {
                 "caller "
-            } else if thread.0 == target_pid {
+            } else if graph.target_pids.contains(&thread.0) {
                 "target "
             } else {
                 ""

@@ -26,8 +26,8 @@ pub struct Trace {
 /// Path time is accumulated CPU + READY + WAIT along the longest saved linked
 /// sequence. Separate requests can overlap, so summed time is not wall time.
 pub struct AnalysisSummary {
-    /// Target identity and measured CPU usage in the selected window.
-    pub process: ProcessSummary,
+    /// Selected processes, ordered by measured CPU usage. They form one target.
+    pub processes: Vec<ProcessSummary>,
     /// Outer round trips and fallback bursts with a saved sequence of timed states.
     pub episodes: usize,
     /// Sum of those episodes' longest saved path times, in nanoseconds.
@@ -42,7 +42,7 @@ pub struct AnalysisSummary {
     pub worst_round_trip_ns: u64,
 }
 
-/// Measurements and reconstructed scheduler graph for one process.
+/// Measurements and one scheduler graph for the selected processes together.
 pub struct TargetAnalysis {
     /// Aggregate measurements before grouping or report thresholds.
     pub summary: AnalysisSummary,
@@ -111,11 +111,43 @@ impl Trace {
     /// Returns an error if `pid` has no complete RUN slices or replay fails.
     /// Selection and ranking belong to the caller; symbols remain unresolved.
     pub fn analyze_target(&self, pid: i32) -> Result<TargetAnalysis, String> {
-        let target = self
+        self.analyze_targets(&[pid])
+    }
+
+    /// Analyze the supplied processes as one joined target, reading events once.
+    /// Wakes between members are internal target activity. CPU measurements keep
+    /// their process identities; replies and fallbacks use the combined target.
+    /// Returns an error for an empty set, an unknown PID, or an unreadable replay.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), String> {
+    /// let trace = perfeye::Trace::open(std::path::Path::new("trace.etl"), 0)?;
+    /// let analysis = trace.analyze_targets(&[1234, 5678])?;
+    /// println!("{} selected processes", analysis.summary.processes.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn analyze_targets(&self, pids: &[i32]) -> Result<TargetAnalysis, String> {
+        if pids.is_empty() {
+            return Err("select at least one target process".into());
+        }
+        for pid in pids {
+            if !self
+                .processes
+                .iter()
+                .any(|process| process.process_id == *pid)
+            {
+                return Err(format!(
+                    "pid {pid} has no complete RUN slices in this trace"
+                ));
+            }
+        }
+        let processes = self
             .processes
             .iter()
-            .find(|process| process.process_id == pid)
-            .ok_or_else(|| format!("pid {pid} has no complete RUN slices in this trace"))?;
+            .filter(|process| pids.contains(&process.process_id))
+            .cloned()
+            .collect();
         // Worker boundaries depend on the trace, not the chosen target.
         // Discover them once and share them across target replays.
         let recurring_waits = self
@@ -124,13 +156,9 @@ impl Trace {
         let workers = self
             .workers
             .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.trace_index)));
-        let mut graph = GraphBuilder::new(
-            target.process_id,
-            target.process_name.clone(),
-            &self.trace_index.threads,
-        )
-        .with_recurring_waits(Arc::clone(recurring_waits))
-        .with_workers(Arc::clone(workers));
+        let mut graph = GraphBuilder::for_targets(pids, &self.trace_index.threads)
+            .with_recurring_waits(Arc::clone(recurring_waits))
+            .with_workers(Arc::clone(workers));
         if self.start_ns == 0 {
             self.prepared.read(&mut graph)?;
         } else {
@@ -166,7 +194,7 @@ impl Trace {
         }
         Ok(TargetAnalysis {
             summary: AnalysisSummary {
-                process: target.clone(),
+                processes,
                 episodes,
                 latency_ns,
                 worst_ns,

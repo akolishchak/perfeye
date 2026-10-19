@@ -3,7 +3,7 @@ use perfeye::{Trace, event, graph, reader, trace_index};
 mod report;
 mod selection;
 
-use selection::{DetailKind, SelectionOptions};
+use selection::SelectionOptions;
 use trace_index::TraceIndex;
 
 use std::ffi::OsString;
@@ -30,7 +30,7 @@ impl Default for Options {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfeye processes TRACE [--top N] [--from SECONDS]\n  perfeye analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--jobs N] [--top N] [--from SECONDS]\n  perfeye TRACE [analysis options]\n\nRepeated --pid and --process options select several targets. Without either selector, perfeye shows latency and CPU overviews; fallback waits do not count as latency. --targets limits process shortlists and detailed reports; --top controls candidates within each detailed report."
+    "Usage:\n  perfeye processes TRACE [--top N] [--from SECONDS]\n  perfeye analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--top N] [--from SECONDS]\n  perfeye TRACE [analysis options]\n\nSelected processes form one joined target. Without selectors, perfeye selects processes automatically and shows latency and CPU overviews; fallback waits do not count as latency. --targets limits automatic call groups and CPU processes; --top limits findings and threads in a detail. --jobs N remains accepted for existing scripts and has no effect on the single graph pass."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -75,9 +75,9 @@ fn parse_args() -> Result<Options, String> {
                 options.analysis.targets =
                     parse_positive(&parse_value(&mut args, "--targets")?, "--targets")?;
             }
+            // Accepted for existing scripts; the joined graph uses one event pass.
             "--jobs" => {
-                options.analysis.jobs =
-                    parse_positive(&parse_value(&mut args, "--jobs")?, "--jobs")?;
+                parse_positive(&parse_value(&mut args, "--jobs")?, "--jobs")?;
             }
             "--from" => options.from_ns = parse_seconds(&parse_value(&mut args, "--from")?)?,
             "--help" | "-h" => return Err(usage().to_owned()),
@@ -132,7 +132,7 @@ fn run() -> Result<(), String> {
     let result = selection::analyze(&scan, &options.analysis)?;
     if result.automatic {
         println!(
-            "\nAnalyzed {} candidates ({} of {} running processes passed the latency filter); showing up to {} leading CPU and latency targets.",
+            "\nAnalyzed {} processes as one target ({} of {} running processes passed the latency filter); showing up to {} CPU processes and latency groups.",
             result.candidate_count,
             result.eligible_count,
             result.observed_count,
@@ -141,51 +141,48 @@ fn run() -> Result<(), String> {
     } else if result.candidate_count > 1 {
         println!("\nAnalyzed {} selected processes.", result.candidate_count);
     }
-    if result.automatic || result.candidate_count > 1 {
-        let overview_targets: Vec<_> = result
-            .analyses
-            .iter()
-            .map(|analysis| (&analysis.summary.process, &analysis.graph))
-            .collect();
-        let detail_ids: Vec<_> = result
-            .details
-            .iter()
-            .map(|detail| {
-                (
-                    result.analyses[detail.index].summary.process.process_id,
-                    detail.kind == DetailKind::Cpu || !result.automatic,
-                )
-            })
-            .collect();
+    let graph = &result.analysis.graph;
+    if result.automatic {
         report::print_overview(
             scan.prepared_trace(),
             scan.index(),
-            &overview_targets,
-            &result.subpaths,
-            options.analysis.targets,
-            &detail_ids,
+            graph,
+            &result.findings,
+            &result.cpu_pids,
         );
-    }
-    for (rank, detail) in result.details.iter().enumerate() {
-        if result.automatic || result.candidate_count > 1 {
-            let reason = if result.automatic {
-                match detail.kind {
-                    DetailKind::Latency => " — selected for latency",
-                    DetailKind::Cpu => " — selected for CPU",
-                }
-            } else {
-                ""
-            };
-            println!("\nDETAIL #{}{reason}", rank + 1);
+        for (rank, finding) in result.findings.iter().enumerate() {
+            println!("\nDETAIL #{} — selected for latency", rank + 1);
+            print_analysis(
+                scan.prepared_trace(),
+                scan.index(),
+                graph,
+                options.top,
+                None,
+                Some(finding),
+            );
         }
+        for (rank, &pid) in result.cpu_pids.iter().enumerate() {
+            println!(
+                "\nDETAIL #{} — selected for CPU",
+                result.findings.len() + rank + 1
+            );
+            print_analysis(
+                scan.prepared_trace(),
+                scan.index(),
+                graph,
+                options.top,
+                Some(pid),
+                None,
+            );
+        }
+    } else {
         print_analysis(
             scan.prepared_trace(),
             scan.index(),
-            &result.analyses[detail.index].graph,
+            graph,
             options.top,
-            result.automatic,
-            detail.kind == DetailKind::Cpu,
-            detail.finding.map(|index| &result.subpaths[index]),
+            None,
+            None,
         );
     }
     Ok(())
@@ -196,14 +193,13 @@ fn print_analysis(
     trace_index: &TraceIndex,
     graph: &graph::GraphBuilder,
     top: usize,
-    automatic: bool,
-    cpu_first: bool,
+    cpu_process: Option<i32>,
     finding: Option<&perfeye::findings::LatencyFinding>,
 ) {
     let prepared = if let Some(finding) = finding {
         report::prepare_latency_finding(trace_index, graph, finding)
-    } else if automatic {
-        report::prepare_automatic_cpu_analysis(trace_index, graph, top)
+    } else if let Some(pid) = cpu_process {
+        report::prepare_automatic_cpu_analysis(trace_index, graph, top, pid)
     } else {
         report::prepare_analysis(trace_index, graph, top)
     };
@@ -223,7 +219,7 @@ fn print_analysis(
         &prepared,
         &symbol_requests,
         &symbols,
-        cpu_first,
+        cpu_process.is_some(),
     );
 }
 

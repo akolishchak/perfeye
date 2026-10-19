@@ -321,14 +321,17 @@ cargo run --release --bin perfeye -- analyze trace.data --pid 1234 --from 0.5
 Use those PIDs even if the processes have since exited. Repeated `--pid` and
 `--process` options combine their matches, counting each PID once. Name matching
 ignores case and prefers exact matches; if none exist, it uses substring matches.
+All selected processes are analyzed together as one target in a single graph.
+Wakes between them are internal target activity; paths retain actual process
+names and contributions.
 
 ### Analysis options
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--targets N` | Maximum call groups and CPU processes in automatic mode, or processes kept with explicit selectors. | 3 |
-| `--top N` | Maximum findings or CPU threads per process detail; list length for `processes`. | 3 |
-| `--jobs N` | Maximum concurrent process analyses; one process is analyzed directly. | Available CPUs, capped at 4 |
+| `--targets N` | Maximum call groups and CPU processes reported in automatic mode. Also sets the leading CPU consumers added to automatic selection. | 3 |
+| `--top N` | Maximum findings or CPU threads per detail; list length for `processes`. | 3 |
+| `--jobs N` | Accepted for existing scripts; analysis now builds one graph in one event pass. | No effect |
 | `--from SECONDS` | Window beginning this far after the trace's first event. | 0 |
 
 `--from` starts measurement later in the trace. Perfeye still reads earlier
@@ -349,19 +352,20 @@ criteria:
 
 For latency analysis, perfeye considers processes with a positive PID that
 received a wake from another process and then ran with a captured user stack.
-It also analyzes the leading CPU consumers independently. Completed calls are
+It adds the leading CPU consumers to that set, including those without an
+external wake, and analyzes the set as one target. Completed calls are
 grouped using the [core grouping rules](CORE.md#5-group-repeated-calls-and-rank-their-total-time).
 CPU processes are ranked by all their measured execution.
 
 With `--targets N`, show up to N latency groups followed by up to N CPU processes
 using at least 1% of one core on average. There can be 2N details, in summary
-order. Different latency groups can come from analysis of the same process.
+order. All latency groups come from the same graph.
 Work without a confirmed reply contributes to CPU usage too.
 
-Explicit process selectors instead rank the matching processes by their
-total latency, retaining up to N processes. This total includes calls started
-from outside the process and fallback paths ending without a confirmed reply.
-Multiple selected processes get summaries; one starts directly with details.
+Explicit selectors analyze all matching processes together and show one detailed
+report. It includes completed calls and fallback paths ending without a confirmed
+reply, with CPU totals across the selected processes. `--top` limits the detailed
+findings and threads; `--targets` does not discard explicitly selected members.
 
 ### Display
 
@@ -395,6 +399,11 @@ The crate returns structured data and errors; the application controls printing.
 `Trace::open` builds a `TraceIndex` containing thread information, measured CPU
 intervals, wakes, and captured stacks. Access it through `trace.index()`;
 reuse the opened `Trace` to analyze additional processes.
+
+Use `trace.analyze_targets(&[1234, 5678])` to analyze several processes together.
+`analysis.summary.processes` lists the selected processes and their CPU totals.
+`findings::completed_latency_findings(&analysis.graph, 3)` returns the leading
+completed call groups; summary and detail evidence use that same graph.
 
 Durations use nanoseconds. Internal thread IDs distinguish reused TIDs;
 `TraceIndex::native_thread_id` returns the OS TID for display.

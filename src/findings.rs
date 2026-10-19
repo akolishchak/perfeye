@@ -8,22 +8,20 @@
 //!
 //! # Inspect a completed path
 //!
-//! [`LatencyCollector`] ranks completed calls by their summed recorded time.
+//! [`completed_latency_findings`] ranks completed calls by their summed recorded time.
 //! [`latency_findings`] also includes fallbacks without a confirmed reply.
 //! A finding's `total` covers all its occurrences; `times` describes only its
 //! 95th-percentile occurrence. Its `route` includes recorded waking threads,
 //! while [`finding_path`] supplies the timed states of that same occurrence.
 //!
 //! ```no_run
-//! use perfeye::{Trace, findings::{LatencyCollector, finding_path, graph_links}};
+//! use perfeye::{Trace, findings::{completed_latency_findings, finding_path, graph_links}};
 //! use std::path::Path;
 //!
 //! # fn main() -> Result<(), String> {
 //! let trace = Trace::open(Path::new("trace.etl"), 0)?;
 //! let target = trace.analyze_target(1234)?;
-//! let mut calls = LatencyCollector::default();
-//! calls.add_graph(&target.graph);
-//! let ranked = calls.findings(1);
+//! let ranked = completed_latency_findings(&target.graph, 1);
 //! if let Some(finding) = ranked.first() {
 //!     assert_eq!(finding.times.total_ns(), finding.p95);
 //!     println!("{} calls, {} ns total; p95: CPU {} + READY {} + WAIT {} ns",
@@ -45,8 +43,8 @@
 //! # }
 //! ```
 //!
-//! A collector can receive several target graphs from the same trace. Use
-//! the returned `target_pid` to select the graph for details and stack indices.
+//! Findings and their evidence refer to the same supplied graph. Several
+//! selected processes can form one joined target through [`crate::Trace::analyze_targets`].
 //! Nested calls can cover the same work, so totals across findings are not additive.
 
 use crate::event::WakeReason;
@@ -72,7 +70,7 @@ pub use ready::{
     CompetitorStack, ReadyEvidence, ReadyInput, ReadyInterval, ReadyThread, SchedulingIndex,
 };
 use stacks::*;
-pub use subpaths::{LatencyCollector, LatencyFinding};
+pub use subpaths::{LatencyFinding, completed_latency_findings};
 
 #[derive(Clone, Copy, Default)]
 /// State durations in nanoseconds. READY and WAIT are distinct from CPU execution.

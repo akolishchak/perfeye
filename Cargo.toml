@@ -26,7 +26,6 @@ name = "perfeye"
 path = "src/lib.rs"
 
 [dependencies]
-rayon = "1"
 rustc-demangle = "0.1"
 pdb = "0.8"
 

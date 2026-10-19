@@ -74,6 +74,10 @@ fn delegated_reply_events() -> Vec<(Event, Vec<u64>)> {
 }
 
 fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
+    graph_with_targets(&[pid], events)
+}
+
+fn graph_with_targets(pids: &[i32], events: &[(Event, Vec<u64>)]) -> GraphBuilder {
     let mut trace_index = crate::trace_index::TraceIndex::default();
     for (event, stack) in events {
         if let Some(handle) = trace_index.event(event.clone()).unwrap() {
@@ -86,7 +90,7 @@ fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
         }
     }
     let workers = crate::workers::Workers::discover(&trace_index);
-    let mut graph = GraphBuilder::new(pid, "target".into(), &trace_index.threads)
+    let mut graph = GraphBuilder::for_targets(pids, &trace_index.threads)
         .with_recurring_waits(Arc::new(trace_index.recurring_waits()))
         .with_workers(Arc::new(workers));
     for (event, stack) in events {
@@ -101,6 +105,141 @@ fn graph_with_workers(pid: i32, events: &[(Event, Vec<u64>)]) -> GraphBuilder {
     }
     graph.finalize();
     graph
+}
+
+#[test]
+fn a_second_switch_in_does_not_supply_a_missing_cpu_switch_out() {
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (20, 2), (30, 2)]));
+    let mut index = crate::trace_index::TraceIndex::default();
+    let first = switch(10, 20, 10);
+    let mut second = switch(20, 30, 10);
+    second.cpu_id = 1;
+    let mut last = switch_with_reason(30, 10, 20, RunEnd::Blocked);
+    last.cpu_id = 1;
+    for event in [first, second, last] {
+        graph.event(event.clone()).unwrap();
+        index.event(event).unwrap();
+    }
+    assert_eq!(graph.target_cpu_work_ns(), 10);
+    assert_eq!(crate::findings::cpu_findings(&graph).total_ns, 10);
+    assert_eq!(
+        index
+            .process_summaries()
+            .iter()
+            .find(|process| process.process_id == 1)
+            .unwrap()
+            .cpu_ns,
+        10
+    );
+}
+
+#[test]
+fn joined_target_follows_internal_handoffs_and_external_dependencies() {
+    for dependency in [false, true] {
+        let mut graph =
+            GraphBuilder::for_targets(&[1, 3], &threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]))
+                .with_workers(Arc::default());
+        for event in [
+            wake(10, 20, 10),
+            switch_with_reason(12, 20, 10, RunEnd::Blocked),
+            wake(15, 10, 30),
+            switch_with_reason(16, 10, 30, RunEnd::Blocked),
+        ] {
+            graph.event(event).unwrap();
+        }
+        assert_eq!(graph.client_roots, 1);
+        if dependency {
+            for event in [
+                wake(17, 30, 40),
+                switch_with_reason(18, 30, 40, RunEnd::Blocked),
+                wake(19, 40, 30),
+                switch_with_reason(20, 40, 30, RunEnd::Blocked),
+            ] {
+                graph.event(event).unwrap();
+            }
+        }
+        for event in [
+            wake(21, 30, 10),
+            switch_with_reason(22, 30, 10, RunEnd::Blocked),
+            wake(30, 10, 20),
+            switch_with_reason(31, 10, 20, RunEnd::Blocked),
+        ] {
+            graph.event(event).unwrap();
+        }
+        let call = graph.confident_round_trips().next().unwrap();
+        assert_eq!((call.start_ns, call.response_wake_ns), (10, 30));
+        assert_eq!(graph.critical_path_ns(call), Some(20));
+        let mut expected = vec![(2, 20), (1, 10), (3, 30)];
+        if dependency {
+            expected.extend([(4, 40), (3, 30)]);
+        }
+        expected.extend([(1, 10), (2, 20)]);
+        assert_eq!(graph.round_trip_route(call), expected);
+        assert_eq!(graph.target_cpu_work_ns(), if dependency { 17 } else { 19 });
+    }
+}
+
+#[test]
+fn joined_target_waits_for_every_members_last_contribution_before_fallback() {
+    let mut graph = GraphBuilder::for_targets(&[1, 3], &threads(&[(10, 1), (20, 2), (30, 3)]))
+        .with_workers(Arc::default());
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 30),
+        switch_with_reason(16, 10, 30, RunEnd::Blocked),
+        switch_with_reason(25, 30, 20, RunEnd::Blocked),
+        wake(50, 20, 10),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let burst = graph.confident_fallback_bursts().next().unwrap();
+    assert_eq!((burst.start_ns, burst.end_ns), (10, 25));
+    assert_eq!(graph.fallback_critical_path_ns(burst), Some(15));
+}
+
+#[test]
+fn exiting_one_joined_member_keeps_other_members_calls_open() {
+    let mut graph = GraphBuilder::for_targets(&[1, 3], &threads(&[(10, 1), (20, 2), (30, 3)]))
+        .with_workers(Arc::default());
+    let mut exit = event(23, 10, EventKind::ProcessExit);
+    exit.process_id = 1;
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 30),
+        switch_with_reason(16, 10, 30, RunEnd::Blocked),
+        exit,
+        wake(30, 30, 20),
+        switch_with_reason(31, 30, 20, RunEnd::Blocked),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let call = graph.confident_round_trips().next().unwrap();
+    assert_eq!((call.start_ns, call.response_wake_ns), (10, 30));
+    assert!(graph.fallback_bursts.is_empty());
+    let mut exit = event(40, 30, EventKind::ProcessExit);
+    exit.process_id = 3;
+    graph.event(exit).unwrap();
+    graph.event(wake(50, 20, 30)).unwrap();
+    assert_eq!(graph.last_timestamp_ns, 40);
+}
+
+#[test]
+fn joined_dispatcher_and_worker_keep_the_delegated_result_after_acknowledgement() {
+    let mut events = delegated_reply_events();
+    for (event, _) in &mut events {
+        if event.thread_id == 11 {
+            event.process_id = 3;
+        }
+    }
+    let graph = graph_with_targets(&[1, 3], &events);
+    let call = graph.confident_round_trips().next().unwrap();
+    assert_eq!((call.start_ns, call.response_wake_ns), (10, 30));
+    assert_eq!(
+        graph.round_trip_route(call),
+        [(2, 20), (1, 10), (3, 11), (2, 20)]
+    );
 }
 
 #[test]
@@ -659,7 +798,7 @@ fn completing_a_nested_call_preserves_its_enclosing_request() {
     let resumed = &graph.nodes[graph.active_by_thread[&10]];
     assert_eq!(resumed.paths.len(), 1);
     let predecessor = resumed.paths[0].predecessor.as_ref().unwrap();
-    assert_eq!(graph.nodes[predecessor.node].thread_id, 30);
+    assert_eq!(graph.nodes[predecessor.node.get() - 1].thread_id, 30);
     assert_eq!(resumed.paths[0].score_before_ns, 10);
     for event in [
         switch_with_reason(21, 30, 10, RunEnd::Blocked),
@@ -692,7 +831,8 @@ fn scoped_and_context_branches_keep_their_own_predecessors() {
     let mut alternative = graph.nodes[node].paths[0].clone();
     alternative.linked = false;
     alternative.score_before_ns = 100;
-    graph.nodes[node].paths.push(alternative);
+    graph.nodes[node].paths =
+        vec![graph.nodes[node].paths[0].clone(), alternative].into_boxed_slice();
     graph.event(switch(15, 10, 10)).unwrap();
     graph.event(wake(20, 10, 20)).unwrap();
     let scoped = graph.completed_call_paths().next().unwrap();
@@ -1311,7 +1451,7 @@ fn worker_return_does_not_start_a_reverse_request() {
         let clients: HashSet<_> = ready
             .paths
             .iter()
-            .map(|path| graph.roots[path.root].client_thread_id)
+            .map(|path| graph.roots[path.root as usize].client_thread_id)
             .collect();
         assert_eq!(clients, HashSet::from([20]));
         assert!(ready.paths.iter().all(|path| !path.ambiguous));
@@ -1684,7 +1824,7 @@ fn ambiguous_target_path_stops_at_unlinked_repeated_wait() {
     let ready = graph.active_by_thread[&10];
     assert_eq!(graph.nodes[ready].paths.len(), 1);
     assert_eq!(
-        graph.roots[graph.nodes[ready].paths[0].root].client_thread_id,
+        graph.roots[graph.nodes[ready].paths[0].root as usize].client_thread_id,
         30
     );
     assert_eq!(
@@ -1711,7 +1851,7 @@ fn repeated_io_wait_keeps_prior_path_and_new_external_request_separate() {
     let clients: HashSet<_> = graph.nodes[ready]
         .paths
         .iter()
-        .map(|path| graph.roots[path.root].client_thread_id)
+        .map(|path| graph.roots[path.root as usize].client_thread_id)
         .collect();
     assert_eq!(clients, HashSet::from([20, 30]));
 }

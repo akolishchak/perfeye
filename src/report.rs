@@ -49,6 +49,7 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     cpu: CpuReport,
     latency_only: bool,
+    cpu_process: Option<i32>,
 }
 
 pub fn print_processes(trace_index: &TraceIndex, processes: &[ProcessSummary], limit: usize) {
@@ -85,8 +86,15 @@ pub fn print_analysis(
     println!();
     let heading = if prepared.latency_only {
         "LATENCY".to_owned()
+    } else if let Some(pid) = prepared.cpu_process {
+        format!("{} (pid {pid})", graph.process_name(pid))
     } else {
-        format!("{} (pid {})", graph.target_name, graph.target_pid)
+        let mut pids: Vec<_> = graph.target_pids.iter().copied().collect();
+        pids.sort_unstable();
+        pids.iter()
+            .map(|pid| format!("{} (pid {pid})", graph.process_name(*pid)))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     println!(
         "{} {heading} — {} trace",
@@ -97,6 +105,11 @@ pub fn print_analysis(
         let (expected_user, user_stacks, kernel_only_stacks) = graph
             .complete_nodes(StateKind::Run)
             .filter(|node| graph.is_target_node(node))
+            .filter(|node| {
+                prepared
+                    .cpu_process
+                    .is_none_or(|pid| node.process_id == pid)
+            })
             .filter(|node| node.user_stack_expected)
             .fold((0, 0, 0), |(expected, user, kernel), run| {
                 (

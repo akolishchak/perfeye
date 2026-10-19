@@ -1,7 +1,7 @@
 use super::*;
 
 /// Reconstruct the grouped contributions and p95 route for a collected finding.
-/// Use the graph whose target PID equals finding.target_pid.
+/// Use the same graph that supplied the finding.
 pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -> LatencyFindings {
     let links = graph_links(graph);
     let mut seen = HashSet::new();
@@ -53,7 +53,7 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
 }
 
 /// Reconstruct the p95 occurrence identified by a collected finding.
-/// `graph` must match `finding.target_pid`, and `links` must index that graph.
+/// `graph` must supply the finding, and `links` must index that graph.
 /// Returns the completed call, its timed states, and its ordered wake/block evidence.
 pub fn finding_path<'a>(
     graph: &'a GraphBuilder,

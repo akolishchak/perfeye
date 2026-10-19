@@ -10,7 +10,6 @@ struct Site {
 }
 
 struct LatencyRow {
-    target_pid: i32,
     path: String,
     count: usize,
     total: u64,
@@ -43,13 +42,12 @@ struct CpuRow {
 pub fn print_overview(
     trace: &PreparedTrace,
     trace_index: &TraceIndex,
-    targets: &[(&ProcessSummary, &GraphBuilder)],
+    graph: &GraphBuilder,
     repeated: &[Finding],
-    limit: usize,
-    detail_ids: &[(i32, bool)],
+    cpu_pids: &[i32],
 ) {
-    let mut latency = latency_rows(trace_index, targets, repeated);
-    let mut cpu = cpu_rows(trace_index, targets, limit);
+    let mut latency = latency_rows(trace_index, graph, repeated);
+    let mut cpu = cpu_rows(trace_index, cpu_pids);
     let mut requests = Vec::new();
     for site in latency
         .iter()
@@ -81,10 +79,8 @@ pub fn print_overview(
         });
     let resolved: HashMap<_, _> = requests.into_iter().zip(symbols).collect();
     let mut detail_rank = HashMap::new();
-    for (index, &(pid, cpu)) in detail_ids.iter().enumerate() {
-        if cpu {
-            detail_rank.entry(pid).or_insert(index + 1);
-        }
+    for (index, &pid) in cpu_pids.iter().enumerate() {
+        detail_rank.insert(pid, repeated.len() + index + 1);
     }
     println!("\n{}", color("LATENCY", BOLD));
     println!(
@@ -111,11 +107,7 @@ pub fn print_overview(
                 color(format!("{name} {text}"), style)
             }
         };
-        let detail = if detail_ids.get(index).map(|&(pid, _)| pid) == Some(row.target_pid) {
-            color(format!("  [detail #{}]", index + 1), THREAD)
-        } else {
-            String::new()
-        };
+        let detail = color(format!("  [detail #{}]", index + 1), THREAD);
         println!(
             "  {} {}{detail}",
             color(format!("{}.", index + 1), BOLD),
@@ -233,23 +225,14 @@ pub fn print_overview(
 
 fn latency_rows(
     trace_index: &TraceIndex,
-    targets: &[(&ProcessSummary, &GraphBuilder)],
+    graph: &GraphBuilder,
     findings: &[Finding],
 ) -> Vec<LatencyRow> {
     let mut rows = Vec::new();
-    let mut links = HashMap::new();
+    let links = graph_links(graph);
     let mut scheduling = None;
     for finding in findings {
-        let Some((graph_index, (_, graph))) = targets
-            .iter()
-            .enumerate()
-            .find(|(_, (_, graph))| graph.target_pid == finding.target_pid)
-        else {
-            continue;
-        };
-        let boundary_links = links
-            .entry(graph_index)
-            .or_insert_with(|| graph_links(graph));
+        let boundary_links = &links;
         let Some((trip, path, _)) = finding_path(graph, boundary_links, finding) else {
             continue;
         };
@@ -353,7 +336,6 @@ fn latency_rows(
             }
         });
         rows.push(LatencyRow {
-            target_pid: graph.target_pid,
             path: finding
                 .route
                 .iter()
@@ -403,20 +385,9 @@ fn site_from_node(node: &crate::graph::Node) -> Site {
     }
 }
 
-fn cpu_rows(
-    trace_index: &TraceIndex,
-    targets: &[(&ProcessSummary, &GraphBuilder)],
-    limit: usize,
-) -> Vec<CpuRow> {
-    let mut processes: Vec<_> = targets.iter().map(|(summary, _)| *summary).collect();
-    processes.sort_by_key(|summary| (std::cmp::Reverse(summary.cpu_ns), summary.process_id));
-    processes.dedup_by_key(|summary| summary.process_id);
-    let pids: Vec<_> = processes
-        .iter()
-        .take(limit)
-        .map(|process| process.process_id)
-        .collect();
-    thread_cpu_usage(trace_index, &pids, 2)
+fn cpu_rows(trace_index: &TraceIndex, pids: &[i32]) -> Vec<CpuRow> {
+    let processes = trace_index.process_summaries();
+    thread_cpu_usage(trace_index, pids, 2)
         .into_iter()
         .map(|usage| {
             let process = processes

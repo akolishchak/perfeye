@@ -4,7 +4,7 @@ A **worker receive wait** is a repeated blocking site where a thread waits for
 its next job. An **internal wait** occurs after a job starts and before it ends.
 Distinguishing them prevents a completed job from absorbing the worker's idle
 time and subsequent jobs. This discovery runs once over the trace's
-TraceIndex; every target graph reuses it. It uses thread identities, explicit
+TraceIndex; the joined graph reuses it. It uses thread identities, explicit
 wakes, and full raw stacks, not symbols or process names.
 
 ## Identify receive waits

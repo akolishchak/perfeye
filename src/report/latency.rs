@@ -35,12 +35,14 @@ pub fn prepare_automatic_cpu_analysis(
     trace_index: &TraceIndex,
     graph: &GraphBuilder,
     limit: usize,
+    pid: i32,
 ) -> PreparedReport {
     PreparedReport {
-        cpu: prepare_cpu_report(graph, trace_index.duration_ns(), limit),
+        cpu: prepare_cpu_report(graph, trace_index.duration_ns(), limit, Some(pid)),
         latency: LatencyCandidates::default(),
         selected_patterns: Vec::new(),
         latency_only: false,
+        cpu_process: Some(pid),
     }
 }
 
@@ -70,9 +72,10 @@ fn prepare_report(
         cpu: if latency_only {
             CpuReport::default()
         } else {
-            prepare_cpu_report(graph, trace_index.duration_ns(), limit)
+            prepare_cpu_report(graph, trace_index.duration_ns(), limit, None)
         },
         latency_only,
+        cpu_process: None,
     }
 }
 

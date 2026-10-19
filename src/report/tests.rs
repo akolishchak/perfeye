@@ -353,12 +353,45 @@ fn recorded_summary_and_details_use_the_same_calls() {
     let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
     let selection =
         crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
-    for (index, finding) in selection.subpaths.iter().enumerate() {
-        let detail = &selection.details[index];
-        assert_eq!(detail.kind, crate::selection::DetailKind::Latency);
-        assert_eq!(detail.finding, Some(index));
-        let graph = &selection.analyses[detail.index].graph;
-        assert_eq!(graph.target_pid, finding.target_pid);
+    let graph = &selection.analysis.graph;
+    let cpu = cpu_findings(graph);
+    assert_eq!(cpu.total_ns, graph.target_cpu_work_ns());
+    for process in &selection.analysis.summary.processes {
+        assert_eq!(
+            cpu.threads
+                .iter()
+                .filter(|thread| thread.process_id == process.process_id)
+                .map(|thread| thread.cpu_ns)
+                .sum::<u64>(),
+            process.cpu_ns,
+            "CPU mismatch for {} (pid {})",
+            process.process_name,
+            process.process_id,
+        );
+    }
+    for &pid in &selection.cpu_pids {
+        let prepared = prepare_automatic_cpu_analysis(trace.index(), graph, 3, pid);
+        assert_eq!(prepared.cpu_process, Some(pid));
+        assert!(
+            prepared
+                .cpu
+                .threads
+                .iter()
+                .all(|thread| thread.process_id == pid)
+        );
+        assert_eq!(
+            prepared.cpu.total_ns,
+            selection
+                .analysis
+                .summary
+                .processes
+                .iter()
+                .find(|process| process.process_id == pid)
+                .unwrap()
+                .cpu_ns
+        );
+    }
+    for finding in &selection.findings {
         let prepared = prepare_latency_finding(trace.index(), graph, finding);
         assert!(prepared.latency_only);
         assert!(prepared.cpu.threads.is_empty());
@@ -399,7 +432,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
     }
     eprintln!(
         "Checked {} matching summary/detail findings",
-        selection.subpaths.len()
+        selection.findings.len()
     );
 }
 
@@ -409,49 +442,44 @@ fn recorded_report_routes_match_their_timed_steps() {
     let path = std::env::var_os("PERFEYE_REPORT_TRACE").expect("PERFEYE_REPORT_TRACE");
     let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
     let mut checked = 0;
-    for process in trace.processes() {
-        if !trace.eligible_processes().contains(&process.process_id) {
-            continue;
-        }
-        let analysis = trace.analyze_target(process.process_id).unwrap();
-        let graph = &analysis.graph;
-        for pattern in latency_candidates(graph).patterns {
-            assert_eq!(
-                pattern
-                    .visits
-                    .iter()
-                    .map(|work| work.times.total_ns())
-                    .sum::<u64>(),
-                pattern.total_span_ns
-            );
-            for route in pattern.routes.values() {
-                assert_eq!(route.visits.len(), pattern.visits.len());
-                for (&id, work) in route.visits.iter().zip(&pattern.visits) {
+    let selection =
+        crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
+    let graph = &selection.analysis.graph;
+    for pattern in latency_candidates(graph).patterns {
+        assert_eq!(
+            pattern
+                .visits
+                .iter()
+                .map(|work| work.times.total_ns())
+                .sum::<u64>(),
+            pattern.total_span_ns
+        );
+        for route in pattern.routes.values() {
+            assert_eq!(route.visits.len(), pattern.visits.len());
+            for (&id, work) in route.visits.iter().zip(&pattern.visits) {
+                assert!(
+                    work.contributors
+                        .keys()
+                        .all(|key| { key.process_id == graph.nodes[id].process_id })
+                );
+            }
+            for boundary in &route.boundaries {
+                if let BoundaryEvidence::Wake {
+                    kind: BoundaryKind::Wake,
+                    site,
+                } = *boundary
+                    && graph.wake_sites[site].thread_id != graph.wake_sites[site].wakee_thread_id
+                {
                     assert!(
-                        work.contributors
-                            .keys()
-                            .all(|key| { key.process_id == graph.nodes[id].process_id })
+                        route
+                            .visits
+                            .iter()
+                            .any(|&id| { graph.thread_wake_site_for_ready(id) == Some(site) })
                     );
                 }
-                for boundary in &route.boundaries {
-                    if let BoundaryEvidence::Wake {
-                        kind: BoundaryKind::Wake,
-                        site,
-                    } = *boundary
-                        && graph.wake_sites[site].thread_id
-                            != graph.wake_sites[site].wakee_thread_id
-                    {
-                        assert!(
-                            route
-                                .visits
-                                .iter()
-                                .any(|&id| { graph.thread_wake_site_for_ready(id) == Some(site) })
-                        );
-                    }
-                }
             }
-            checked += 1;
         }
+        checked += 1;
     }
     eprintln!("Checked timings and waking threads in {checked} report groups");
 }
@@ -539,7 +567,7 @@ fn automatic_cpu_analysis_skips_latency_and_scheduling() {
     }
     graph.finalize();
     assert!(!graph.fallback_bursts.is_empty());
-    let prepared = prepare_automatic_cpu_analysis(&trace_index, &graph, 3);
+    let prepared = prepare_automatic_cpu_analysis(&trace_index, &graph, 3, 1);
     assert!(prepared.latency.patterns.is_empty());
     assert!(prepared.selected_patterns.is_empty());
     assert!(
@@ -754,13 +782,8 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         .collect();
     print_latency_diagnoses(&trace_index, &graph, &prepared, &requests, &symbols);
 
-    // A latency path can be supplied by a different process's graph. Its
-    // heading, target role and CPU statistics must not come from that graph.
-    let mut accumulator = LatencyCollector::default();
-    accumulator.add_graph(&graph);
-    let finding = accumulator.findings(1).remove(0);
-    graph.target_pid = 3;
-    graph.target_name = "unrelated".into();
+    // Summary and detail share the same graph; latency details contain no CPU report.
+    let finding = completed_latency_findings(&graph, 1).remove(0);
     let prepared = prepare_latency_finding(&trace_index, &graph, &finding);
     assert!(prepared.cpu.threads.is_empty());
     print_analysis(&trace_index, &graph, &prepared, &requests, &symbols, false);

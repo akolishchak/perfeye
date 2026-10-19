@@ -3,6 +3,8 @@
 //! [`Trace::open`] reads thread metadata, CPU intervals, and wakes.
 //! [`Trace::index`] provides these measurements through [`trace_index::TraceIndex`].
 //! [`Trace::analyze_target`] reconstructs linked activity for a chosen process.
+//! [`Trace::analyze_targets`] treats several selected processes as one target,
+//! building their states and calls in a single graph.
 //! [`findings`] groups completed paths and measures CPU usage. READY is time
 //! a thread could run but had to wait for a CPU; its competition evidence is optional.
 //! The library returns data and errors without printing. Stacks remain raw

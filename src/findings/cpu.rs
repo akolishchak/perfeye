@@ -99,7 +99,7 @@ pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
     let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
     for run in graph
         .complete_nodes(StateKind::Run)
-        .filter(|node| graph.is_target_node(node))
+        .filter(|node| graph.is_target_node(node) && node.run_end.is_some())
     {
         // Count measured CPU before checking capture coverage or switch-out reason.
         // Missing stacks affect code location, not the thread's execution total.

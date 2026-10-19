@@ -49,17 +49,16 @@ stacks remain distinct. Reused OS thread IDs receive separate internal
 identities; reports retain the original IDs. Lost or inconsistent events are
 reported and limit which paths can be reconstructed.
 
-Each analyzed process is a **target**. Its graph starts with the target's
-threads and follows calls into other processes. A path can therefore include
-substantial time outside the target. Each graph reads the events again and
-uses the TraceIndex, reply checks, and worker information computed once for
-the trace:
+The selected processes form one **target**. A single graph tracks all their
+threads and follows calls into processes outside that set. Calls retain the
+identity and contribution of every participating process. The graph reads
+the events once more, using the TraceIndex, reply checks, and worker information:
 
 ```mermaid
 flowchart TB
     T["Trace events and stacks"] --> I["TraceIndex"]
     I --> W["Identify replies and worker boundaries"]
-    T -->|events read again| G["Graph for each target"]
+    T -->|events read again| G["One graph for the selected processes"]
     I --> G
     W --> G
     I --> C["Measured CPU totals"]
@@ -74,10 +73,13 @@ fixed throughout the call; the thread causing each subsequent wake can change.
 
 The target determines which starting wakes the graph considers:
 
-- Another process waking the target can start an **outer call**.
-- The target waking another process can start a **nested call**.
+- A process outside the target waking a selected process can start an **outer call**.
+- A selected process waking a process outside the target can start a **nested call**.
 - A wake identified as starting a new worker job can start a call, including
   within one process. Section 3 explains how jobs are identified.
+
+Wakes between selected processes are internal target activity. The worker rules
+still recognize separate calls within that activity.
 
 A thread can handle several calls during a trace. When a wake starts a new
 call, perfeye tracks it separately from unfinished calls involving the same
@@ -269,8 +271,8 @@ expected to reply to the previous call:
 - If so, perfeye keeps following the previous call until that reply.
 - Otherwise, perfeye ends the previous call at the saved point.
 
-Target-process exit also confirms the saved end. The reported duration stops
-at the saved point, even when confirmation comes later.
+Exit of all selected processes also confirms the saved end. The reported
+duration stops at the saved point, even when confirmation comes later.
 
 The target may pass work to a helper in another process and then block. If
 the call is reported as a fallback, it ends at the target's last activity,
@@ -301,18 +303,16 @@ being displayed. Groups can look alike in a report when a deeper frame or
 another wake or block differs. Calls missing a required stack are excluded
 from grouping; their measured CPU usage remains counted.
 
-A target graph may contain several paths for the same call. That call may
-also appear in graphs built for other targets. Perfeye keeps the longest
-duplicate within each graph, then uses one
-graph for each group: the graph with the greatest summed call time. Keeping
-the whole group from one graph makes its totals and detailed paths consistent.
+Repeated saved completions of the same recorded call count as one occurrence.
+Separate activations remain separate occurrences, even when their stacks match.
+All groups come from the same graph; summary statistics and detailed evidence
+therefore refer to the same calls.
 The [grouping rules](docs/path-findings.md#7-group-repeated-calls-and-rank-them)
 give the exact occurrence matching criteria.
 
-A finding's target identifies the graph that supplied it. The path time
-includes CPU, READY, and WAIT on every process in that path. Separate calls,
-including nested calls, can overlap and include the same work; totals across
-groups are therefore not additive.
+The path time includes CPU, READY, and WAIT on every process in that path.
+Separate calls, including nested calls, can overlap and include the same work;
+totals across groups are therefore not additive.
 
 Automatic mode ranks completed-call groups by total path time. Explicit
 process analysis also includes fallbacks and selects unusually slow individual

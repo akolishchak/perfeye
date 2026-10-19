@@ -143,7 +143,7 @@ layouts, compressed traces, and timestamp regressions stop analysis.
 
 During the initial read, the reader converts records into common events and
 reconstructs captured user stacks. It sends these to the TraceIndex while also
-saving them in a private temporary file. Each target graph reads that file,
+saving them in a private temporary file. The joined graph reads that file once,
 avoiding repeated decoding and stack reconstruction from `perf.data`. Analysis
 does not run `perf script`.
 

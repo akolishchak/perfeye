@@ -96,7 +96,7 @@ image metadata, and unmapped addresses. PDB inline call chains are not expanded.
 
 The reader loads the ETL into memory once. Events are stored in separate CPU
 buffers, so it lists their byte positions and sorts that list by event time.
-The TraceIndex pass and each target graph pass follow this same list, reading
+The TraceIndex pass and the joined graph pass follow this same list, reading
 the corresponding bytes and converting them into common events. File loading
 and sorting happen once; event conversion happens on each pass.
 
