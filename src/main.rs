@@ -124,6 +124,7 @@ fn run() -> Result<(), String> {
             graph::format_duration(options.from_ns)
         );
     }
+    report::print_trace_coverage(scan.index());
     let processes = scan.processes();
     if options.list_only {
         report::print_processes(scan.index(), processes, options.top);
@@ -149,6 +150,7 @@ fn run() -> Result<(), String> {
             graph,
             &result.findings,
             &result.cpu_pids,
+            options.top,
         );
         for (rank, finding) in result.findings.iter().enumerate() {
             println!("\nDETAIL #{} — selected for latency", rank + 1);

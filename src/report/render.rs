@@ -6,48 +6,35 @@ struct RenderContext<'a> {
     resolved: &'a HashMap<SymbolRequest, &'a Option<String>>,
 }
 
-pub(super) fn expanded_visits(pattern: &LatencyPattern) -> Vec<usize> {
-    let largest = pattern
-        .visits
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, work)| work.times.total_ns())
-        .map(|(index, _)| index);
-    pattern
-        .visits
-        .iter()
-        .enumerate()
-        .filter(|(index, work)| {
-            work.times.total_ns() > 0
-                && (Some(*index) == largest
-                    || work.times.total_ns().saturating_mul(100)
-                        >= pattern
-                            .total_span_ns
-                            .saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT))
-        })
-        .map(|(index, _)| index)
-        .collect()
-}
-
 pub(super) fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
     pattern.representative_route()
 }
 
 pub(super) fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
+    let largest = work
+        .times
+        .run_ns
+        .max(work.times.ready_ns)
+        .max(work.times.wait_ns);
     let parts: Vec<_> = [StateKind::Run, StateKind::Ready, StateKind::Wait]
         .into_iter()
         .filter(|kind| work.times.get(*kind) > 0)
         .map(|kind| {
+            let text = format!(
+                "{} {}",
+                if kind == StateKind::Run {
+                    "CPU"
+                } else {
+                    kind.label()
+                },
+                format_duration(work.times.get(kind) / count.max(1) as u64)
+            );
             color(
-                format_args!(
-                    "{} {}",
-                    if kind == StateKind::Run {
-                        "CPU"
-                    } else {
-                        kind.label()
-                    },
-                    format_duration(work.times.get(kind) / count.max(1) as u64)
-                ),
+                if work.times.get(kind) == largest {
+                    format!("[{text}]")
+                } else {
+                    text
+                },
                 state_color(kind),
             )
         })
@@ -83,8 +70,24 @@ pub(super) fn print_latency_diagnoses(
             println!();
         }
         let pattern = &prepared.latency.patterns[index];
+        let Some(route) = representative_route(pattern) else {
+            continue;
+        };
+        let fallback = if route.boundaries.iter().any(|boundary| {
+            matches!(
+                boundary,
+                BoundaryEvidence::Wake {
+                    kind: BoundaryKind::Completion,
+                    ..
+                }
+            )
+        }) {
+            ""
+        } else {
+            " — fallback (no reply captured)"
+        };
         println!(
-            "  {} {} occurrence(s) — average {}; p95 {}; worst {}; total impact {}",
+            "  {} {} occurrence(s) — average {}; p95 {}; worst {}; total impact {}{fallback}",
             color(format_args!("#{:<2}", rank + 1), BOLD),
             pattern.count,
             color(
@@ -95,9 +98,6 @@ pub(super) fn print_latency_diagnoses(
             format_duration(pattern.max_span_ns),
             format_duration(pattern.total_span_ns),
         );
-        let Some(route) = representative_route(pattern) else {
-            continue;
-        };
         println!(
             "      {}",
             color(
@@ -149,9 +149,8 @@ pub(super) fn print_latency_diagnoses(
             &resolved,
             "          ",
         );
-        let expanded = expanded_visits(pattern);
         let mut last_thread = caller;
-        for (visit, (&node_id, work)) in route.visits.iter().zip(&pattern.visits).enumerate() {
+        for (&node_id, work) in route.visits.iter().zip(&pattern.visits) {
             let node = &graph.nodes[node_id];
             let receiver = (node.process_id, node.thread_id);
             // A wait can be the selected timed branch even though another thread ends it.
@@ -168,19 +167,6 @@ pub(super) fn print_latency_diagnoses(
                 label(receiver),
                 visit_summary(work, pattern.count, pattern.total_span_ns)
             );
-            if expanded.contains(&visit) {
-                print_visit_evidence(
-                    &RenderContext {
-                        trace_index,
-                        graph,
-                        resolved: &resolved,
-                    },
-                    work,
-                    receiver,
-                    pattern.count,
-                    work.ready.as_deref(),
-                );
-            }
             last_thread = receiver;
         }
         if let Some((_, completion)) = wakes
@@ -199,6 +185,19 @@ pub(super) fn print_latency_diagnoses(
         } else {
             println!("        fallback ends when the target blocks");
         }
+        println!("      Evidence across the path (averages per occurrence):");
+        let work = &prepared.evidence[rank];
+        print_visit_evidence(
+            &RenderContext {
+                trace_index,
+                graph,
+                resolved: &resolved,
+            },
+            work,
+            caller,
+            pattern.count,
+            work.ready.as_deref(),
+        );
     }
     if prepared.latency.patterns.is_empty() {
         println!("  No reconstructable critical path is available.");
@@ -231,6 +230,18 @@ fn print_visit_evidence(
         resolved,
     } = context;
     for kind in material_states(work) {
+        println!(
+            "        {} total: {} per occurrence",
+            color(
+                if kind == StateKind::Run {
+                    "CPU"
+                } else {
+                    kind.label()
+                },
+                state_color(kind)
+            ),
+            format_duration(work.times.get(kind) / count.max(1) as u64),
+        );
         if kind == StateKind::Ready {
             print_scheduling_competition(
                 trace_index,
@@ -246,11 +257,17 @@ fn print_visit_evidence(
             let node = &graph.nodes[contributor.representative_node];
             if (node.process_id, node.thread_id) != displayed_thread {
                 println!(
-                    "        evidence from {}",
+                    "        evidence from {} — {} {} per occurrence",
                     color(
                         thread_label(trace_index, graph, node.process_id, node.thread_id),
                         THREAD
-                    )
+                    ),
+                    format_duration(contributor.total_ns / count.max(1) as u64),
+                    if kind == StateKind::Run {
+                        "CPU"
+                    } else {
+                        kind.label()
+                    },
                 );
             }
             if kind == StateKind::Run {

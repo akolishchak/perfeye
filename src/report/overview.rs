@@ -10,7 +10,7 @@ struct Site {
 }
 
 struct LatencyRow {
-    path: String,
+    path: Vec<String>,
     count: usize,
     total: u64,
     median: u64,
@@ -45,9 +45,10 @@ pub fn print_overview(
     graph: &GraphBuilder,
     repeated: &[Finding],
     cpu_pids: &[i32],
+    cpu_thread_limit: usize,
 ) {
     let mut latency = latency_rows(trace_index, graph, repeated);
-    let mut cpu = cpu_rows(trace_index, cpu_pids);
+    let mut cpu = cpu_rows(trace_index, cpu_pids, cpu_thread_limit.min(2));
     let mut requests = Vec::new();
     for site in latency
         .iter()
@@ -84,17 +85,20 @@ pub fn print_overview(
     }
     println!("\n{}", color("LATENCY", BOLD));
     println!(
-        "  Completed wake-linked calls, including nested worker calls, ranked by total time. Overlapping calls are not additive."
+        "  Completed wake-linked calls ranked by total time; target and invoked work contribute at least 5% of each path. Overlapping calls are not additive."
     );
     println!(
         "  {}",
         color(
-            "Paths and CPU/READY/WAIT use the p95 occurrence; details follow the same order.",
+            "CPU/READY/WAIT are totals across occurrences; paths and segment evidence show the p95 occurrence.",
             DIM
         )
     );
+    println!(
+        "  [sequence] × count folds adjacent repeats. Long routes show their ends; details retain every step."
+    );
     if latency.is_empty() {
-        println!("  No completed call with captured boundary stacks.");
+        println!("  No completed call meets the target-share and boundary-stack requirements.");
     }
     for (index, row) in latency.drain(..).enumerate() {
         let values = [row.times.run_ns, row.times.ready_ns, row.times.wait_ns];
@@ -108,13 +112,21 @@ pub fn print_overview(
             }
         };
         let detail = color(format!("  [detail #{}]", index + 1), THREAD);
+        let mut line = format!("  {}. ", index + 1);
+        for (part, text) in row.path.iter().enumerate() {
+            if part > 0 {
+                if line.chars().count() + text.chars().count() + 3 > 110 {
+                    println!("{}", color(&line, THREAD));
+                    line = "     → ".to_owned();
+                } else {
+                    line.push_str(" → ");
+                }
+            }
+            line.push_str(text);
+        }
+        println!("{}{detail}", color(line, THREAD));
         println!(
-            "  {} {}{detail}",
-            color(format!("{}.", index + 1), BOLD),
-            color(&row.path, THREAD)
-        );
-        println!(
-            "     {} · {} · {} · {}",
+            "     {} · totals: {} · {} · {}",
             latency_cell(&row),
             state("CPU", row.times.run_ns, CPU),
             state("READY", row.times.ready_ns, READY),
@@ -130,19 +142,19 @@ pub fn print_overview(
         if row.largest_segment.is_some() || row.unlinked_wait > row.p95 / 2 {
             let mut evidence = Vec::new();
             if let Some(dominant) = row.dominant {
-                evidence.push(format!("{} {dominant}", color("most time:", DIM)));
+                evidence.push(format!("{} {dominant}", color("p95 most time:", DIM)));
             }
             if let Some(segment) = row.largest_segment {
                 evidence.push(format!(
                     "{} {segment}{}",
-                    color("largest single segment:", DIM),
+                    color("p95 largest segment:", DIM),
                     site.map_or(String::new(), |site| format!(" at {site}")),
                 ));
             }
             if row.unlinked_wait > row.p95 / 2 {
                 evidence.push(format!(
                     "{} timer/interrupt wake; no waking thread recorded",
-                    color("dominant wait:", WAIT)
+                    color("p95 dominant wait:", WAIT)
                 ));
             }
             for item in evidence {
@@ -336,21 +348,7 @@ fn latency_rows(
             }
         });
         rows.push(LatencyRow {
-            path: finding
-                .route
-                .iter()
-                .map(|&(pid, tid)| {
-                    format!(
-                        "{}({pid}/{})",
-                        trace_index
-                            .threads
-                            .get(&tid)
-                            .map_or("<unknown>", |info| info.process_name.as_str()),
-                        trace_index.native_thread_id(tid)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" → "),
+            path: route_parts(trace_index, &finding.route),
             count: finding.count,
             total: finding.total,
             median: finding.median,
@@ -385,9 +383,9 @@ fn site_from_node(node: &crate::graph::Node) -> Site {
     }
 }
 
-fn cpu_rows(trace_index: &TraceIndex, pids: &[i32]) -> Vec<CpuRow> {
+fn cpu_rows(trace_index: &TraceIndex, pids: &[i32], limit: usize) -> Vec<CpuRow> {
     let processes = trace_index.process_summaries();
-    thread_cpu_usage(trace_index, pids, 2)
+    thread_cpu_usage(trace_index, pids, limit)
         .into_iter()
         .map(|usage| {
             let process = processes
@@ -443,6 +441,62 @@ fn cpu_rows(trace_index: &TraceIndex, pids: &[i32]) -> Vec<CpuRow> {
             }
         })
         .collect()
+}
+
+fn route_parts(trace_index: &TraceIndex, route: &[(i32, u64)]) -> Vec<String> {
+    let label = |&(pid, tid): &(i32, u64)| {
+        format!(
+            "{}({pid}/{})",
+            trace_index
+                .threads
+                .get(&tid)
+                .map_or("<unknown>", |info| info.process_name.as_str()),
+            trace_index.native_thread_id(tid)
+        )
+    };
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < route.len() {
+        // Bound the repeat search; long or unique sequences remain fully visible.
+        let (width, count) = (1..=32.min((route.len() - at) / 2))
+            .filter_map(|width| {
+                let count = route[at..]
+                    .chunks_exact(width)
+                    .take_while(|part| *part == &route[at..at + width])
+                    .count();
+                (count > 1).then_some((width, count))
+            })
+            .max_by_key(|&(width, count)| (width * (count - 1), std::cmp::Reverse(width)))
+            .unwrap_or((1, 1));
+        if count > 1 {
+            for (index, thread) in route[at..at + width].iter().enumerate() {
+                parts.push(format!(
+                    "{}{}{}",
+                    if index == 0 { "[" } else { "" },
+                    label(thread),
+                    if index + 1 == width {
+                        format!("] × {count}")
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        } else {
+            parts.push(label(&route[at]));
+        }
+        at += width * count;
+    }
+    if parts.len() > 12 {
+        // Keep the overview bounded; the linked detail prints the complete route.
+        let mut ends = route_parts(trace_index, &route[..4]);
+        ends.push(format!(
+            "… {} intermediate visits; full path in detail …",
+            route.len() - 8
+        ));
+        ends.extend(route_parts(trace_index, &route[route.len() - 4..]));
+        return ends;
+    }
+    parts
 }
 
 fn clip(text: &str, width: usize) -> String {
@@ -576,4 +630,34 @@ fn location(
         !symbol.starts_with("ntoskrnl.exe!") && !symbol.starts_with("kernel_task!")
     })?;
     Some(clip(chosen, 65))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_folds_only_adjacent_exact_thread_sequences() {
+        let index = TraceIndex::default();
+        let route = [(1, 10), (2, 20), (1, 10), (2, 20), (1, 10), (3, 30)];
+        assert_eq!(
+            route_parts(&index, &route),
+            [
+                "[<unknown>(1/10)",
+                "<unknown>(2/20)] × 2",
+                "<unknown>(1/10)",
+                "<unknown>(3/30)",
+            ]
+        );
+        assert_eq!(
+            route_parts(&index, &[(1, 10), (2, 20), (1, 11), (2, 20)]).len(),
+            4
+        );
+        let long: Vec<_> = (0..100).map(|tid| (1, tid)).collect();
+        let parts = route_parts(&index, &long);
+        assert_eq!(parts.len(), 9);
+        assert!(parts[4].contains("92 intermediate visits"));
+        assert_eq!(parts.first().unwrap(), "<unknown>(1/0)");
+        assert_eq!(parts.last().unwrap(), "<unknown>(1/99)");
+    }
 }

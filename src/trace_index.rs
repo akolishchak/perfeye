@@ -127,6 +127,9 @@ pub struct TraceIndex {
     pub stack_errors: u64,
     /// All context-switch records, including self-switches.
     pub switch_events: u64,
+    /// First and last context-switch timestamps in the full trace, including self-switches.
+    /// These bounds do not establish that every CPU or event was captured between them.
+    pub switch_range_ns: Option<(u64, u64)>,
     /// Switch records naming the same outgoing and incoming thread.
     pub self_switch_events: u64,
     /// Recorded kernel-stack headers.
@@ -418,6 +421,12 @@ impl EventConsumer for TraceIndex {
         } = event.kind
         {
             self.switch_events += 1;
+            self.switch_range_ns = Some(
+                self.switch_range_ns
+                    .map_or((event.timestamp_ns, event.timestamp_ns), |(first, last)| {
+                        (first.min(event.timestamp_ns), last.max(event.timestamp_ns))
+                    }),
+            );
             if next_thread == event.thread_id {
                 self.self_switch_events += 1;
                 return Ok(None);
@@ -615,6 +624,25 @@ mod tests {
         assert_eq!(trace_index.run_slices[0].start_ns, 10);
         assert_eq!(trace_index.run_slices[0].end_ns, 20);
         assert!(!trace_index.run_slices[0].preempted);
+    }
+
+    #[test]
+    fn switch_bounds_include_self_switches_and_exclude_metadata_tail() {
+        let mut index = TraceIndex::default();
+        for e in [
+            event(0, 20, EventKind::Other),
+            switch(10, 20, 10, 2),
+            switch(20, 10, 20, 1),
+            switch(30, 20, 20, 2),
+            event(100, 20, EventKind::Other),
+        ] {
+            index.event(e).unwrap();
+        }
+        assert_eq!(index.switch_range_ns, Some((10, 30)));
+        assert_eq!(index.duration_ns(), 100);
+        index.retain_from(25);
+        assert_eq!(index.switch_range_ns, Some((10, 30)));
+        assert_eq!(index.duration_ns(), 75);
     }
 
     #[test]

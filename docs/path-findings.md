@@ -98,6 +98,12 @@ CPU interval is counted once, irrespective of how many paths contain it.
 
 ## 7. Group repeated calls and rank them
 
+Before grouping, require at least 5% of each path's CPU + READY + WAIT time to
+belong to the selected target or work it invokes, including further delegation.
+Returning to an outside caller ends that contribution; its subsequent work
+does not inherit the target's contribution. The same filter applies when
+collecting summary groups and reconstructing their detailed occurrences.
+
 A group compares the initial caller PID, completion mode, and every ordered
 activation, blocking, waking, and completion boundary. Each boundary includes
 the participating process IDs and its **full raw stack**: user frames when
@@ -118,16 +124,16 @@ and reply wake count once, using their longest accepted path. Separate
 activations remain separate occurrences. Call samples hold references to the
 graph; complete routes are reconstructed for the selected p95 occurrences.
 
-Groups rank by summed path time. The ranking selects an actual p95 occurrence
-and preserves its complete route and state measurements together. The median
+Groups rank by summed path time. CPU/READY/WAIT are summed across the group's
+occurrences. The ranking selects an actual p95 occurrence for its route. The median
 averages the middle two durations for an even count; p95 selects the duration
 at index `ceil(0.95 × (count − 1))` in ascending order.
 
 ## 8. Present the same finding in summary and detail
 
 The automatic latency summary and its numbered detail use the same group and
-p95 route. Summary CPU/READY/WAIT belong to that occurrence; detail contributions
-are averages over the group. Adjacent intervals on one thread form one step,
+p95 route. Summary CPU/READY/WAIT are totals across the group; detail contributions
+are averages over the same occurrences. Adjacent intervals on one thread form one step,
 split when another thread wakes it. If that waker is not already in the timed
 sequence, insert its recorded identity before the resumed thread, without
 inventing a duration for it.
@@ -136,9 +142,8 @@ All steps remain ordered; large contributions receive stack and scheduling
 evidence. The summary shows the initial caller's call location, and the detail
 shows its activation stack. Latency details describe the selected call, not all
 activity in the joined target. Process CPU totals have separate
-details. Explicit process analysis
-also reports fallback groups; its group selection covers total, p95, and worst
-time. Automatic latency ranking includes completed calls.
+details. Explicit process analysis also reports fallback groups. Both modes use
+the same completed-call checks and rank their eligible groups by total time.
 
 Nested calls can cover the same work, so totals across groups are not additive.
 Scheduler wakes identify who made a thread runnable, not a message or request

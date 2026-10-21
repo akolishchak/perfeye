@@ -10,8 +10,8 @@
 //!
 //! [`completed_latency_findings`] ranks completed calls by their summed recorded time.
 //! [`latency_findings`] also includes fallbacks without a confirmed reply.
-//! A finding's `total` covers all its occurrences; `times` describes only its
-//! 95th-percentile occurrence. Its `route` includes recorded waking threads,
+//! A finding's `total` and CPU/READY/WAIT `times` cover all its occurrences.
+//! Its `route` describes the p95 occurrence and includes recorded waking threads,
 //! while [`finding_path`] supplies the timed states of that same occurrence.
 //!
 //! ```no_run
@@ -23,8 +23,8 @@
 //! let target = trace.analyze_target(1234)?;
 //! let ranked = completed_latency_findings(&target.graph, 1);
 //! if let Some(finding) = ranked.first() {
-//!     assert_eq!(finding.times.total_ns(), finding.p95);
-//!     println!("{} calls, {} ns total; p95: CPU {} + READY {} + WAIT {} ns",
+//!     assert_eq!(finding.times.total_ns(), finding.total);
+//!     println!("{} calls, {} ns total; totals: CPU {} + READY {} + WAIT {} ns",
 //!         finding.count, finding.total, finding.times.run_ns,
 //!         finding.times.ready_ns, finding.times.wait_ns);
 //!     println!("Recorded route: {:?}", finding.route);

@@ -41,6 +41,7 @@ pub fn prepare_automatic_cpu_analysis(
         cpu: prepare_cpu_report(graph, trace_index.duration_ns(), limit, Some(pid)),
         latency: LatencyCandidates::default(),
         selected_patterns: Vec::new(),
+        evidence: Vec::new(),
         latency_only: false,
         cpu_process: Some(pid),
     }
@@ -49,26 +50,27 @@ pub fn prepare_automatic_cpu_analysis(
 fn prepare_report(
     trace_index: &TraceIndex,
     graph: &GraphBuilder,
-    mut latency: LatencyCandidates,
+    latency: LatencyCandidates,
     selected_patterns: Vec<usize>,
     limit: usize,
     latency_only: bool,
 ) -> PreparedReport {
-    if !selected_patterns.is_empty() {
+    let mut evidence: Vec<_> = selected_patterns
+        .iter()
+        .map(|&index| path_evidence(&latency.patterns[index]))
+        .collect();
+    if !evidence.is_empty() {
         let index = SchedulingIndex::new(trace_index);
-        for &pattern_index in &selected_patterns {
-            let pattern = &mut latency.patterns[pattern_index];
-            for visit_index in expanded_visits(pattern) {
-                let visit = &mut pattern.visits[visit_index];
-                if material_states(visit).contains(&StateKind::Ready) {
-                    index.analyze_segment(trace_index, visit);
-                }
+        for work in &mut evidence {
+            if material_states(work).contains(&StateKind::Ready) {
+                index.analyze_segment(trace_index, work);
             }
         }
     }
     PreparedReport {
         latency,
         selected_patterns,
+        evidence,
         cpu: if latency_only {
             CpuReport::default()
         } else {
@@ -84,7 +86,7 @@ pub(super) fn append_diagnosis_stack_requests(
     prepared: &PreparedReport,
     requests: &mut Vec<SymbolRequest>,
 ) {
-    for &index in &prepared.selected_patterns {
+    for (&index, pattern) in prepared.selected_patterns.iter().zip(&prepared.evidence) {
         let group = &prepared.latency.patterns[index];
         if let Some(route) = representative_route(group)
             && let Some(BoundaryEvidence::Wake { site, .. }) = route.boundaries.first()
@@ -98,63 +100,96 @@ pub(super) fn append_diagnosis_stack_requests(
                 requests,
             );
         }
-        for visit in expanded_visits(group) {
-            let pattern = &group.visits[visit];
-            for stack_node in diagnosis_stack_nodes(pattern) {
-                let node = &graph.nodes[stack_node];
-                append_stack_requests(
-                    node.thread_id,
-                    node.process_id,
-                    &node.kernel_stack,
-                    &node.user_stack,
-                    requests,
-                );
-            }
-            if material_states(pattern).contains(&StateKind::Wait) {
-                for (_, contributor) in material_contributors(pattern, StateKind::Wait) {
-                    if let Some(site) = contributor.wake_site {
-                        let site = &graph.wake_sites[site];
-                        if !site.has_waker {
-                            append_stack_requests(
-                                site.thread_id,
-                                site.process_id,
-                                &site.kernel_stack,
-                                &site.user_stack,
-                                requests,
-                            );
-                        }
-                    }
-                }
-            }
-            if material_states(pattern).contains(&StateKind::Ready) {
-                let analysis = pattern
-                    .ready
-                    .as_deref()
-                    .expect("selected READY visit was prepared");
-                let direct = ranked_direct_threads(analysis);
-                let direct_ns: u64 = direct.iter().map(|(_, evidence)| evidence.direct_ns).sum();
-                if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
-                    for (&competing_thread, evidence) in
-                        direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT)
-                    {
-                        if let Some(site) = top_stack(&evidence.direct_stacks) {
-                            append_site_requests(
-                                evidence.process_id,
-                                competing_thread,
-                                site,
-                                requests,
-                            );
-                        }
-                    }
-                }
-                for (process_id, _, _) in material_saturated_processes(analysis) {
-                    if let Some((_, site)) = top_saturated_site_for_process(analysis, process_id) {
-                        append_site_requests(process_id, site.thread_id, site, requests);
+        for stack_node in diagnosis_stack_nodes(pattern) {
+            let node = &graph.nodes[stack_node];
+            append_stack_requests(
+                node.thread_id,
+                node.process_id,
+                &node.kernel_stack,
+                &node.user_stack,
+                requests,
+            );
+        }
+        if material_states(pattern).contains(&StateKind::Wait) {
+            for (_, contributor) in material_contributors(pattern, StateKind::Wait) {
+                if let Some(site) = contributor.wake_site {
+                    let site = &graph.wake_sites[site];
+                    if !site.has_waker {
+                        append_stack_requests(
+                            site.thread_id,
+                            site.process_id,
+                            &site.kernel_stack,
+                            &site.user_stack,
+                            requests,
+                        );
                     }
                 }
             }
         }
+        if material_states(pattern).contains(&StateKind::Ready) {
+            let analysis = pattern
+                .ready
+                .as_deref()
+                .expect("selected READY visit was prepared");
+            let direct = ranked_direct_threads(analysis);
+            let direct_ns: u64 = direct.iter().map(|(_, evidence)| evidence.direct_ns).sum();
+            if direct_ns.saturating_mul(10) >= pattern.times.ready_ns {
+                for (&competing_thread, evidence) in
+                    direct.into_iter().take(REPORTED_CONTRIBUTOR_COUNT)
+                {
+                    if let Some(site) = top_stack(&evidence.direct_stacks) {
+                        append_site_requests(evidence.process_id, competing_thread, site, requests);
+                    }
+                }
+            }
+            for (process_id, _, _) in material_saturated_processes(analysis) {
+                if let Some((_, site)) = top_saturated_site_for_process(analysis, process_id) {
+                    append_site_requests(process_id, site.thread_id, site, requests);
+                }
+            }
+        }
     }
+}
+
+pub(super) fn path_evidence(group: &LatencyPattern) -> LatencyWork {
+    let mut work = LatencyWork::default();
+    // Pool visits before choosing evidence: many short visits can dominate a call.
+    for visit in &group.visits {
+        for kind in [StateKind::Run, StateKind::Ready, StateKind::Wait] {
+            work.times.add(kind, visit.times.get(kind));
+        }
+        for (&key, source) in &visit.contributors {
+            let target = work.contributors.entry(key).or_default();
+            if target.intervals == 0 {
+                target.wake_reason = source.wake_reason;
+            } else if target.wake_reason != source.wake_reason {
+                target.mixed_wake_reasons = true;
+            }
+            target.mixed_wake_reasons |= source.mixed_wake_reasons;
+            target.total_ns = target.total_ns.saturating_add(source.total_ns);
+            target.intervals += source.intervals;
+            target
+                .ready_intervals
+                .extend_from_slice(&source.ready_intervals);
+            if source.max_ns >= target.max_ns {
+                target.max_ns = source.max_ns;
+                target.representative_node = source.representative_node;
+                target.stack_node = source.stack_node;
+                target.wake_site = source.wake_site;
+            }
+        }
+        for (&key, source) in &visit.preemption_stacks {
+            let target = work.preemption_stacks.entry(key).or_default();
+            if target.snapshots == 0 {
+                target.representative_node = source.representative_node;
+            }
+            target.snapshots += source.snapshots;
+        }
+        for (&key, &count) in &visit.preemptions_by_thread {
+            *work.preemptions_by_thread.entry(key).or_default() += count;
+        }
+    }
+    work
 }
 
 pub(super) fn append_site_requests(
@@ -173,30 +208,8 @@ pub(super) fn append_site_requests(
 }
 
 pub(super) fn diagnosis_pattern_indices(patterns: &[LatencyPattern], limit: usize) -> Vec<usize> {
-    let mut selected = Vec::new();
-    let mut add_best = |metric: &dyn Fn(&LatencyPattern) -> u64| {
-        if let Some(index) = (0..patterns.len())
-            .max_by_key(|&index| (metric(&patterns[index]), patterns[index].total_span_ns))
-            && !selected.contains(&index)
-            && selected.len() < limit
-        {
-            selected.push(index);
-        }
-    };
-    add_best(&|pattern| pattern.total_span_ns);
-    add_best(&|pattern| pattern.p95_span_ns);
-    add_best(&|pattern| pattern.max_span_ns);
-    let mut remaining: Vec<_> = (0..patterns.len()).collect();
-    remaining.sort_by_key(|&index| std::cmp::Reverse(patterns[index].total_span_ns));
-    for index in remaining {
-        if selected.len() == limit {
-            break;
-        }
-        if !selected.contains(&index) {
-            selected.push(index);
-        }
-    }
-    selected
+    // Findings are already ordered by summed path time.
+    (0..patterns.len().min(limit)).collect()
 }
 
 pub(super) fn material_states(pattern: &LatencyWork) -> Vec<StateKind> {

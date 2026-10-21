@@ -47,9 +47,31 @@ const WARNING: &str = "1;33";
 pub struct PreparedReport {
     latency: LatencyCandidates,
     selected_patterns: Vec<usize>,
+    evidence: Vec<LatencyWork>,
     cpu: CpuReport,
     latency_only: bool,
     cpu_process: Option<i32>,
+}
+
+pub fn print_trace_coverage(index: &TraceIndex) {
+    let start = index.first_timestamp_ns.unwrap_or(0);
+    let Some((first, last)) = index.switch_range_ns.filter(|&(_, last)| last >= start) else {
+        println!("Scheduler coverage: no context switches in the analysis window.");
+        return;
+    };
+    println!(
+        "Scheduler switches: {}–{} within the {} trace; CPU percentages use the full trace window.",
+        format_duration(first.saturating_sub(start)),
+        format_duration(last.saturating_sub(start)),
+        format_duration(index.duration_ns()),
+    );
+    let tail = index.last_timestamp_ns.saturating_sub(last);
+    if tail > 0 {
+        println!(
+            "  {} after the last switch: no later switches were captured; CPU time in this tail is unmeasured.",
+            color(format_duration(tail), WARNING),
+        );
+    }
 }
 
 pub fn print_processes(trace_index: &TraceIndex, processes: &[ProcessSummary], limit: usize) {

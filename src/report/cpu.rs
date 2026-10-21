@@ -19,18 +19,7 @@ pub(super) fn prepare_cpu_report(
     if !sustained_target_cpu_usage(report.total_ns, trace_ns) {
         report.threads.clear();
     } else {
-        report.threads = report
-            .threads
-            .into_iter()
-            .enumerate()
-            .filter(|(index, thread)| {
-                *index == 0
-                    || thread.cpu_ns.saturating_mul(100)
-                        >= report.total_ns.saturating_mul(MATERIAL_CONTRIBUTOR_PERCENT)
-            })
-            .take(limit)
-            .map(|(_, thread)| thread)
-            .collect();
+        report.threads.truncate(limit);
     }
     report
 }
@@ -130,6 +119,14 @@ pub(super) fn print_target_cpu_usage(
         } else {
             println!("      code not localized: no preemption stack was captured");
         }
+    }
+    let shown: u64 = report.threads.iter().map(|thread| thread.cpu_ns).sum();
+    if shown < total_cpu_ns {
+        println!(
+            "  Other threads: {} CPU ({:.1}% of total); increase --top to show more.",
+            format_duration(total_cpu_ns - shown),
+            percent(total_cpu_ns - shown, total_cpu_ns),
+        );
     }
     println!();
 }

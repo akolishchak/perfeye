@@ -1,8 +1,8 @@
 use super::*;
 
 /// Completed calls grouped by full wake/block stacks and process identities.
-/// Durations and timestamps are nanoseconds. Route and state measurements
-/// describe the occurrence at the 95th percentile of accumulated path time.
+/// Durations and timestamps are nanoseconds. State times cover all occurrences;
+/// the route describes the occurrence at the 95th percentile of path time.
 pub struct LatencyFinding {
     pub(crate) key: PathKey,
     /// Activation timestamp of the p95 occurrence.
@@ -25,11 +25,14 @@ pub struct LatencyFinding {
     pub median: u64,
     /// Longest accumulated path time in the group.
     pub worst: u64,
-    /// CPU/READY/WAIT of the same p95 occurrence as route, start, and end.
+    /// Summed CPU/READY/WAIT across all occurrences; their sum equals `total`.
     pub times: StateTimes,
 }
 
 /// Rank one graph's completed call groups by summed path time.
+/// Each occurrence must spend at least 5% of its path time in the target or
+/// work invoked by the target. Work after returning to an outside caller is excluded
+/// from that contribution. Filtering precedes grouping and the result limit.
 /// Calls missing a boundary stack are excluded from grouping. Nested calls can
 /// overlap, so totals across groups are not additive. Only the returned groups'
 /// p95 routes are reconstructed; other occurrences retain references to calls.
@@ -45,6 +48,9 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
     let mut groups = HashMap::<PathKey, Vec<Sample<'_>>>::new();
     for trip in graph.completed_call_paths() {
         let path = graph.critical_path(trip);
+        if !material_target_path(graph, &path, trip.activation_wake_site) {
+            continue;
+        }
         let boundaries = path_boundaries(
             graph,
             &links,
@@ -79,13 +85,18 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
                     sample.trip.completion_wake_site,
                 )
             });
-            let total: u64 = samples.iter().map(|sample| sample.times.total_ns()).sum();
-            (key, samples, total)
+            let mut times = StateTimes::default();
+            for sample in &samples {
+                times.add(StateKind::Run, sample.times.run_ns);
+                times.add(StateKind::Ready, sample.times.ready_ns);
+                times.add(StateKind::Wait, sample.times.wait_ns);
+            }
+            (key, samples, times)
         })
         .collect();
-    groups.sort_by_key(|(key, samples, total)| {
+    groups.sort_by_key(|(key, samples, times)| {
         (
-            std::cmp::Reverse(*total),
+            std::cmp::Reverse(times.total_ns()),
             key.source_process_id,
             samples[0].trip.start_ns,
             samples[0].trip.activation_wake_site,
@@ -95,7 +106,7 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
     groups
         .into_iter()
         .take(limit)
-        .map(|(key, mut samples, total)| {
+        .map(|(key, mut samples, times)| {
             samples.sort_by_key(|sample| {
                 (
                     sample.times.total_ns(),
@@ -131,11 +142,11 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
                 worker: graph.wake_sites[trip.activation_wake_site].wakee_thread_id,
                 route: boundary_thread_path(graph, &boundaries),
                 count: samples.len(),
-                total,
+                total: times.total_ns(),
                 p95: sample.times.total_ns(),
                 median,
                 worst: samples.last().unwrap().times.total_ns(),
-                times: sample.times,
+                times,
             }
         })
         .collect()
@@ -221,6 +232,9 @@ mod tests {
         let findings = completed_latency_findings(&graph, 3);
         assert_eq!(findings.len(), 1);
         assert_eq!((findings[0].count, findings[0].total), (2, 20));
+        assert_eq!(findings[0].times.run_ns, 16);
+        assert_eq!(findings[0].times.ready_ns, 4);
+        assert_eq!(findings[0].times.total_ns(), findings[0].total);
         let details = latency_finding_details(&graph, &findings[0]);
         let group = &details.patterns[0];
         assert_eq!(
@@ -242,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn p95_route_and_statistics_describe_the_same_occurrence() {
+    fn state_totals_cover_all_occurrences_and_route_uses_p95() {
         let mut graph = graph();
         append_call(&mut graph, 0, 20, 0x101, 0);
         append_call(&mut graph, 100, 21, 0x101, 20);
@@ -253,8 +267,147 @@ mod tests {
         );
         assert_eq!(finding.caller, 21);
         assert!(finding.route.contains(&(2, 21)));
-        assert_eq!(finding.times.total_ns(), finding.p95);
+        assert_eq!(finding.times.run_ns, 36);
+        assert_eq!(finding.times.ready_ns, 4);
+        assert_eq!(finding.times.wait_ns, 0);
+        assert_eq!(finding.times.total_ns(), finding.total);
         let details = latency_finding_details(&graph, &finding);
         assert_eq!(details.patterns[0].total_span_ns, finding.total);
+    }
+
+    fn append_events(graph: &mut GraphBuilder, base: u64, events: Vec<(u64, u64, EventKind)>) {
+        for (at, tid, kind) in events {
+            if let Some(handle) = graph.event(event(base + at, tid, kind)).unwrap() {
+                graph.stack(
+                    &[handle],
+                    StackKind::User,
+                    vec![tid, 0x500],
+                    StackTiming::AtEvent,
+                );
+            }
+        }
+    }
+
+    fn wake(wakee: u64, waker: u64) -> EventKind {
+        EventKind::Wake {
+            wakee,
+            waker: Some(waker),
+            reason: None,
+        }
+    }
+
+    fn block(incoming: u64) -> EventKind {
+        EventKind::Switch {
+            incoming,
+            reason: RunEnd::Blocked,
+            handoff: false,
+        }
+    }
+
+    #[test]
+    fn target_share_filters_occurrences_before_grouping_and_keeps_details_consistent() {
+        let mut graph = graph();
+        // Caller 20 -> service 10 -> selected thread 22 -> service 10 -> caller 20.
+        // Both calls last 100 ns; the selected thread contributes 4 ns or 5 ns.
+        for (base, contribution) in [(0, 4), (200, 5)] {
+            append_events(
+                &mut graph,
+                base,
+                vec![
+                    (10, 20, wake(10, 20)),
+                    (11, 20, block(10)),
+                    (12, 10, wake(22, 10)),
+                    (13, 10, block(22)),
+                    (12 + contribution, 22, wake(10, 22)),
+                    (13 + contribution, 22, block(10)),
+                    (110, 10, wake(20, 10)),
+                    (111, 10, block(20)),
+                ],
+            );
+        }
+        graph.target_pids = HashSet::from([3]);
+        assert_eq!(graph.completed_call_paths().count(), 2);
+        let findings = completed_latency_findings(&graph, 3);
+        assert_eq!(findings.len(), 1);
+        assert_eq!((findings[0].count, findings[0].total), (1, 100));
+        assert_eq!(findings[0].start, 210);
+        let details = latency_finding_details(&graph, &findings[0]);
+        let explicit = latency_findings(&graph);
+        for result in [details, explicit] {
+            assert_eq!(result.patterns.len(), 1);
+            assert_eq!(
+                (result.patterns[0].count, result.patterns[0].total_span_ns),
+                (1, 100)
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_longer_calls_do_not_use_the_result_limit() {
+        let mut graph = graph();
+        append_call(&mut graph, 0, 22, 0x101, 1000);
+        append_call(&mut graph, 2000, 20, 0x101, 0);
+        // Select the caller's process. Its outgoing call counts even though the
+        // timed states belong entirely to the service it invoked.
+        graph.target_pids = HashSet::from([2]);
+        let findings = completed_latency_findings(&graph, 1);
+        assert_eq!(findings.len(), 1);
+        assert_eq!((findings[0].caller, findings[0].total), (20, 10));
+        let explicit = latency_findings(&graph);
+        assert_eq!(explicit.patterns.len(), 1);
+        assert_eq!(explicit.patterns[0].total_span_ns, 10);
+    }
+
+    #[test]
+    fn explicit_reports_and_summaries_exclude_the_same_unlinked_completions() {
+        let mut graph = graph();
+        append_call(&mut graph, 0, 20, 0x101, 1000);
+        append_call(&mut graph, 2000, 20, 0x102, 0);
+        // Both paths have 100% target contribution. The longer one lost its
+        // link to the call at a wait, so contribution alone cannot qualify it.
+        graph.round_trips[0].request_scoped = false;
+        assert_eq!(graph.confident_round_trips().count(), 2);
+        let findings = completed_latency_findings(&graph, 3);
+        let explicit = latency_findings(&graph);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(explicit.patterns.len(), 1);
+        assert_eq!(findings[0].total, 10);
+        assert_eq!(explicit.patterns[0].total_span_ns, findings[0].total);
+    }
+
+    #[test]
+    fn target_delegation_ends_when_work_returns_to_the_outside_caller() {
+        for (reply, accepted) in [(108, false), (110, true)] {
+            let mut graph = graph();
+            append_events(
+                &mut graph,
+                0,
+                vec![
+                    (10, 20, wake(10, 20)),
+                    (11, 20, block(10)),
+                    (12, 10, wake(22, 10)),
+                    (13, 10, block(22)),
+                    (14, 22, wake(21, 22)),
+                    (15, 22, block(21)),
+                    (reply, 21, wake(22, 21)),
+                    (reply + 1, 21, block(22)),
+                    (reply + 2, 22, wake(10, 22)),
+                    (reply + 3, 22, block(10)),
+                    // The outside service calls the same helper again. That work
+                    // belongs to the service, after the selected thread returned.
+                    (120, 10, wake(21, 10)),
+                    (121, 10, block(21)),
+                    (1920, 21, wake(10, 21)),
+                    (1921, 21, block(10)),
+                    (2010, 10, wake(20, 10)),
+                    (2011, 10, block(20)),
+                ],
+            );
+            graph.target_pids = HashSet::from([3]);
+            assert_eq!(graph.completed_call_paths().count(), 1);
+            let findings = completed_latency_findings(&graph, 1);
+            assert_eq!(!findings.is_empty(), accepted);
+            assert_eq!(!latency_findings(&graph).patterns.is_empty(), accepted);
+        }
     }
 }

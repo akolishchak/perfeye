@@ -168,8 +168,8 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
         .map(|&id| (graph.nodes[id].process_id, graph.nodes[id].thread_id))
         .collect();
     assert_eq!(threads[..3], [(1, 10), (1, 11), (1, 10)]);
-    // Every step is retained; only significant steps need expanded stack detail.
-    assert_eq!(expanded_visits(pattern).len(), 1);
+    // Evidence pools all visits while the route retains every step.
+    assert_eq!(path_evidence(pattern).times.total_ns(), 204);
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn visit_contributions_split_returns_and_aggregate_across_pool_workers() {
     assert!(
         visit_summary(&group.visits[1], group.count, group.total_span_ns).starts_with(&format!(
             "{} + {}",
-            color("CPU 8 ns", CPU),
+            color("[CPU 8 ns]", CPU),
             color("READY 4 ns", READY)
         ))
     );
@@ -289,6 +289,11 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
         graph.event(e).unwrap();
     }
     graph.finalize();
+    // Supply the worker-wait qualification omitted by this rendering fixture.
+    // The test checks how an accepted path displays its untimed waking threads.
+    for trip in &mut graph.round_trips {
+        trip.request_scoped = true;
+    }
     for node in &mut graph.nodes {
         node.user_stack = vec![2];
     }
@@ -371,6 +376,20 @@ fn recorded_summary_and_details_use_the_same_calls() {
     }
     for &pid in &selection.cpu_pids {
         let prepared = prepare_automatic_cpu_analysis(trace.index(), graph, 3, pid);
+        let overview = thread_cpu_usage(trace.index(), &[pid], 2);
+        assert_eq!(
+            overview
+                .iter()
+                .map(|thread| thread.thread_id)
+                .collect::<Vec<_>>(),
+            prepared
+                .cpu
+                .threads
+                .iter()
+                .take(2)
+                .map(|thread| thread.thread_id)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(prepared.cpu_process, Some(pid));
         assert!(
             prepared
@@ -408,6 +427,23 @@ fn recorded_summary_and_details_use_the_same_calls() {
             "summary/detail disagreement for {:?}",
             finding.route
         );
+        for kind in [StateKind::Run, StateKind::Ready, StateKind::Wait] {
+            assert_eq!(
+                prepared.evidence[0].times.get(kind),
+                finding.times.get(kind)
+            );
+            assert_eq!(
+                pattern
+                    .visits
+                    .iter()
+                    .map(|visit| visit.times.get(kind))
+                    .sum::<u64>(),
+                finding.times.get(kind),
+                "summary/detail {} totals disagree",
+                kind.label(),
+            );
+        }
+        assert_eq!(finding.times.total_ns(), finding.total);
         assert_eq!(pattern.routes.len(), 1);
         let route = pattern.routes.keys().next().unwrap();
         assert_eq!(route, &finding.route);
@@ -485,13 +521,64 @@ fn recorded_report_routes_match_their_timed_steps() {
 }
 
 #[test]
-fn diagnosis_selection_keeps_cumulative_p95_and_max_outliers() {
+#[ignore = "requires PERFEYE_REPORT_TRACE and PERFEYE_REPORT_PROCESS"]
+fn recorded_named_selector_uses_the_same_completed_groups() {
+    let path = std::env::var_os("PERFEYE_REPORT_TRACE").expect("PERFEYE_REPORT_TRACE");
+    let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
+    let options = crate::selection::SelectionOptions {
+        processes: vec![std::env::var("PERFEYE_REPORT_PROCESS").expect("PERFEYE_REPORT_PROCESS")],
+        ..crate::selection::SelectionOptions::default()
+    };
+    let selection = crate::selection::analyze(&trace, &options).unwrap();
+    assert!(!selection.automatic);
+    let graph = &selection.analysis.graph;
+    let prepared = prepare_analysis(trace.index(), graph, 3);
+    let mut explicit: Vec<_> = prepared
+        .latency
+        .patterns
+        .iter()
+        .filter(|pattern| {
+            matches!(
+                representative_route(pattern).unwrap().boundaries.last(),
+                Some(BoundaryEvidence::Wake {
+                    kind: BoundaryKind::Completion,
+                    ..
+                })
+            )
+        })
+        .map(|pattern| (pattern.count, pattern.total_span_ns))
+        .collect();
+    let mut completed: Vec<_> = completed_latency_findings(graph, usize::MAX)
+        .iter()
+        .map(|finding| (finding.count, finding.total))
+        .collect();
+    assert!(explicit.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+    // Equal-total groups may arrive in either order from their hash maps.
+    explicit.sort_unstable();
+    completed.sort_unstable();
+    assert_eq!(explicit, completed);
+    assert_eq!(
+        prepared.selected_patterns,
+        (0..prepared.latency.patterns.len().min(3)).collect::<Vec<_>>()
+    );
+    eprintln!("Checked {} named-process completed groups", completed.len());
+}
+
+#[test]
+fn diagnosis_selection_keeps_total_time_order_over_p95_and_max_outliers() {
     let patterns = vec![
         LatencyPattern {
             total_span_ns: 1_000,
             spans: vec![10; 100],
             p95_span_ns: 10,
             max_span_ns: 10,
+            ..LatencyPattern::default()
+        },
+        LatencyPattern {
+            total_span_ns: 900,
+            spans: vec![9; 100],
+            p95_span_ns: 9,
+            max_span_ns: 9,
             ..LatencyPattern::default()
         },
         LatencyPattern {
@@ -514,7 +601,7 @@ fn diagnosis_selection_keeps_cumulative_p95_and_max_outliers() {
 }
 
 #[test]
-fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
+fn diagnosis_selection_respects_the_limit() {
     let patterns = vec![
         LatencyPattern {
             total_span_ns: 100,
@@ -533,6 +620,9 @@ fn diagnosis_selection_deduplicates_metrics_before_filling_by_impact() {
     ];
 
     assert_eq!(diagnosis_pattern_indices(&patterns, 2), [0, 1]);
+    assert_eq!(diagnosis_pattern_indices(&patterns, 1), [0]);
+    assert!(diagnosis_pattern_indices(&patterns, 0).is_empty());
+    assert!(diagnosis_pattern_indices(&[], 3).is_empty());
 }
 
 #[test]
@@ -812,6 +902,98 @@ fn reports_secondary_material_state() {
     };
 
     assert_eq!(material_states(&pattern), [StateKind::Run, StateKind::Wait]);
+}
+
+#[test]
+fn distributed_cpu_and_ready_work_get_pooled_evidence() {
+    let mut group = LatencyPattern::default();
+    for index in 0..10 {
+        let mut visit = LatencyWork::default();
+        for (kind, ns) in [(StateKind::Run, 6), (StateKind::Ready, 4)] {
+            visit.times.add(kind, ns);
+            visit.contributors.insert(
+                ContributorKey {
+                    kind,
+                    process_id: 1,
+                    thread_id: Some(10),
+                    stack_signature: None,
+                },
+                Contributor {
+                    total_ns: ns,
+                    intervals: 1,
+                    max_ns: ns,
+                    representative_node: index,
+                    ready_intervals: if kind == StateKind::Ready {
+                        vec![ReadyInterval {
+                            start_ns: index as u64 * 10,
+                            end_ns: index as u64 * 10 + 4,
+                            preempted_on_cpu: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Contributor::default()
+                },
+            );
+        }
+        visit.preemptions_by_thread.insert((1, 10), 1);
+        visit.preemption_stacks.insert(
+            (1, 10, 123),
+            PreemptionEvidence {
+                snapshots: 1,
+                representative_node: index,
+            },
+        );
+        group.visits.push(visit);
+    }
+    let evidence = path_evidence(&group);
+    assert_eq!((evidence.times.run_ns, evidence.times.ready_ns), (60, 40));
+    assert_eq!(
+        material_states(&evidence),
+        [StateKind::Run, StateKind::Ready]
+    );
+    assert_eq!(
+        preemption_assessment(&evidence, 1, 10)
+            .site
+            .unwrap()
+            .snapshots,
+        10
+    );
+    assert_eq!(preemption_assessment(&evidence, 1, 10).preemptions, 10);
+    assert_eq!(ready_inputs(&evidence).len(), 10);
+}
+
+#[test]
+fn cpu_details_keep_ranked_threads_below_twenty_percent() {
+    let threads = [(10, 1), (11, 1), (12, 1), (99, 2)]
+        .into_iter()
+        .map(|(tid, process_id)| {
+            (
+                tid,
+                ThreadInfo {
+                    process_id,
+                    process_name: String::new(),
+                },
+            )
+        })
+        .collect();
+    let mut graph = GraphBuilder::new(1, String::new(), &threads);
+    for (time, outgoing, incoming) in [(0, 99, 10), (60, 10, 11), (80, 11, 12), (90, 12, 99)] {
+        let mut e = switch(time, outgoing, incoming, RunEnd::Blocked);
+        e.process_id = if outgoing == 99 { 2 } else { 1 };
+        graph.event(e).unwrap();
+    }
+    let report = prepare_cpu_report(&graph, 100, 3, None);
+    assert_eq!(report.total_ns, 90);
+    assert_eq!(
+        report
+            .threads
+            .iter()
+            .map(|thread| thread.cpu_ns)
+            .collect::<Vec<_>>(),
+        [60, 20, 10]
+    );
+    assert_eq!(prepare_cpu_report(&graph, 100, 2, None).threads.len(), 2);
 }
 
 #[test]

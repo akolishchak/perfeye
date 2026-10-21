@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn print_scheduling_competition(
-    _trace_index: &TraceIndex,
+    trace_index: &TraceIndex,
     graph: &GraphBuilder,
     pattern: &LatencyWork,
     count: usize,
@@ -28,7 +28,7 @@ pub(super) fn print_scheduling_competition(
                     "          thread: {} (pid {}), tid {} — {} per occurrence immediately after displacement; {} preemption(s)",
                     graph.process_name(evidence.process_id),
                     evidence.process_id,
-                    thread_id,
+                    trace_index.native_thread_id(thread_id),
                     average(evidence.direct_ns),
                     evidence.direct_preemptions,
                 );
@@ -76,7 +76,7 @@ pub(super) fn print_scheduling_competition(
             for (thread_id, evidence) in threads {
                 println!(
                     "            tid {} — {} CPU per occurrence during saturation",
-                    thread_id,
+                    trace_index.native_thread_id(*thread_id),
                     average(evidence.saturated_cpu_ns),
                 );
             }

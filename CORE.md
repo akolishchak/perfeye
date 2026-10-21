@@ -283,6 +283,12 @@ at the end of the trace remain unfinished.
 
 ### 5. Group repeated calls and rank their total time
 
+First retain paths where the selected target and work it invokes account for
+at least 5% of CPU + READY + WAIT time. For A → target → helper → target → A,
+the target and helper contributions count. Once work returns to an outside
+caller, that caller's subsequent work is outside the target's contribution.
+Each path is checked separately, including calls started by the target itself.
+
 Repeated short calls can accumulate substantial time. Perfeye groups matching
 paths and adds their times: forty 5 ms calls have 200 ms total path time and
 rank above one 120 ms call.
@@ -310,6 +316,6 @@ Separate calls, including nested calls, can overlap and include the same work;
 totals across groups are therefore not additive.
 
 Automatic mode ranks completed-call groups by total path time. Explicit
-process analysis also includes fallbacks and selects unusually slow individual
-calls. See [Reading the report](README.md#reading-the-report) for statistics,
+process analysis uses the same completed-call checks and ranking, and also
+includes fallbacks. See [Reading the report](README.md#reading-the-report) for statistics,
 representative occurrences, and CPU competition evidence.

@@ -1,5 +1,39 @@
 use super::*;
 
+// Follow the caller chain on this path. Delegates inherit the target's share;
+// a return restores the caller's own status, so its later work is not attributed
+// to the target. The starting caller can itself be a selected target.
+pub(super) fn material_target_path(
+    graph: &GraphBuilder,
+    path: &[PathSegment],
+    activation: usize,
+) -> bool {
+    let caller = &graph.wake_sites[activation];
+    let mut callers = vec![(
+        caller.thread_id,
+        graph.target_pids.contains(&caller.process_id),
+    )];
+    let mut total = 0_u128;
+    let mut contribution = 0_u128;
+    for segment in path {
+        let node = &graph.nodes[segment.node];
+        if callers.last().unwrap().0 != node.thread_id {
+            if let Some(index) = callers.iter().position(|&(tid, _)| tid == node.thread_id) {
+                callers.truncate(index + 1);
+            } else {
+                let invoked = callers.last().unwrap().1 || graph.is_target_node(node);
+                callers.push((node.thread_id, invoked));
+            }
+        }
+        let duration = u128::from(segment.duration_ns());
+        total += duration;
+        if callers.last().unwrap().1 {
+            contribution += duration;
+        }
+    }
+    total > 0 && contribution * 20 >= total
+}
+
 /// Reconstruct the grouped contributions and p95 route for a collected finding.
 /// Use the same graph that supplied the finding.
 pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -> LatencyFindings {
@@ -14,6 +48,9 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
     trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
     let paths = trips.into_iter().filter_map(|trip| {
         let path = graph.critical_path(trip);
+        if !material_target_path(graph, &path, trip.activation_wake_site) {
+            return None;
+        }
         let boundaries = path_boundaries(
             graph,
             &links,
@@ -74,6 +111,9 @@ pub fn finding_path<'a>(
         })
         .filter_map(|trip| {
             let path = graph.critical_path(trip);
+            if !material_target_path(graph, &path, trip.activation_wake_site) {
+                return None;
+            }
             let boundaries = path_boundaries(
                 graph,
                 links,
@@ -89,13 +129,11 @@ pub fn finding_path<'a>(
 }
 
 /// Group this target's completed paths and fallbacks using full raw wake/block stacks.
+/// Each path must spend at least 5% of its time in the target or work it invokes.
 /// Segment state times are sums across occurrences; no symbols or READY CPU scan are needed.
 pub fn latency_findings(graph: &GraphBuilder) -> LatencyFindings {
     let links = graph_links(graph);
-    let mut trips: Vec<_> = graph
-        .confident_round_trips()
-        .chain(graph.call_paths.iter().filter(|trip| trip.request_scoped))
-        .collect();
+    let mut trips: Vec<_> = graph.completed_call_paths().collect();
     trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
     let round_trips = trips.into_iter().map(|trip| {
         let path = graph.critical_path(trip);
@@ -234,6 +272,12 @@ pub(super) fn latency_patterns(
     let mut seen = HashSet::new();
     let mut incomplete_paths = 0;
     for (path, source_process_id, returns_to_source, boundary_path) in paths {
+        let BoundaryEvidence::Wake { site, .. } = boundary_path[0] else {
+            unreachable!("paths begin with their activation wake");
+        };
+        if !material_target_path(graph, &path, site) {
+            continue;
+        }
         let span_ns = path.iter().map(PathSegment::duration_ns).sum();
         let visit_nodes = path_visit_nodes(graph, &path);
         let thread_path = boundary_thread_path(graph, &boundary_path);
@@ -241,9 +285,6 @@ pub(super) fn latency_patterns(
         else {
             incomplete_paths += 1;
             continue;
-        };
-        let BoundaryEvidence::Wake { site, .. } = boundary_path[0] else {
-            unreachable!("paths begin with their activation wake");
         };
         let site = &graph.wake_sites[site];
         if !seen.insert((
