@@ -10,6 +10,44 @@ pub(super) fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRo
     pattern.representative_route()
 }
 
+pub(super) fn path_thread_label(
+    trace_index: &TraceIndex,
+    graph: &GraphBuilder,
+    thread: (i32, u64),
+    work: Option<&LatencyWork>,
+    count: usize,
+) -> String {
+    if count == 1 {
+        return thread_label(trace_index, graph, thread.0, thread.1);
+    }
+    let mut threads: Vec<_> = work
+        .into_iter()
+        .flat_map(|work| {
+            work.contributors
+                .keys()
+                .filter(|key| key.process_id == thread.0)
+                .filter_map(|key| key.thread_id)
+        })
+        .collect();
+    threads.sort_unstable();
+    threads.dedup();
+    if threads.len() == 1 {
+        return thread_label(trace_index, graph, thread.0, threads[0]);
+    }
+    let mut label = format!("{} (pid {})", graph.process_name(thread.0), thread.0);
+    if threads.len() > 3 {
+        label.push_str(&format!(", {} threads", threads.len()));
+    } else if !threads.is_empty() {
+        let tids = threads
+            .iter()
+            .map(|&tid| trace_index.native_thread_id(tid).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        label.push_str(&format!(", tids {tids}"));
+    }
+    label
+}
+
 pub(super) fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
     let largest = work
         .times
@@ -101,16 +139,10 @@ pub(super) fn print_latency_diagnoses(
         println!(
             "      {}",
             color(
-                "Step contributions are averages per occurrence. Untimed steps are recorded waking threads.",
+                "Step times are averages per occurrence, summed across the listed threads. Untimed steps are recorded waking threads.",
                 DIM
             )
         );
-        if route.count != pattern.count {
-            println!(
-                "      Thread IDs illustrate the most common route ({}/{} occurrences); times cover the whole group.",
-                route.count, pattern.count
-            );
-        }
         let wakes: Vec<_> = route
             .boundaries
             .iter()
@@ -123,7 +155,7 @@ pub(super) fn print_latency_diagnoses(
             continue;
         };
         let caller = (activation.process_id, activation.thread_id);
-        let label = |thread: (i32, u64)| {
+        let label = |thread: (i32, u64), work: Option<&LatencyWork>| {
             let role = if thread == caller {
                 "caller "
             } else if graph.target_pids.contains(&thread.0) {
@@ -134,12 +166,12 @@ pub(super) fn print_latency_diagnoses(
             color(
                 format_args!(
                     "{role}{}",
-                    thread_label(trace_index, graph, thread.0, thread.1)
+                    path_thread_label(trace_index, graph, thread, work, pattern.count)
                 ),
                 THREAD,
             )
         };
-        println!("      {}", label(caller));
+        println!("      {}", label(caller, None));
         println!("        {}", color("caller stack:", DIM));
         print_compact_stack(
             activation.thread_id,
@@ -158,13 +190,13 @@ pub(super) fn print_latency_diagnoses(
                 let site = &graph.wake_sites[site];
                 let waker = (site.process_id, site.thread_id);
                 if waker != last_thread {
-                    println!("      {} {}", color("→", THREAD), label(waker));
+                    println!("      {} {}", color("→", THREAD), label(waker, None));
                 }
             }
             println!(
                 "      {} {} — {}",
                 color("→", THREAD),
-                label(receiver),
+                label(receiver, Some(work)),
                 visit_summary(work, pattern.count, pattern.total_span_ns)
             );
             last_thread = receiver;
@@ -175,12 +207,15 @@ pub(super) fn print_latency_diagnoses(
         {
             let waker = (completion.process_id, completion.thread_id);
             if waker != last_thread {
-                println!("      {} {}", color("→", THREAD), label(waker));
+                println!("      {} {}", color("→", THREAD), label(waker, None));
             }
             println!(
                 "      {} {} — completion",
                 color("→", THREAD),
-                label((completion.wakee_process_id, completion.wakee_thread_id))
+                label(
+                    (completion.wakee_process_id, completion.wakee_thread_id),
+                    None
+                )
             );
         } else {
             println!("        fallback ends when the target blocks");

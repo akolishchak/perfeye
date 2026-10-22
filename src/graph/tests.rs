@@ -528,19 +528,10 @@ fn a_recurring_callers_reply_wait_is_not_a_worker_job_queue() {
 }
 
 #[test]
-fn target_initiated_call_keeps_the_dispatcher_and_delegated_worker() {
+fn target_initiated_work_does_not_start_a_call() {
     let graph = graph_with_workers(2, &delegated_reply_events());
-    let trip = graph
-        .call_paths
-        .iter()
-        .find(|trip| trip.start_ns == 10)
-        .unwrap();
-    assert_eq!(trip.response_wake_ns, 30);
-    assert_eq!(
-        graph.round_trip_route(trip),
-        [(2, 20), (1, 10), (1, 11), (2, 20)]
-    );
-    assert!(graph.call_paths.iter().all(|trip| trip.start_ns != 18));
+    assert_eq!(graph.client_roots, 0);
+    assert!(graph.completed_call_paths().next().is_none());
 }
 
 #[test]
@@ -734,7 +725,7 @@ fn a_process_exit_does_not_extend_a_job_through_its_idle_wait() {
         job_ends: HashSet::from([(10, 22)]),
         ..Default::default()
     };
-    let mut graph = GraphBuilder::new(2, "caller".into(), &threads(&[(10, 1), (20, 2)]))
+    let mut graph = GraphBuilder::new(1, "worker".into(), &threads(&[(10, 1), (20, 2)]))
         .with_workers(Arc::new(workers));
     for event in [
         wake(10, 20, 10),
@@ -770,7 +761,7 @@ fn a_process_exit_does_not_extend_a_job_through_its_idle_wait() {
 }
 
 #[test]
-fn completing_a_nested_call_preserves_its_enclosing_request() {
+fn target_delegation_preserves_the_outside_call() {
     let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (20, 2), (30, 3)]))
         .with_workers(Arc::default());
     for event in [
@@ -786,7 +777,7 @@ fn completing_a_nested_call_preserves_its_enclosing_request() {
     let waiting = graph.candidates(graph.active_by_thread[&10], 20);
     let waking = graph.candidates(graph.active_by_thread[&30], 20);
     assert_eq!(waiting.len(), 1);
-    assert_eq!(waking.len(), 2); // Enclosing and nested calls stay separate.
+    assert_eq!(waking.len(), 1);
     let enclosing = waking
         .iter()
         .find(|path| path.root == waiting[0].root)
@@ -814,9 +805,7 @@ fn completing_a_nested_call_preserves_its_enclosing_request() {
         [(2, 20), (1, 10), (3, 30), (1, 10), (2, 20)]
     );
     assert!(outer.request_scoped);
-    let inner = graph.call_paths.first().unwrap();
-    assert_eq!((inner.start_ns, inner.response_wake_ns), (15, 20));
-    assert_eq!(graph.round_trip_route(inner), [(1, 10), (3, 30), (1, 10)]);
+    assert!(graph.call_paths.is_empty());
 }
 
 #[test]
@@ -1854,6 +1843,72 @@ fn repeated_io_wait_keeps_prior_path_and_new_external_request_separate() {
         .map(|path| graph.roots[path.root as usize].client_thread_id)
         .collect();
     assert_eq!(clients, HashSet::from([20, 30]));
+}
+
+#[test]
+fn fallback_stops_before_a_wait_ended_by_an_unrelated_request() {
+    let mut graph = GraphBuilder::new(1, "target".into(), &threads(&[(10, 1), (20, 2), (30, 3)]))
+        .with_workers(Arc::default());
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        switch_with_reason(20, 10, 30, RunEnd::Blocked),
+        wake(100, 30, 10),
+        switch_with_reason(102, 30, 10, RunEnd::Blocked),
+        switch_with_reason(110, 10, 20, RunEnd::Blocked),
+        wake(200, 20, 10),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let burst = &graph.fallback_bursts[0];
+    assert_eq!((burst.start_ns, burst.end_ns), (10, 20));
+    assert_eq!(graph.fallback_critical_path_ns(burst), Some(10));
+    assert!(
+        graph
+            .fallback_critical_path(burst)
+            .iter()
+            .all(|part| part.end_ns <= 20)
+    );
+}
+
+#[test]
+fn fallback_keeps_a_delegated_return_after_the_dispatcher_receives_other_work() {
+    let mut graph = GraphBuilder::new(
+        1,
+        "target".into(),
+        &threads(&[(10, 1), (11, 1), (20, 2), (30, 3)]),
+    )
+    .with_workers(Arc::default());
+    for event in [
+        wake(10, 20, 10),
+        switch_with_reason(12, 20, 10, RunEnd::Blocked),
+        wake(15, 10, 11),
+        switch_with_reason(20, 10, 11, RunEnd::Blocked),
+        wake(30, 30, 10),
+        switch(32, 11, 10),
+        switch_with_reason(40, 10, 30, RunEnd::Blocked),
+        switch_with_reason(42, 30, 11, RunEnd::Blocked),
+        wake(50, 11, 10),
+        switch_with_reason(52, 11, 10, RunEnd::Blocked),
+        switch_with_reason(60, 10, 20, RunEnd::Blocked),
+        wake(70, 20, 10),
+    ] {
+        graph.event(event).unwrap();
+    }
+    let burst = &graph.fallback_bursts[0];
+    assert_eq!((burst.start_ns, burst.end_ns), (10, 60));
+    assert_eq!(graph.fallback_critical_path_ns(burst), Some(50));
+    let path = graph.fallback_critical_path(burst);
+    assert!(
+        path.iter()
+            .any(|part| graph.nodes[part.node].thread_id == 11)
+    );
+    assert!(
+        path.iter()
+            .all(|part| graph.nodes[part.node].thread_id != 10
+                || part.end_ns <= 20
+                || part.start_ns >= 50)
+    );
 }
 
 #[test]

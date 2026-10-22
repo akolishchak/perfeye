@@ -2,17 +2,18 @@ use super::*;
 
 // Follow the caller chain on this path. Delegates inherit the target's share;
 // a return restores the caller's own status, so its later work is not attributed
-// to the target. The starting caller can itself be a selected target.
+// to the target.
 pub(super) fn material_target_path(
     graph: &GraphBuilder,
+    links: &GraphLinks,
     path: &[PathSegment],
     activation: usize,
 ) -> bool {
     let caller = &graph.wake_sites[activation];
-    let mut callers = vec![(
-        caller.thread_id,
-        graph.target_pids.contains(&caller.process_id),
-    )];
+    if graph.target_pids.contains(&caller.process_id) {
+        return false;
+    }
+    let mut callers = vec![(caller.thread_id, false)];
     let mut total = 0_u128;
     let mut contribution = 0_u128;
     for segment in path {
@@ -21,7 +22,21 @@ pub(super) fn material_target_path(
             if let Some(index) = callers.iter().position(|&(tid, _)| tid == node.thread_id) {
                 callers.truncate(index + 1);
             } else {
-                let invoked = callers.last().unwrap().1 || graph.is_target_node(node);
+                // A service can reply to a thread absent from this selected branch.
+                // Its later work belongs to the recipient, including when that
+                // thread also serves as a worker in other exchanges.
+                let invoked = graph.is_target_node(node)
+                    || (callers.last().unwrap().1
+                        && !graph
+                            .thread_wake_site_for_ready(node.id)
+                            .is_some_and(|index| {
+                                let site = &graph.wake_sites[index];
+                                if links.reply_sites.contains(&index) {
+                                    return true;
+                                }
+                                reply_stack(site)
+                                    .is_some_and(|stack| links.reply_stacks.contains(&stack))
+                            }));
                 callers.push((node.thread_id, invoked));
             }
         }
@@ -48,7 +63,7 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
     trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
     let paths = trips.into_iter().filter_map(|trip| {
         let path = graph.critical_path(trip);
-        if !material_target_path(graph, &path, trip.activation_wake_site) {
+        if !material_target_path(graph, &links, &path, trip.activation_wake_site) {
             return None;
         }
         let boundaries = path_boundaries(
@@ -111,7 +126,7 @@ pub fn finding_path<'a>(
         })
         .filter_map(|trip| {
             let path = graph.critical_path(trip);
-            if !material_target_path(graph, &path, trip.activation_wake_site) {
+            if !material_target_path(graph, links, &path, trip.activation_wake_site) {
                 return None;
             }
             let boundaries = path_boundaries(
@@ -275,7 +290,7 @@ pub(super) fn latency_patterns(
         let BoundaryEvidence::Wake { site, .. } = boundary_path[0] else {
             unreachable!("paths begin with their activation wake");
         };
-        if !material_target_path(graph, &path, site) {
+        if !material_target_path(graph, links, &path, site) {
             continue;
         }
         let span_ns = path.iter().map(PathSegment::duration_ns).sum();
@@ -365,11 +380,36 @@ pub(super) fn path_visit_nodes(graph: &GraphBuilder, path: &[PathSegment]) -> Ve
     visits
 }
 
-/// Index preceding and following states of each thread, excluding wake edges.
+fn reply_stack(site: &crate::graph::WakeSite) -> Option<(i32, Option<u64>, u64)> {
+    let user = !site.user_stack.is_empty();
+    let frames = if user {
+        &site.user_stack
+    } else {
+        &site.kernel_stack
+    };
+    if frames.len() < 3 {
+        return None;
+    }
+    Some((
+        site.process_id,
+        (!user).then_some(site.thread_id),
+        raw_stack_signature(user, frames)?,
+    ))
+}
+
+/// Index same-thread states and full stacks observed at completed replies.
 pub fn graph_links(graph: &GraphBuilder) -> GraphLinks {
     let mut links = GraphLinks {
         previous: vec![None; graph.nodes.len()],
         next: vec![None; graph.nodes.len()],
+        reply_sites: graph
+            .completed_call_paths()
+            .map(|call| call.completion_wake_site)
+            .collect(),
+        reply_stacks: graph
+            .completed_call_paths()
+            .filter_map(|call| reply_stack(&graph.wake_sites[call.completion_wake_site]))
+            .collect(),
     };
     for edge in &graph.edges {
         match edge.kind {

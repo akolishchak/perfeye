@@ -74,12 +74,11 @@ fixed throughout the call; the thread causing each subsequent wake can change.
 The target determines which starting wakes the graph considers:
 
 - A process outside the target waking a selected process can start an **outer call**.
-- A selected process waking a process outside the target can start a **nested call**.
-- A wake identified as starting a new worker job can start a call, including
-  within one process. Section 3 explains how jobs are identified.
+- A wake identified as starting a new worker job can start a call when its
+  caller is outside the target. Section 3 explains how jobs are identified.
 
-Wakes between selected processes are internal target activity. The worker rules
-still recognize separate calls within that activity.
+Wakes between selected processes are internal target activity within an
+existing call.
 
 A thread can handle several calls during a trace. When a wake starts a new
 call, perfeye tracks it separately from unfinished calls involving the same
@@ -210,6 +209,10 @@ but is excluded from completed-call ranking. Another path for the same call
 can still qualify. Passing and failing paths are kept separate when selecting
 the path through a wake, preserving a qualifying alternative.
 
+These checks also bound fallbacks. If a wake fails the check, that thread's
+contribution ends where it blocked, before the wait. Work already passed to
+another thread can still continue the call.
+
 ### 4. Determine replies, delegated completion, and fallback ends
 
 A reply is a wake of the caller caused by a thread followed as part of the
@@ -287,7 +290,13 @@ First retain paths where the selected target and work it invokes account for
 at least 5% of CPU + READY + WAIT time. For A → target → helper → target → A,
 the target and helper contributions count. Once work returns to an outside
 caller, that caller's subsequent work is outside the target's contribution.
-Each path is checked separately, including calls started by the target itself.
+Each path is checked separately.
+
+A reply can resume a different outside thread. Perfeye recognizes that return
+when its full stack matches a completed reply from the same process; kernel-only
+matches also require the same thread. The recipient's later work is excluded
+from the target's share, including when that thread also acts as a worker in
+other exchanges.
 
 Repeated short calls can accumulate substantial time. Perfeye groups matching
 paths and adds their times: forty 5 ms calls have 200 ms total path time and

@@ -48,7 +48,7 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
     let mut groups = HashMap::<PathKey, Vec<Sample<'_>>>::new();
     for trip in graph.completed_call_paths() {
         let path = graph.critical_path(trip);
-        if !material_target_path(graph, &path, trip.activation_wake_site) {
+        if !material_target_path(graph, &links, &path, trip.activation_wake_site) {
             continue;
         }
         let boundaries = path_boundaries(
@@ -343,19 +343,14 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_longer_calls_do_not_use_the_result_limit() {
+    fn calls_started_by_the_target_are_not_reported() {
         let mut graph = graph();
         append_call(&mut graph, 0, 22, 0x101, 1000);
         append_call(&mut graph, 2000, 20, 0x101, 0);
-        // Select the caller's process. Its outgoing call counts even though the
-        // timed states belong entirely to the service it invoked.
+        // A different target choice must not turn an outgoing wake into a call.
         graph.target_pids = HashSet::from([2]);
-        let findings = completed_latency_findings(&graph, 1);
-        assert_eq!(findings.len(), 1);
-        assert_eq!((findings[0].caller, findings[0].total), (20, 10));
-        let explicit = latency_findings(&graph);
-        assert_eq!(explicit.patterns.len(), 1);
-        assert_eq!(explicit.patterns[0].total_span_ns, 10);
+        assert!(completed_latency_findings(&graph, 1).is_empty());
+        assert!(latency_findings(&graph).patterns.is_empty());
     }
 
     #[test]
@@ -373,6 +368,55 @@ mod tests {
         assert_eq!(explicit.patterns.len(), 1);
         assert_eq!(findings[0].total, 10);
         assert_eq!(explicit.patterns[0].total_span_ns, findings[0].total);
+    }
+
+    #[test]
+    fn a_reply_to_another_thread_does_not_attribute_its_work_to_the_target() {
+        for delegated_job in [false, true] {
+            let mut graph = graph();
+            append_call(&mut graph, 0, 20, 0x101, 0);
+            append_events(
+                &mut graph,
+                100,
+                vec![
+                    (10, 20, wake(10, 20)),
+                    (11, 20, block(10)),
+                    (12, 10, wake(21, 10)),
+                    (13, 10, block(21)),
+                    (1010, 21, wake(20, 21)),
+                    (1011, 21, block(20)),
+                ],
+            );
+            for site in &mut graph.wake_sites {
+                if site.thread_id == 10 {
+                    site.user_stack = vec![0x300, 0x301, 0x302];
+                }
+            }
+            if delegated_job {
+                // Work posted at a different full stack still belongs to the target.
+                graph
+                    .wake_sites
+                    .iter_mut()
+                    .find(|site| site.thread_id == 10 && site.wakee_thread_id == 21)
+                    .unwrap()
+                    .user_stack = vec![0x400, 0x401, 0x402];
+            }
+            // A reply recipient can also be classified as a worker elsewhere.
+            graph = graph.with_workers(std::sync::Arc::new(crate::workers::Workers {
+                activations: HashSet::from([(10, 21, 112)]),
+                ..Default::default()
+            }));
+            assert_eq!(graph.completed_call_paths().count(), 2);
+            let findings = completed_latency_findings(&graph, 3);
+            assert_eq!(
+                findings.iter().any(|finding| finding.start == 110),
+                delegated_job
+            );
+            assert_eq!(
+                latency_findings(&graph).patterns.len(),
+                1 + usize::from(delegated_job)
+            );
+        }
     }
 
     #[test]

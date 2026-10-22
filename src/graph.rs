@@ -193,8 +193,8 @@ struct ClientRoot {
     fallback_completed: bool,
     // Whether any branch of this request may continue; active is per-branch instead.
     open: bool,
-    // Active target RUN/READY histories carrying this request. Zero records a
-    // possible fallback end; a later target activation clears that saved time.
+    // Active, linked target RUN/READY histories carrying this request. Zero records
+    // a possible fallback end; a later linked activation clears that saved time.
     target_active_count: usize,
     target_dormant_since_ns: Option<u64>,
     target_terminal: Option<Candidate>,
@@ -360,7 +360,7 @@ pub struct GraphBuilder {
     wake_site_by_ready: HashMap<usize, usize>,
     /// Completed outer calls started by another process waking the target.
     pub round_trips: Vec<RoundTrip>,
-    /// Nested, target-initiated, and provisional local returns.
+    /// Nested calls from outside the target and provisional local returns.
     pub call_paths: Vec<RoundTrip>,
     /// Activity ended at a blocking boundary without a confirmed reply.
     pub fallback_bursts: Vec<FallbackBurst>,
@@ -554,7 +554,7 @@ impl GraphBuilder {
         self.active_by_thread.insert(thread_id, id);
         if self.is_target_node(&self.nodes[id]) && matches!(kind, StateKind::Run | StateKind::Ready)
         {
-            for path in &self.nodes[id].paths {
+            for path in self.nodes[id].paths.iter().filter(|path| path.linked) {
                 let root = &mut self.roots[path.root as usize];
                 if root.open {
                     root.target_active_count += 1;
@@ -604,14 +604,16 @@ impl GraphBuilder {
             Vec::new()
         };
         if previous_is_target {
-            // Save a possible fallback endpoint before closing the state. If the
-            // wake drops this request, its discarded state must not extend that endpoint.
+            // An unrelated wake ends this branch at its preceding block. Keep
+            // that saved endpoint instead of adding the wait or later work.
             for candidate in &candidates {
-                if explicit_paths.as_ref().is_some_and(|paths| {
-                    !paths
-                        .iter()
-                        .any(|path| path.root as usize == candidate.root)
-                }) {
+                if !candidate.linked
+                    || explicit_paths.as_ref().is_some_and(|paths| {
+                        !paths
+                            .iter()
+                            .any(|path| path.root as usize == candidate.root && path.linked)
+                    })
+                {
                     continue;
                 }
                 let terminal = &mut self.roots[candidate.root].target_terminal;
@@ -627,7 +629,11 @@ impl GraphBuilder {
             if self.is_target_node(&self.nodes[id])
                 && matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready)
             {
-                for path in self.nodes[id].paths.iter().filter(|path| path.active) {
+                for path in self.nodes[id]
+                    .paths
+                    .iter()
+                    .filter(|path| path.active && path.linked)
+                {
                     let root = &mut self.roots[path.root as usize];
                     root.target_active_count = root.target_active_count.saturating_sub(1);
                     if root.open
@@ -674,7 +680,7 @@ impl GraphBuilder {
         nested: bool,
     ) -> Option<PathInfo> {
         let client_process_id = self.process_id_for_thread(client_thread_id);
-        if client_process_id <= 0 || (!nested && self.target_pids.contains(&client_process_id)) {
+        if client_process_id <= 0 || self.target_pids.contains(&client_process_id) {
             self.integrity.unattributed_target_activations += 1;
             return None;
         }
@@ -811,6 +817,7 @@ impl GraphBuilder {
         path.active = false;
         if self.target_pids.contains(&node.process_id)
             && matches!(node.kind, StateKind::Run | StateKind::Ready)
+            && path.linked
         {
             let root = &mut self.roots[candidate.root];
             root.target_active_count = root.target_active_count.saturating_sub(1);
@@ -1479,7 +1486,7 @@ impl GraphBuilder {
     }
 
     /// Completed calls whose histories stay within recorded worker jobs and wake links.
-    /// Includes nested and target-initiated calls; excludes histories marked ambiguous.
+    /// Includes nested calls from outside the target; excludes ambiguous histories.
     pub fn completed_call_paths(&self) -> impl Iterator<Item = &RoundTrip> {
         self.round_trips
             .iter()

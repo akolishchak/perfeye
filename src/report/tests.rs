@@ -230,6 +230,15 @@ fn visit_contributions_split_returns_and_aggregate_across_pool_workers() {
     assert_eq!(group.visits[2].times.run_ns, 10); // same target after return
     assert_eq!(group.visits[1].times.run_ns, 16);
     assert_eq!(group.visits[1].times.ready_ns, 8); // preemption stays in this visit
+    let index = TraceIndex::default();
+    assert_eq!(
+        path_thread_label(&index, &graph, (3, 30), Some(&group.visits[1]), group.count),
+        "p3 (pid 3), tids 30, 31"
+    );
+    assert_eq!(
+        path_thread_label(&index, &graph, (2, 20), None, group.count),
+        "p2 (pid 2)"
+    );
     assert_eq!(
         group.visits[1]
             .preemptions_by_thread

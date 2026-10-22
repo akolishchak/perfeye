@@ -280,12 +280,16 @@ pub struct PreemptionAssessment {
     pub preemptions: usize,
 }
 
-/// Same-thread state neighbors, indexed by graph node. Wake edges are excluded.
+/// State neighbors and reply locations used when reconstructing a path's evidence.
+/// Construct with [`graph_links`] for the graph being analyzed.
 pub struct GraphLinks {
     /// Previous state of the same thread, when recorded.
     pub previous: Vec<Option<usize>>,
     /// Next state of the same thread, when recorded.
     pub next: Vec<Option<usize>>,
+    // Full reply stacks, scoped to a process; kernel-only stacks also keep the thread.
+    pub(crate) reply_stacks: HashSet<(i32, Option<u64>, u64)>,
+    pub(crate) reply_sites: HashSet<usize>,
 }
 
 impl LatencyGroup {

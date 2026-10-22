@@ -80,17 +80,18 @@ age must match the image identity recorded in the ETL. Keep the exact PDB used
 by the captured binary; a rebuilt PDB is not a replacement. The CLI reports
 loaded/rejected local files and symbol-download failures on stderr.
 
-Windows builds can download selected public PDBs from Microsoft's symbol
-service, validate their identities, and cache them for later runs. Linux/macOS
-builds use local PDBs and the cache without downloading Windows symbols.
-Private third-party symbols are not necessarily on Microsoft's server.
+Perfeye can download selected public PDBs from Microsoft's symbol service,
+validate their identities, and cache them for later runs. On Linux/macOS,
+downloading requires `curl`. Private third-party symbols are not necessarily
+on Microsoft's server.
 
 When no function range covers an address, a nearest preceding symbol may be
 shown as `module!symbol+offset [nearest]`. This is a nearby symbol, not proof the
-address lies inside that function. Missing function symbols retain
-`module+offset <unresolved>` when the image mapping is known; no recorded mapping
-leaves a raw address. Diagnostics distinguish missing PDB identity, conflicting
-image metadata, and unmapped addresses. PDB inline call chains are not expanded.
+address lies inside that function. A missing or unusable PDB leaves
+`module+offset <unresolved>` when the image mapping is known. An address outside
+every recorded image remains a raw address; the trace cannot name its module.
+Diagnostics distinguish missing PDB identity, conflicting image metadata, and
+unmapped addresses. PDB inline call chains are not expanded.
 
 ## Reading passes
 

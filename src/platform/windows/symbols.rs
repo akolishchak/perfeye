@@ -6,12 +6,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
-};
-
-#[cfg(windows)]
-use std::{
-    ffi::{OsStr, c_void},
-    os::windows::ffi::OsStrExt,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -19,8 +13,12 @@ use std::{
 };
 
 #[cfg(windows)]
+use std::{
+    ffi::{OsStr, c_void},
+    os::windows::ffi::OsStrExt,
+};
+
 static DOWNLOADS: Mutex<()> = Mutex::new(());
-#[cfg(windows)]
 static DOWNLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -30,7 +28,6 @@ struct PdbId {
     name: String,
 }
 
-#[cfg(windows)]
 static UNAVAILABLE_PDBS: LazyLock<Mutex<HashSet<PdbId>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -94,23 +91,11 @@ fn is_etw_capture_frame(name: &str) -> bool {
     )
 }
 
-#[cfg(windows)]
 fn read_public_pdb(
     id: &PdbId,
     cache: &Path,
     diagnostic: &mut dyn FnMut(&str),
 ) -> Result<Option<Symbols>, String> {
-    #[link(name = "urlmon")]
-    unsafe extern "system" {
-        fn URLDownloadToFileW(
-            caller: *mut c_void,
-            url: *const u16,
-            file: *const u16,
-            reserved: u32,
-            callback: *mut c_void,
-        ) -> i32;
-    }
-
     let _guard = DOWNLOADS
         .lock()
         .map_err(|_| "symbol download lock was poisoned".to_owned())?;
@@ -139,18 +124,50 @@ fn read_public_pdb(
         DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
     ));
     diagnostic(&format!("downloading Microsoft symbols: {}", id.name));
-    let url: Vec<_> = OsStr::new(&url).encode_wide().chain(Some(0)).collect();
-    let file: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        URLDownloadToFileW(
-            std::ptr::null_mut(),
-            url.as_ptr(),
-            file.as_ptr(),
-            0,
-            std::ptr::null_mut(),
-        )
+    #[cfg(windows)]
+    let downloaded = {
+        #[link(name = "urlmon")]
+        unsafe extern "system" {
+            fn URLDownloadToFileW(
+                caller: *mut c_void,
+                url: *const u16,
+                file: *const u16,
+                reserved: u32,
+                callback: *mut c_void,
+            ) -> i32;
+        }
+        let url: Vec<_> = OsStr::new(&url).encode_wide().chain(Some(0)).collect();
+        let file: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            URLDownloadToFileW(
+                std::ptr::null_mut(),
+                url.as_ptr(),
+                file.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+            ) >= 0
+        }
     };
-    if result >= 0
+    #[cfg(not(windows))]
+    let downloaded = std::process::Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "60",
+            "--output",
+        ])
+        .arg(&temporary)
+        .arg(&url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("cannot run curl to download Microsoft symbols: {e}"))?
+        .success();
+    if downloaded
         && temporary.is_file()
         && let Ok(symbols) = Symbols::read(&temporary, id)
     {
@@ -175,15 +192,6 @@ fn read_public_pdb(
         .lock()
         .map_err(|_| "unavailable-symbol cache lock was poisoned".to_owned())?
         .insert(id.clone());
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn read_public_pdb(
-    _id: &PdbId,
-    _cache: &Path,
-    _diagnostic: &mut dyn FnMut(&str),
-) -> Result<Option<Symbols>, String> {
     Ok(None)
 }
 
@@ -432,7 +440,6 @@ pub(super) fn symbolicate_trace(
                 })
                 .collect();
             let mut found = None;
-            let mut rejected = None;
             for candidate in paths.iter().filter(|p| p.is_file()) {
                 match Symbols::read(candidate, id) {
                     Ok(symbols) => {
@@ -449,17 +456,14 @@ pub(super) fn symbolicate_trace(
                                 candidate.display()
                             ));
                         }
-                        rejected = Some(e);
                     }
                 }
             }
             if found.is_none() {
-                found = read_public_pdb(id, &public_cache, diagnostic)?;
-            }
-            if found.is_none()
-                && let Some(e) = rejected
-            {
-                return Err(e);
+                match read_public_pdb(id, &public_cache, diagnostic) {
+                    Ok(symbols) => found = symbols,
+                    Err(e) => diagnostic(&format!("{}: {e}", id.name)),
+                }
             }
             cache.insert(id.clone(), found);
         }

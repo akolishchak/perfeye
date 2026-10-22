@@ -55,6 +55,10 @@ threads followed from an initial wake to a reply or fallback end, in order.
 The thread that sent the initial wake is the **caller**. A path can involve
 several processes.
 
+Reported paths must spend at least 5% of their time in the target or work it
+invokes. Work passed to further helpers counts too; an outside caller's work
+after the target replies does not. This filter applies before grouping and ranking.
+
 CPU is green, READY yellow, WAIT magenta, and thread changes cyan.
 
 ### Start with the summaries
@@ -69,6 +73,9 @@ The default report begins with two summaries:
 
 Each `[detail #N]` points to the corresponding numbered detail below, in summary
 order. A single explicitly selected process starts directly with its details.
+Long summary paths wrap across lines. `[sequence] × N` repeats that exact thread
+sequence N times. If the route is still long, the summary shows its beginning
+and end with a count of intermediate visits. The detail retains every step in order.
 
 ### Read the latency values
 
@@ -79,18 +86,20 @@ observed duration at least as long as 95% of occurrences, and **worst** is the
 longest duration.
 
 Path time is divided into **CPU** (executing), **READY** (waiting for a CPU), and
-**WAIT** (blocked). In the summary, brackets highlight the largest of these
-three contributions.
+**WAIT** (blocked). The summary sums each state across all occurrences; these
+three contributions add up to the group's total. Brackets highlight the largest.
 
 | Report item | Occurrences described |
 | --- | --- |
 | Count, total, median, p95, worst | The whole group. |
-| Summary thread sequence and CPU/READY/WAIT | One actual occurrence: the p95 call. |
+| Summary CPU/READY/WAIT | Totals across the group. |
+| Summary thread sequence and segment evidence | One actual occurrence: the p95 call. |
 | Detail step times and percentages | Averages across the group; the steps sum to average path time. |
 
-Automatic latency details follow the same p95 thread sequence shown in the
-summary. Their average times can differ from its p95 values. Printed sums may
-also differ slightly because of rounding.
+Automatic latency details follow the ordered steps of the summary's p95
+occurrence. Thread lists cover all calls in the group. Detail step times add up
+to the summary totals divided by the occurrence count. Printed sums may differ
+slightly because of rounding.
 
 <details>
 <summary>Exact percentile and explicit-detail selection rules</summary>
@@ -99,10 +108,11 @@ With `n` durations sorted in ascending order, p95 selects zero-based index
 `ceil(0.95 × (n − 1))`. The median averages the middle pair for an even count.
 
 Explicit process details include completed calls and fallbacks. They select
-groups with the greatest total time, then greatest p95, then greatest worst
-occurrence, up to `--top`. Duplicate choices count once; remaining places are
-filled by decreasing total time. Each group uses its most frequent thread
-sequence and notes alternatives, showing that sequence's occurrence count.
+up to `--top` groups in decreasing total time. Completed calls pass the same
+continuation checks used in automatic mode. Each group follows its most frequent
+sequence of steps. A step handled by several threads lists their IDs, or a thread
+count for larger sets; its time includes all of them. Caller IDs are shown for
+single-occurrence groups.
 
 </details>
 
@@ -128,21 +138,22 @@ The latency summary provides these locations when available:
 
 | Label | Meaning |
 | --- | --- |
-| `most time` | The process contributing most to whichever of CPU, READY, or WAIT dominates the p95 path. |
-| `largest single segment` | The longest uninterrupted interval in that path, with its captured location. |
+| `p95 most time` | The process contributing most to whichever of CPU, READY, or WAIT dominates the p95 path. |
+| `p95 largest segment` | The longest uninterrupted interval in that path, with its captured location. |
 | `call` | The stack where the caller woke the first recipient; also shown as the caller stack in details. |
 
 Many short intervals can outweigh one long interval, so the first two labels
 may name different processes.
 
-Detailed stack and READY evidence appears under the largest step and other
-steps taking at least 20% of path time. Smaller steps remain in path order.
+Detailed evidence pools contributions across all steps, so repeated short visits
+can receive CPU stacks or READY explanations. It follows the ordered path and
+uses averages across the group's occurrences.
 
 <details>
-<summary>Evidence limits within an expanded step</summary>
+<summary>Evidence selection limits</summary>
 
 The largest nonzero state total is always explained, along with other states
-accounting for at least 20% of step time. For each selected state, the report
+accounting for at least 20% of path time. For each selected state, the report
 keeps the largest contributor and up to two others, each with at least 20% of
 that state's time.
 
@@ -173,12 +184,15 @@ single captures and unresolved addresses.
 The overview shows the two busiest threads per leading process. CPU details
 require at least 1% average use of one core. CPU totals and latency paths include
 smaller contributions too.
+The scheduler-switch bounds show which part of the trace has execution events.
+CPU percentages use the full analysis window, including any tail after the last
+switch. CPU time in that tail is unmeasured.
 
 <details>
 <summary>CPU thread and trigger selection limits</summary>
 
-Details keep up to `--top` threads, always retaining the busiest. Each additional
-thread must account for at least 20% of that process's CPU. An overview location
+Details keep the busiest threads up to `--top` and state the CPU total left out
+of that list. The overview shows up to two of those threads. An overview location
 requires at least two matching full preemption stacks.
 
 A burst has an identified trigger only if exactly one wake was captured between
@@ -347,7 +361,7 @@ criteria:
 
 | Summary | What leads the ranking |
 | --- | --- |
-| `LATENCY` | Largest total path time across repeated completed calls, including nested calls. |
+| `LATENCY` | Largest total path time across repeated completed calls that start outside the target. |
 | `CPU USAGE` | Largest measured process CPU usage, including work with no completed call. |
 
 For latency analysis, perfeye considers processes with a positive PID that
