@@ -77,7 +77,6 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
             || !seen.insert((
                 trip.client_thread_id,
                 trip.start_ns,
-                trip.response_wake_ns,
                 graph.wake_sites[trip.activation_wake_site].wakee_thread_id,
             ))
         {
@@ -305,7 +304,6 @@ pub(super) fn latency_patterns(
         if !seen.insert((
             key.clone(),
             path.first().map(|s| s.start_ns),
-            path.last().map(|s| s.end_ns),
             site.thread_id,
             site.wakee_thread_id,
         )) {

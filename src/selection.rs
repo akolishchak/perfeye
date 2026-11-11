@@ -61,7 +61,7 @@ pub fn analyze(trace: &Trace, options: &SelectionOptions) -> Result<SelectionRes
     })
 }
 
-fn select_processes<'a>(
+pub(crate) fn select_processes<'a>(
     options: &SelectionOptions,
     summaries: &'a [ProcessSummary],
     eligible: &HashSet<i32>,

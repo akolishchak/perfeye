@@ -223,7 +223,7 @@ call is unfinished, so perfeye considers that work when choosing the end.
 #### When work was passed to another thread
 
 If worker recognition identified a later reply from delegated work, that
-reply determines the call's end. An earlier wake leaves the call open.
+reply supplies a completed path. An earlier wake leaves the call open.
 
 In this sequence, the caller receives an initial reply, then waits for an
 event that the worker signals when its work is complete. Each arrow is a
@@ -252,8 +252,10 @@ Otherwise, the reply closes the call.
 Keeping the possible end preserves the observed response to the caller.
 Following the continuing work allows a later reply to supply another end.
 Both saved ends can be considered for reporting if their paths pass the wait
-and stack checks. Once a final reply closes the call, all its branches stop;
-later work cannot extend its latency.
+and stack checks. A delegated reply ends the returning branch. Other branches
+still working on the call continue until their own replies or worker receive
+waits. Each later reply supplies another path; the saved paths share their
+earlier states. The call closes when these branches have finished.
 
 Nested calls have their own ends. For A → B → C, C's reply to B ends B's call
 to C while A may still be waiting for B.

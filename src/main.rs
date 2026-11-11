@@ -12,6 +12,10 @@ use std::path::PathBuf;
 struct Options {
     trace: Option<PathBuf>,
     list_only: bool,
+    contribution: bool,
+    full_path: bool,
+    components: SelectionOptions,
+    component_threads: Vec<u64>,
     analysis: SelectionOptions,
     top: usize,
     from_ns: u64,
@@ -22,6 +26,10 @@ impl Default for Options {
         Self {
             trace: None,
             list_only: false,
+            contribution: false,
+            full_path: false,
+            components: SelectionOptions::default(),
+            component_threads: Vec::new(),
             analysis: SelectionOptions::default(),
             top: 3,
             from_ns: 0,
@@ -30,7 +38,7 @@ impl Default for Options {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  perfeye processes TRACE [--top N] [--from SECONDS]\n  perfeye analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--top N] [--from SECONDS]\n  perfeye TRACE [analysis options]\n\nSelected processes form one joined target. Without selectors, perfeye selects processes automatically and shows latency and CPU overviews; fallback waits do not count as latency. --targets limits automatic call groups and CPU processes; --top limits findings and threads in a detail. --jobs N remains accepted for existing scripts and has no effect on the single graph pass."
+    "Usage:\n  perfeye processes TRACE [--top N] [--from SECONDS]\n  perfeye analyze TRACE [--pid PID]... [--process NAME]... [--targets N] [--top N] [--from SECONDS]\n  perfeye contribution TRACE [--pid PID | --process NAME]... [--component NAME | --component-pid PID]... [--component-thread INTERNAL_ID]... [--top N] [--full-path] [--from SECONDS]\n  perfeye TRACE [analysis options]\n\nSelected processes form one joined target. Without selectors, perfeye selects processes automatically and shows latency and CPU overviews; fallback waits do not count as latency. --targets limits automatic call groups and CPU processes; --top limits findings and threads in a detail. For contribution, --top limits stack locations and wait groups; --full-path expands complete example routes. --jobs N remains accepted for existing scripts and has no effect on the single graph pass."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -40,6 +48,10 @@ fn parse_args() -> Result<Options, String> {
         match command {
             "processes" => {
                 options.list_only = true;
+                args.next();
+            }
+            "contribution" => {
+                options.contribution = true;
                 args.next();
             }
             "analyze" => {
@@ -66,6 +78,21 @@ fn parse_args() -> Result<Options, String> {
                 .analysis
                 .processes
                 .push(parse_value(&mut args, "--process")?),
+            "--component" => options
+                .components
+                .processes
+                .push(parse_value(&mut args, "--component")?),
+            "--component-pid" => options.components.pids.push(
+                parse_value(&mut args, "--component-pid")?
+                    .parse()
+                    .map_err(|error| format!("invalid --component-pid value: {error}"))?,
+            ),
+            "--component-thread" => options.component_threads.push(
+                parse_value(&mut args, "--component-thread")?
+                    .parse()
+                    .map_err(|error| format!("invalid --component-thread value: {error}"))?,
+            ),
+            "--full-path" => options.full_path = true,
             "--top" => {
                 options.top = parse_value(&mut args, "--top")?
                     .parse()
@@ -86,6 +113,16 @@ fn parse_args() -> Result<Options, String> {
     }
     if options.trace.is_none() {
         return Err(usage().to_owned());
+    }
+    if !options.contribution
+        && (!options.components.pids.is_empty()
+            || !options.components.processes.is_empty()
+            || !options.component_threads.is_empty())
+    {
+        return Err("component selectors require the contribution command".into());
+    }
+    if options.full_path && !options.contribution {
+        return Err("--full-path requires the contribution command".into());
     }
     Ok(options)
 }
@@ -128,6 +165,34 @@ fn run() -> Result<(), String> {
     let processes = scan.processes();
     if options.list_only {
         report::print_processes(scan.index(), processes, options.top);
+        return Ok(());
+    }
+    if options.contribution {
+        let resolve = |options: &SelectionOptions| -> Result<Vec<i32>, String> {
+            if options.pids.is_empty() && options.processes.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(
+                selection::select_processes(options, scan.processes(), scan.eligible_processes())?
+                    .0
+                    .iter()
+                    .map(|process| process.process_id)
+                    .collect(),
+            )
+        };
+        let applications = resolve(&options.analysis)?;
+        let components = resolve(&options.components)?;
+        let query =
+            scan.component_contributions(&applications, &components, &options.component_threads)?;
+        report::print_contribution(
+            &scan,
+            &query,
+            &applications,
+            &components,
+            &options.component_threads,
+            options.top,
+            options.full_path,
+        );
         return Ok(());
     }
     let result = selection::analyze(&scan, &options.analysis)?;

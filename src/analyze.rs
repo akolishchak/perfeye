@@ -18,6 +18,7 @@ pub struct Trace {
     eligible: HashSet<i32>,
     recurring_waits: OnceLock<Arc<HashSet<(u64, u64)>>>,
     workers: OnceLock<Arc<crate::workers::Workers>>,
+    contribution_index: OnceLock<crate::contribution::ThreadIndex>,
     start_ns: u64,
 }
 
@@ -82,6 +83,7 @@ impl Trace {
             eligible,
             recurring_waits: OnceLock::new(),
             workers: OnceLock::new(),
+            contribution_index: OnceLock::new(),
             start_ns,
         })
     }
@@ -105,6 +107,43 @@ impl Trace {
     /// running with user-stack evidence. This is evidence, not a ranking.
     pub fn eligible_processes(&self) -> &HashSet<i32> {
         &self.eligible
+    }
+
+    /// Measure component time on dependencies ending the selected applications' waits.
+    /// Additional threads use internal lifetime IDs, available in [`TraceIndex::threads`].
+    /// The query reuses this trace's records and worker information without a graph pass.
+    /// Returns an error for empty selections or identities absent from this trace.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), String> {
+    /// let trace = perfeye::Trace::open(std::path::Path::new("trace.etl"), 0)?;
+    /// let query = trace.component_contributions(&[1234], &[5678], &[])?;
+    /// let summary = query.summary(3);
+    /// println!("summed {} ns, wall time {} ns",
+    ///     summary.totals.times.total_ns(), summary.wall_ns);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn component_contributions(
+        &self,
+        application_pids: &[i32],
+        component_pids: &[i32],
+        component_threads: &[u64],
+    ) -> Result<crate::contribution::ComponentContributions<'_>, String> {
+        let index = self
+            .contribution_index
+            .get_or_init(|| crate::contribution::ThreadIndex::new(&self.trace_index));
+        let workers = self
+            .workers
+            .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.trace_index)));
+        crate::contribution::ComponentContributions::new(
+            &self.trace_index,
+            index,
+            workers,
+            application_pids,
+            component_pids,
+            component_threads,
+        )
     }
 
     /// Reconstruct one process and other threads connected by recorded wakes in the window.

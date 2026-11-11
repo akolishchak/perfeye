@@ -12,7 +12,7 @@ type WakeKey = (u64, u64, u64); // waker, recipient, timestamp
 pub(crate) struct Workers {
     pub activations: HashSet<WakeKey>,
     pub replies: HashSet<WakeKey>,
-    // Job activation -> its final recorded reply, possibly from a delegate.
+    // Job activation -> a demonstrated delegated reply, after any early acknowledgement.
     pub returns: HashMap<WakeKey, WakeKey>,
     pub job_ends: HashSet<(u64, u64)>, // thread, return to its dispatch wait
     pub job_waits: HashSet<(u64, u64)>, // waits inside an activated worker job
@@ -322,8 +322,8 @@ impl Workers {
                         .reply
                         .is_none_or(|(previous_job, previous_results, _)| {
                             // Only the job's own reply before receiving any results
-                            // can be an early acknowledgement. A delegate's reply,
-                            // or this job's reply after a result, is already final.
+                            // can be an early acknowledgement. Keep the first
+                            // delegated result; the graph follows other branches separately.
                             previous_job == index
                                 && previous_results == 0
                                 && (previous_job != job || previous_results != results)
@@ -363,7 +363,7 @@ impl Workers {
             }
         }
         // Save only demonstrated delegated returns. They let the graph distinguish
-        // an early dispatcher acknowledgement from the worker's final reply.
+        // an early dispatcher acknowledgement from the worker's result.
         workers.returns = activations
             .iter()
             .enumerate()

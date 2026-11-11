@@ -119,8 +119,8 @@ Two displayed routes can look identical yet belong to different groups: omitted
 stack frames or another blocking/waking boundary can distinguish them.
 
 `completed_latency_findings` groups completed calls, including nested calls,
-from the supplied graph. Repeated saved completions with the same activation
-and reply wake count once, using their longest accepted path. Separate
+from the supplied graph. Within each group, paths from the same activation
+count once, using their longest accepted path. Separate
 activations remain separate occurrences. Call samples hold references to the
 graph; complete routes are reconstructed for the selected p95 occurrences.
 

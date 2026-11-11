@@ -48,6 +48,26 @@ cargo run --release --bin perfeye -- analyze trace.data
 Perfeye selects processes automatically and prints latency and CPU summaries
 with numbered details.
 
+To measure an interceptor's contribution while an application waits:
+
+```sh
+cargo run --release --bin perfeye -- contribution trace.etl --process application.exe --component interceptor.exe
+```
+
+`--process` or `--pid` selects the application; `--component` or `--component-pid`
+selects the interceptor. Repeat selectors to include cooperating processes.
+The report shows summed interceptor CPU/READY/WAIT and overlap-adjusted time,
+counting overlapping intervals once. It shows how many application waits contain
+interceptor time. These measurements do not predict application time saved.
+Stacks observed across all waits appear before the leading application-wait
+groups; CPU stack counts are snapshots, not time measurements. Matching full
+stacks are combined across threads within each process. WAIT stack statistics
+describe the contribution to each affected application wait.
+`--top` limits stack locations and wait groups without changing overall totals;
+`--full-path` adds complete routes for the largest examples, including external
+threads. [Component contribution](docs/direct-interceptor-contribution.md) explains
+the measurement and kernel-thread selection.
+
 ## Reading the report
 
 A **target** is a process chosen for analysis. A latency **path** shows the
@@ -418,6 +438,15 @@ Use `trace.analyze_targets(&[1234, 5678])` to analyze several processes together
 `analysis.summary.processes` lists the selected processes and their CPU totals.
 `findings::completed_latency_findings(&analysis.graph, 3)` returns the leading
 completed call groups; summary and detail evidence use that same graph.
+
+For interceptor measurements, use
+`trace.component_contributions(&[application_pid], &[component_pid], &[])?`.
+The query's `waits()` iterator provides individual measurements; `summary(3)`
+returns ranked groups, interceptor stack locations, and summed and overlap-adjusted
+time. `group_locations(&summary.groups)` provides stack locations for the selected
+groups. Matching full stacks are combined across threads within each process.
+`path(&wait)` reconstructs the selected wait's dependency intervals. These queries use
+`TraceIndex` directly and do not require a target graph.
 
 Durations use nanoseconds. Internal thread IDs distinguish reused TIDs;
 `TraceIndex::native_thread_id` returns the OS TID for display.

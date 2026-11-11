@@ -37,6 +37,7 @@
 //! See [`findings`] for inspecting completed paths, [`findings::cpu_findings`]
 //! for CPU stack evidence, and [`reader`] for resolving a selected stack.
 pub mod analyze;
+pub mod contribution;
 pub mod event;
 pub mod findings;
 pub mod graph;

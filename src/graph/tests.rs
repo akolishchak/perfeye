@@ -335,6 +335,163 @@ fn a_delegated_result_can_return_through_the_dispatcher() {
 }
 
 #[test]
+#[ignore = "worker discovery needs separate histories for a reply and a new job; see docs/direct-interceptor-contribution.md"]
+fn a_reply_to_an_idle_worker_can_also_start_a_delegated_job() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns < 23);
+    events.splice(
+        0..0,
+        [
+            (switch(0, 0, 12), vec![]),
+            (
+                switch_with_reason(0, 12, 20, RunEnd::Blocked),
+                vec![100, 200, 201],
+            ),
+        ],
+    );
+    events.extend([
+        // Worker 11 returns to dispatcher 10, which is receiving new jobs.
+        // The same wake also starts work that 10 delegates to worker 12.
+        (wake(23, 11, 10), vec![300]),
+        (
+            switch_with_reason(24, 11, 10, RunEnd::Blocked),
+            vec![300, 800, 801],
+        ),
+        (wake(25, 10, 12), vec![400]),
+        (wake(26, 10, 11), vec![500]),
+        (
+            switch_with_reason(27, 10, 11, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (
+            switch_with_reason(29, 11, 12, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(30, 12, 11), vec![600]),
+        (
+            switch_with_reason(31, 12, 11, RunEnd::Blocked),
+            vec![100, 200, 201],
+        ),
+        (wake(35, 11, 20), vec![700]),
+        (
+            switch_with_reason(36, 11, 20, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+    ]);
+    for (event, _) in &mut events {
+        if event.thread_id == 11 {
+            event.process_id = 3;
+        } else if event.thread_id == 12 {
+            event.process_id = 1;
+        }
+    }
+    let graph = graph_with_workers(1, &events);
+    assert!(graph.workers.replies.contains(&(11, 10, 23)));
+    assert!(graph.workers.activations.contains(&(11, 10, 23)));
+    assert_eq!(
+        graph.workers.returns.get(&(11, 10, 23)),
+        Some(&(12, 11, 30))
+    );
+    assert_eq!(
+        graph.workers.returns.get(&(20, 10, 10)),
+        Some(&(11, 20, 35))
+    );
+    for (caller, start, end) in [(20, 10, 35), (11, 23, 30)] {
+        let call = graph
+            .completed_call_paths()
+            .find(|call| call.client_thread_id == caller && call.start_ns == start)
+            .expect("both the earlier call and the new job must complete");
+        assert_eq!(call.response_wake_ns, end);
+    }
+}
+
+#[test]
+fn a_delegated_reply_keeps_other_worker_branches_until_their_own_returns() {
+    let mut events = delegated_reply_events();
+    events.retain(|(event, _)| event.timestamp_ns < 23);
+    // Establish 11's receive stack with a prior job that replies directly.
+    events.splice(
+        3..3,
+        [
+            (wake(3, 20, 11), vec![700]),
+            (switch(4, 20, 11), vec![]),
+            (wake(5, 11, 20), vec![500]),
+            (
+                switch_with_reason(6, 11, 20, RunEnd::Blocked),
+                vec![110, 210, 211],
+            ),
+        ],
+    );
+    for (thread, stack) in [(12, vec![120, 220, 221]), (13, vec![130, 230, 231])] {
+        events.splice(
+            0..0,
+            [
+                (switch(0, 0, thread), vec![]),
+                (switch_with_reason(0, thread, 20, RunEnd::Blocked), stack),
+            ],
+        );
+    }
+    events.extend([
+        (wake(23, 11, 12), vec![600]),
+        (switch(24, 11, 12), vec![]),
+        (wake(25, 12, 20), vec![500]),
+        (
+            switch_with_reason(26, 12, 20, RunEnd::Blocked),
+            vec![120, 220, 221],
+        ),
+        (
+            switch_with_reason(27, 20, 11, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(30, 11, 13), vec![600]),
+        (
+            switch_with_reason(31, 11, 13, RunEnd::Blocked),
+            vec![110, 210, 211],
+        ),
+        (wake(40, 13, 20), vec![500]),
+        (
+            switch_with_reason(41, 13, 20, RunEnd::Blocked),
+            vec![130, 230, 231],
+        ),
+        // Later work from the returning worker belongs to a new job.
+        (
+            switch_with_reason(42, 20, 13, RunEnd::Blocked),
+            vec![900, 901],
+        ),
+        (wake(50, 13, 20), vec![500]),
+    ]);
+    for (event, _) in &mut events {
+        if [12, 13].contains(&event.thread_id) {
+            event.process_id = 1;
+        }
+    }
+    let graph = graph_with_workers(1, &events);
+    let calls: Vec<_> = graph
+        .completed_call_paths()
+        .filter(|c| c.start_ns == 10)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for (end, worker) in [(25, 12), (40, 13)] {
+        let call = calls.iter().find(|c| c.response_wake_ns == end).unwrap();
+        assert_eq!(
+            graph.round_trip_route(call),
+            [(2, 20), (1, 10), (1, 11), (1, worker), (2, 20)]
+        );
+        assert_eq!(graph.critical_path_ns(call), Some(end - 10));
+        assert!(call.client_run_ns.is_some());
+    }
+    assert!(!graph.roots.iter().find(|r| r.start_ns == 10).unwrap().open);
+    let findings = crate::findings::completed_latency_findings(&graph, usize::MAX);
+    let finding = findings.iter().find(|f| f.start == 10).unwrap();
+    assert_eq!((finding.count, finding.total), (1, 30));
+    let details = crate::findings::latency_finding_details(&graph, finding);
+    assert_eq!(
+        (details.patterns[0].count, details.patterns[0].total_span_ns),
+        (1, 30)
+    );
+}
+
+#[test]
 fn a_later_worker_wake_does_not_extend_its_completed_delegated_job() {
     let mut events = delegated_reply_events();
     events.retain(|(event, _)| event.timestamp_ns != 23 && event.timestamp_ns != 31);

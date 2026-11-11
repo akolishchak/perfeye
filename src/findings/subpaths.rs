@@ -75,16 +75,11 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
             samples.sort_by_key(|sample| {
                 (
                     sample.trip.activation_wake_site,
-                    sample.trip.completion_wake_site,
                     std::cmp::Reverse(sample.times.total_ns()),
-                )
-            });
-            samples.dedup_by_key(|sample| {
-                (
-                    sample.trip.activation_wake_site,
                     sample.trip.completion_wake_site,
                 )
             });
+            samples.dedup_by_key(|sample| sample.trip.activation_wake_site);
             let mut times = StateTimes::default();
             for sample in &samples {
                 times.add(StateKind::Run, sample.times.run_ns);

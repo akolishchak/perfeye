@@ -7,6 +7,8 @@ use crate::graph::{GraphBuilder, RunEnd, StateKind, format_duration};
 use crate::reader::SymbolRequest;
 use crate::trace_index::{ProcessSummary, TraceIndex};
 
+mod contribution;
+pub use contribution::print_contribution;
 mod cpu;
 mod latency;
 mod overview;

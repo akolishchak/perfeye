@@ -193,6 +193,8 @@ struct ClientRoot {
     fallback_completed: bool,
     // Whether any branch of this request may continue; active is per-branch instead.
     open: bool,
+    // Linked RUN/READY branches and waits inside worker jobs, across all processes.
+    live_branches: usize,
     // Active, linked target RUN/READY histories carrying this request. Zero records
     // a possible fallback end; a later linked activation clears that saved time.
     target_active_count: usize,
@@ -201,8 +203,8 @@ struct ClientRoot {
     activation_wake_site: usize,
     // A nested call is a separate candidate, not a second outer request.
     nested: bool,
-    // Learned final reply after delegation: (waking thread, recipient, timestamp).
-    // An earlier dispatcher acknowledgement must not close this request.
+    // Learned delegated reply: (waking thread, recipient, timestamp).
+    // Earlier acknowledgements leave this work pending.
     return_wake: Option<(u64, u64, u64)>,
 }
 
@@ -350,7 +352,8 @@ pub struct GraphBuilder {
     unrooted_calls: HashSet<(u64, u64)>,
     roots: Vec<ClientRoot>,
     open_root_by_client: HashMap<u64, Vec<usize>>,
-    pending_client_resumes: HashMap<u64, Vec<usize>>,
+    // (stored in call_paths, index); both kinds can await the caller's switch-in.
+    pending_client_resumes: HashMap<u64, Vec<(bool, usize)>>,
     /// Recorded thread-state intervals, indexed by [`Node::id`].
     pub nodes: Vec<Node>,
     /// Same-thread transitions and recorded wake links.
@@ -552,17 +555,33 @@ impl GraphBuilder {
             paths: paths.into_boxed_slice(),
         });
         self.active_by_thread.insert(thread_id, id);
-        if self.is_target_node(&self.nodes[id]) && matches!(kind, StateKind::Run | StateKind::Ready)
-        {
-            for path in self.nodes[id].paths.iter().filter(|path| path.linked) {
+        if self.continues_job(id) {
+            let target = self.is_target_node(&self.nodes[id]) && kind != StateKind::Wait;
+            for path in self.nodes[id]
+                .paths
+                .iter()
+                .filter(|path| path.active && path.linked)
+            {
                 let root = &mut self.roots[path.root as usize];
                 if root.open {
-                    root.target_active_count += 1;
-                    root.target_dormant_since_ns = None;
+                    root.live_branches += 1;
+                    if target {
+                        root.target_active_count += 1;
+                        root.target_dormant_since_ns = None;
+                    }
                 }
             }
         }
         id
+    }
+
+    fn continues_job(&self, node: usize) -> bool {
+        let node = &self.nodes[node];
+        node.kind != StateKind::Wait
+            || self
+                .workers
+                .job_waits
+                .contains(&(node.thread_id, node.start_ns))
     }
 
     fn finish_node(&mut self, node_id: usize, end_ns: u64, measure_cpu: bool) {
@@ -626,21 +645,24 @@ impl GraphBuilder {
             }
         }
         if let Some(id) = previous {
-            if self.is_target_node(&self.nodes[id])
-                && matches!(self.nodes[id].kind, StateKind::Run | StateKind::Ready)
-            {
+            if self.continues_job(id) {
+                let target =
+                    self.is_target_node(&self.nodes[id]) && self.nodes[id].kind != StateKind::Wait;
                 for path in self.nodes[id]
                     .paths
                     .iter()
                     .filter(|path| path.active && path.linked)
                 {
                     let root = &mut self.roots[path.root as usize];
-                    root.target_active_count = root.target_active_count.saturating_sub(1);
-                    if root.open
-                        && root.target_active_count == 0
-                        && root.target_dormant_since_ns.is_none()
-                    {
-                        root.target_dormant_since_ns = Some(at_ns);
+                    root.live_branches = root.live_branches.saturating_sub(1);
+                    if target {
+                        root.target_active_count = root.target_active_count.saturating_sub(1);
+                        if root.open
+                            && root.target_active_count == 0
+                            && root.target_dormant_since_ns.is_none()
+                        {
+                            root.target_dormant_since_ns = Some(at_ns);
+                        }
                     }
                 }
             }
@@ -667,6 +689,14 @@ impl GraphBuilder {
                 at_ns,
                 kind: EdgeKind::Continuation,
             });
+            // A saved reply remains complete when the remaining workers finish
+            // without another reply. Their next jobs start with fresh histories.
+            for index in 0..self.nodes[previous].paths.len() {
+                let root = self.nodes[previous].paths[index].root as usize;
+                if self.roots[root].completed && self.roots[root].live_branches == 0 {
+                    self.close_root(root, at_ns, false);
+                }
+            }
         }
         (previous, node)
     }
@@ -694,6 +724,7 @@ impl GraphBuilder {
         {
             if !nested
                 && !self.roots[previous].nested
+                && !(self.roots[previous].completed && self.roots[previous].live_branches > 0)
                 && !self.roots[previous]
                     .return_wake
                     .is_some_and(|end| end.2 > at_ns)
@@ -713,6 +744,7 @@ impl GraphBuilder {
             completed: false,
             fallback_completed: false,
             open: true,
+            live_branches: 0,
             target_active_count: 0,
             target_dormant_since_ns: None,
             target_terminal: None,
@@ -809,12 +841,17 @@ impl GraphBuilder {
     }
 
     fn stop_branch(&mut self, candidate: &Candidate, at_ns: u64) {
+        let live = self.continues_job(candidate.predecessor.node);
         let node = &mut self.nodes[candidate.predecessor.node];
         let path = &mut node.paths[candidate.predecessor.path];
         if !path.active {
             return;
         }
         path.active = false;
+        if live && path.linked {
+            let root = &mut self.roots[candidate.root];
+            root.live_branches = root.live_branches.saturating_sub(1);
+        }
         if self.target_pids.contains(&node.process_id)
             && matches!(node.kind, StateKind::Run | StateKind::Ready)
             && path.linked
@@ -849,7 +886,12 @@ impl GraphBuilder {
         }
         let client_thread_id = root.client_thread_id;
         let nested = root.nested;
-        let trip = self.round_trips.len();
+        let local = nested || (!close && root.return_wake.is_none());
+        let trip = if local {
+            self.call_paths.len()
+        } else {
+            self.round_trips.len()
+        };
         let result = RoundTrip {
             start_ns: root.start_ns,
             response_wake_ns: at_ns,
@@ -868,27 +910,27 @@ impl GraphBuilder {
                 path: candidate.predecessor.path,
             }),
         };
-        // Nested and provisional replies are saved as separate calls. Only a
-        // final reply closes this request and retires its remaining branches.
-        if nested || !close {
+        // Save this return even when other worker branches still have work.
+        if local {
             self.call_paths.push(result);
         } else {
             self.round_trips.push(result);
         }
-        if !close {
-            return true;
-        }
-        self.roots[candidate.root].completed = true;
-        self.roots[candidate.root].open = false;
-        self.unregister_root(candidate.root);
-        if !resumed && !nested {
+        self.roots[candidate.root].completed |= close || root.return_wake.is_some();
+        if !resumed {
             self.pending_client_resumes
                 .entry(client_thread_id)
                 .or_default()
-                .push(trip);
+                .push((local, trip));
         }
+        if !close {
+            return true;
+        }
+        self.roots[candidate.root].open = false;
+        self.unregister_root(candidate.root);
         self.retire_root(candidate.root, at_ns);
         self.roots[candidate.root].target_active_count = 0;
+        self.roots[candidate.root].live_branches = 0;
         true
     }
 
@@ -922,6 +964,7 @@ impl GraphBuilder {
         self.unregister_root(root);
         self.retire_root(root, at_ns);
         self.roots[root].target_active_count = 0;
+        self.roots[root].live_branches = 0;
     }
 
     fn update_dormant_roots(&mut self, at_ns: u64) {
@@ -978,8 +1021,13 @@ impl GraphBuilder {
             }
         }
         if let Some(trips) = self.pending_client_resumes.remove(&thread_id) {
-            for trip in trips {
-                self.round_trips[trip].client_run_ns = Some(at_ns);
+            for (local, trip) in trips {
+                let calls = if local {
+                    &mut self.call_paths
+                } else {
+                    &mut self.round_trips
+                };
+                calls[trip].client_run_ns = Some(at_ns);
             }
         }
     }
@@ -1006,50 +1054,41 @@ impl GraphBuilder {
         let wake_site = wake_site.expect("a tracked ordinary wake has a stack site");
         returns.sort_by_key(|candidate| (candidate.root, candidate.score_ns, candidate.linked));
         for (index, candidate) in returns.iter().enumerate() {
-            let receiver =
-                self.wake_sites[self.roots[candidate.root].activation_wake_site].wakee_thread_id;
-            let live_branch = |node: usize| {
-                let node = &self.nodes[node];
-                (node.kind != StateKind::Wait
-                    || self
-                        .workers
-                        .job_waits
-                        .contains(&(node.thread_id, node.start_ns)))
-                    && node
-                        .paths
-                        .iter()
-                        .any(|path| path.root as usize == candidate.root && path.active)
-            };
             let root = &self.roots[candidate.root];
-            let reply = &self.wake_sites[wake_site];
-            let final_reply = root.return_wake;
-            let deferred = final_reply.is_some_and(|end| end != (reply.thread_id, wakee, at_ns));
-            // A notification is not a completed call while the callee or a
-            // recorded delegated job still has a return outstanding.
-            let pending = self.track_calls
-                && final_reply.is_none()
-                && receiver != reply.thread_id
-                && self
-                    .active_by_thread
-                    .get(&receiver)
-                    .is_some_and(|&node| live_branch(node));
-            if deferred || pending {
-                if pending {
-                    // With no demonstrated delegated-job boundary, retain
-                    // the local return without closing the enclosing call.
-                    self.complete_round_trip(candidate.clone(), at_ns, false, wake_site, false);
-                }
+            let deferred = root.return_wake.is_some_and(|end| end.2 > at_ns);
+            if deferred {
                 self.stop_branch(candidate, at_ns);
                 continue;
             }
+            if !root.client_waiting {
+                self.integrity.unconfirmed_client_returns += 1;
+                continue;
+            }
+            // This return ends its branch. Other live branches keep their own
+            // histories until a reply or the worker's next receive wait.
+            self.stop_branch(candidate, at_ns);
+            let root = &self.roots[candidate.root];
+            let receiver = self.wake_sites[root.activation_wake_site].wakee_thread_id;
+            let pending = self.track_calls
+                && if root.return_wake.is_some() {
+                    root.live_branches > 0
+                } else {
+                    receiver != self.wake_sites[wake_site].thread_id
+                        && self.active_by_thread.get(&receiver).is_some_and(|&node| {
+                            self.continues_job(node)
+                                && self.nodes[node]
+                                    .paths
+                                    .iter()
+                                    .any(|path| path.root as usize == candidate.root && path.active)
+                        })
+                };
             // Linked and unlinked histories can reach the same reply. Save each
             // before closing their shared root, or later histories would be lost.
             let close = returns
                 .get(index + 1)
-                .is_none_or(|next| next.root != candidate.root);
-            if self.complete_round_trip(candidate.clone(), at_ns, false, wake_site, close) {
-                self.stop_branch(candidate, at_ns);
-            }
+                .is_none_or(|next| next.root != candidate.root)
+                && !pending;
+            self.complete_round_trip(candidate.clone(), at_ns, false, wake_site, close);
         }
         candidates.retain(|candidate| self.roots[candidate.root].open);
         true
@@ -1065,6 +1104,7 @@ impl GraphBuilder {
             .filter_map(|candidate| {
                 let root = &self.roots[candidate.root];
                 (root.client_thread_id == client_thread_id
+                    && !(root.completed && root.live_branches > 0)
                     && root
                         .return_wake
                         .is_none_or(|end| end.2 <= self.last_timestamp_ns))
