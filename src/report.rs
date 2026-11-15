@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use perfeye::symbol::{Symbol, SymbolMatch};
 use rustc_demangle::try_demangle;
 
 use crate::event::WakeReason;
-use crate::graph::{GraphBuilder, RunEnd, StateKind, format_duration};
+use crate::graph::{GraphBuilder, RunEnd, StateKind};
 use crate::reader::SymbolRequest;
 use crate::trace_index::{ProcessSummary, TraceIndex};
 
@@ -21,15 +22,10 @@ use cpu::*;
 pub use latency::*;
 pub use overview::print_overview;
 use perfeye::findings::*;
-use perfeye::findings::{
-    CpuFindings as CpuReport, LatencyFinding as Finding, LatencyFindings as LatencyCandidates,
-    LatencyGroup as LatencyPattern, LatencySegment as LatencyWork,
-    ReadyEvidence as SchedulingAnalysis, ReadyThread as SchedulingThread,
-    latency_findings as latency_candidates,
-};
 use ready::*;
 use render::*;
 use stacks::*;
+pub(crate) use text::format_duration;
 use text::*;
 
 const REPORTED_FRAME_COUNT: usize = 7;
@@ -47,9 +43,9 @@ const WAIT: &str = "35";
 const WARNING: &str = "1;33";
 
 pub struct PreparedReport {
-    latency: LatencyCandidates,
+    latency: LatencyFindings,
     selected_patterns: Vec<usize>,
-    evidence: Vec<LatencyWork>,
+    evidence: Vec<LatencySegment>,
     cpu: CpuReport,
     latency_only: bool,
     cpu_process: Option<i32>,
@@ -104,7 +100,7 @@ pub fn print_analysis(
     graph: &GraphBuilder,
     prepared: &PreparedReport,
     symbol_requests: &[SymbolRequest],
-    symbols: &[Option<String>],
+    symbols: &[Option<Symbol>],
     cpu_first: bool,
 ) {
     println!();
@@ -142,13 +138,6 @@ pub fn print_analysis(
                     kernel + usize::from(run.user_stack.is_empty() && !run.kernel_stack.is_empty()),
                 )
             });
-        if graph.ambiguous_root_count() > 0 {
-            println!(
-                "{} {} ambiguous episode path(s) excluded",
-                color("WARNING:", WARNING),
-                graph.ambiguous_root_count(),
-            );
-        }
         if user_stacks < expected_user {
             let missing = expected_user.saturating_sub(user_stacks + kernel_only_stacks);
             println!(

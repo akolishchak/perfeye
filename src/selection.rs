@@ -1,5 +1,5 @@
-use perfeye::findings::{LatencyFinding, completed_latency_findings};
-use perfeye::{TargetAnalysis, Trace, trace_index::ProcessSummary};
+use perfeye::CallGroup;
+use perfeye::{Analysis, Trace, trace_index::ProcessSummary};
 use std::collections::HashSet;
 
 pub struct SelectionOptions {
@@ -18,9 +18,9 @@ impl Default for SelectionOptions {
     }
 }
 
-pub struct SelectionResult {
-    pub analysis: TargetAnalysis,
-    pub findings: Vec<LatencyFinding>,
+pub struct SelectionResult<'a> {
+    pub analysis: Analysis<'a>,
+    finding_limit: usize,
     pub cpu_pids: Vec<i32>,
     pub automatic: bool,
     pub candidate_count: usize,
@@ -28,16 +28,20 @@ pub struct SelectionResult {
     pub observed_count: usize,
 }
 
-pub fn analyze(trace: &Trace, options: &SelectionOptions) -> Result<SelectionResult, String> {
+impl SelectionResult<'_> {
+    pub fn findings(&self) -> Vec<CallGroup<'_>> {
+        self.analysis.completed_calls(self.finding_limit).collect()
+    }
+}
+
+pub fn analyze<'a>(
+    trace: &'a Trace,
+    options: &SelectionOptions,
+) -> Result<SelectionResult<'a>, String> {
     let processes = trace.processes();
     let (targets, automatic) = select_processes(options, processes, trace.eligible_processes())?;
     let pids: Vec<_> = targets.iter().map(|process| process.process_id).collect();
     let analysis = trace.analyze_targets(&pids)?;
-    let findings = if automatic {
-        completed_latency_findings(&analysis.graph, options.targets)
-    } else {
-        Vec::new()
-    };
     let cpu_pids = targets
         .iter()
         .filter(|process| process.cpu_ns > 0 && process.cpu_ns >= trace.index().duration_ns() / 100)
@@ -46,7 +50,7 @@ pub fn analyze(trace: &Trace, options: &SelectionOptions) -> Result<SelectionRes
         .collect();
     Ok(SelectionResult {
         analysis,
-        findings,
+        finding_limit: if automatic { options.targets } else { 0 },
         cpu_pids,
         automatic,
         candidate_count: targets.len(),

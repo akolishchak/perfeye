@@ -5,32 +5,48 @@ pub(super) fn sustained_target_cpu_usage(cpu_ns: u64, trace_ns: u64) -> bool {
         && cpu_ns.saturating_mul(100) >= trace_ns.saturating_mul(MIN_TARGET_CPU_CORE_PERCENT)
 }
 
+#[derive(Default)]
+pub(super) struct CpuReport {
+    pub total_ns: u64,
+    pub threads: Vec<ThreadCpuUsage>,
+}
+
 pub(super) fn prepare_cpu_report(
-    graph: &GraphBuilder,
+    measured: &[ThreadCpuUsage],
     trace_ns: u64,
     limit: usize,
     pid: Option<i32>,
 ) -> CpuReport {
-    let mut report = cpu_findings(graph);
-    if let Some(pid) = pid {
-        report.threads.retain(|thread| thread.process_id == pid);
-        report.total_ns = report.threads.iter().map(|thread| thread.cpu_ns).sum();
-    }
-    if !sustained_target_cpu_usage(report.total_ns, trace_ns) {
-        report.threads.clear();
+    let mut threads: Vec<_> = measured
+        .iter()
+        .filter(|thread| pid.is_none_or(|pid| thread.process_id == pid))
+        .cloned()
+        .collect();
+    threads.sort_by_key(|thread| (std::cmp::Reverse(thread.cpu), thread.thread_id));
+    let total_ns = threads.iter().map(|thread| thread.cpu).sum();
+    threads.truncate(if sustained_target_cpu_usage(total_ns, trace_ns) {
+        limit
     } else {
-        report.threads.truncate(limit);
-    }
-    report
+        0
+    });
+    CpuReport { total_ns, threads }
 }
 
-pub(super) fn cpu_stack_requests(graph: &GraphBuilder, report: &CpuReport) -> Vec<SymbolRequest> {
+fn detail_stack(thread: &ThreadCpuUsage) -> Option<usize> {
+    if thread.site_samples >= 2 {
+        thread.sample_slice
+    } else {
+        thread.longest_sample_slice
+    }
+}
+
+pub(super) fn cpu_stack_requests(index: &TraceIndex, report: &CpuReport) -> Vec<SymbolRequest> {
     report
         .threads
         .iter()
         .filter_map(|thread| {
-            observed_cpu_site(thread, graph).map(|sample| {
-                let node = &graph.nodes[sample.node];
+            detail_stack(thread).map(|sample| {
+                let node = &index.run_slices[sample];
                 let mut requests = Vec::new();
                 append_stack_requests(
                     thread.thread_id,
@@ -51,7 +67,7 @@ pub(super) fn print_target_cpu_usage(
     graph: &GraphBuilder,
     report: &CpuReport,
     symbol_requests: &[SymbolRequest],
-    symbols: &[Option<String>],
+    symbols: &[Option<Symbol>],
 ) {
     let trace_ns = trace_index.duration_ns();
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
@@ -91,16 +107,16 @@ pub(super) fn print_target_cpu_usage(
                 thread_label(trace_index, graph, thread.process_id, thread.thread_id),
                 THREAD,
             ),
-            color(format_duration(thread.cpu_ns), CPU),
+            color(format_duration(thread.cpu), CPU),
         );
-        if let Some(site) = observed_cpu_site(thread, graph) {
-            let node = &graph.nodes[site.node];
-            if site.observations >= 2 {
+        if let Some(site) = detail_stack(thread) {
+            let node = &trace_index.run_slices[site];
+            if thread.site_samples >= 2 {
                 println!(
                     "      most common exact preemption stack: {} of {} samples ({:.1}%)",
-                    site.observations,
+                    thread.site_samples,
                     thread.preemptions,
-                    site.observations as f64 * 100.0 / thread.preemptions.max(1) as f64,
+                    thread.site_samples as f64 * 100.0 / thread.preemptions.max(1) as f64,
                 );
             } else {
                 println!(
@@ -120,7 +136,7 @@ pub(super) fn print_target_cpu_usage(
             println!("      code not localized: no preemption stack was captured");
         }
     }
-    let shown: u64 = report.threads.iter().map(|thread| thread.cpu_ns).sum();
+    let shown: u64 = report.threads.iter().map(|thread| thread.cpu).sum();
     if shown < total_cpu_ns {
         println!(
             "  Other threads: {} CPU ({:.1}% of total); increase --top to show more.",

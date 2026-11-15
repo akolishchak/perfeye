@@ -83,12 +83,12 @@ pub struct CompetitorStack {
 /// # fn main() -> Result<(), String> {
 /// let trace = Trace::open(Path::new("trace.etl"), 0)?;
 /// let target = trace.analyze_target(1234)?;
-/// let mut latency = latency_findings(&target.graph);
+/// let mut latency = latency_findings(&target.graph());
 /// let index = SchedulingIndex::new(trace.index());
 /// if let Some(group) = latency.patterns.first_mut() {
 ///     for visit in &mut group.visits {
 ///         if visit.times.ready_ns == 0 { continue; }
-///         index.analyze_segment(trace.index(), visit);
+///         index.analyze_segment(visit);
 ///         let evidence = visit.ready.as_ref().unwrap();
 ///         if evidence.idle_events_seen {
 ///             println!("{} of {} READY ns had no observed CPU idle",
@@ -104,7 +104,8 @@ pub struct CompetitorStack {
 ///
 /// A competitor's CPU time can overlap another competitor's time on a different
 /// core. It describes observed occupancy, not that process's share of the delay.
-pub struct SchedulingIndex {
+pub struct SchedulingIndex<'trace> {
+    trace: &'trace TraceIndex,
     idle_events_seen: bool,
     // Union across CPUs: any overlap means at least one observed CPU was idle.
     idle_ranges: Vec<(u64, u64)>,
@@ -112,9 +113,9 @@ pub struct SchedulingIndex {
     slices_by_cpu: Vec<Vec<usize>>,
 }
 
-impl SchedulingIndex {
+impl<'trace> SchedulingIndex<'trace> {
     /// Index a [`TraceIndex`]'s execution slices and merge its CPU idle intervals.
-    pub fn new(trace_index: &TraceIndex) -> Self {
+    pub fn new(trace_index: &'trace TraceIndex) -> Self {
         let cpu_count = trace_index
             .run_slices
             .iter()
@@ -133,6 +134,7 @@ impl SchedulingIndex {
             }
         }
         Self {
+            trace: trace_index,
             idle_events_seen: trace_index.idle_events > 0,
             idle_ranges: merge_intervals(
                 trace_index
@@ -153,15 +155,15 @@ impl SchedulingIndex {
 
     /// Attach READY displacement and saturation evidence to this latency segment.
     /// This scheduling index and the [`TraceIndex`] must refer to the same trace.
-    pub fn analyze_segment(&self, trace_index: &TraceIndex, segment: &mut LatencySegment) {
-        segment.ready = Some(Box::new(self.analyze(trace_index, &ready_inputs(segment))));
+    pub fn analyze_segment(&self, segment: &mut LatencySegment) {
+        segment.ready = Some(Box::new(self.analyze(&ready_inputs(segment))));
     }
 
     /// Measure direct displacement and CPU occupancy during the supplied intervals.
     /// Use the unchanged [`TraceIndex`] passed to [`Self::new`]. Without idle records,
     /// only direct displacement is measured; saturation remains unknown.
-    pub fn analyze(&self, trace_index: &TraceIndex, ready_inputs: &[ReadyInput]) -> ReadyEvidence {
-        scheduling_analysis_with_index(trace_index, ready_inputs, self)
+    pub fn analyze(&self, ready_inputs: &[ReadyInput]) -> ReadyEvidence {
+        scheduling_analysis_with_index(self.trace, ready_inputs, self)
     }
 }
 

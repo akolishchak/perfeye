@@ -3,6 +3,14 @@ use crate::event::{Event, EventConsumer, EventKind};
 use crate::graph::GraphBuilder;
 use crate::trace_index::ThreadInfo;
 
+fn measured_cpu(index: &TraceIndex, graph: &GraphBuilder) -> Vec<ThreadCpuUsage> {
+    thread_cpu_usage(
+        index,
+        &graph.target_pids.iter().copied().collect::<Vec<_>>(),
+        usize::MAX,
+    )
+}
+
 fn event(timestamp_ns: u64, thread_id: u64, kind: EventKind) -> Event {
     Event {
         timestamp_ns,
@@ -43,16 +51,16 @@ fn switch(timestamp_ns: u64, outgoing: u64, incoming: u64, reason: RunEnd) -> Ev
 #[test]
 fn equal_cpu_competitors_have_stable_order() {
     for ids in [[30, 10, 20], [20, 10, 30]] {
-        let mut analysis = SchedulingAnalysis::default();
+        let mut analysis = ReadyEvidence::default();
         for tid in ids {
             analysis.threads.insert(
                 tid,
-                SchedulingThread {
+                ReadyThread {
                     process_id: 1,
                     direct_ns: 100,
                     direct_preemptions: 1,
                     saturated_cpu_ns: 100,
-                    ..SchedulingThread::default()
+                    ..ReadyThread::default()
                 },
             );
         }
@@ -86,26 +94,25 @@ fn symbol_requests_scan_kernel_evidence_and_limit_user_frames() {
 
 #[test]
 fn kernel_evidence_rejects_scheduler_plumbing_but_keeps_subsystems() {
-    assert!(!display_kernel_symbol(
-        "ntoskrnl.exe!KiSwapContext (in ntoskrnl.exe)"
-    ));
-    assert!(!display_kernel_symbol("__schedule (in [kernel.kallsyms])"));
-    assert!(display_kernel_symbol("afd.sys!AfdReceive (in afd.sys)"));
-    assert!(!display_kernel_symbol(
-        "ntoskrnl.exe!EtwpLogContextSwapEvent (in ntoskrnl.exe)"
-    ));
-    assert!(display_kernel_symbol(
-        "win32kfull.sys!xxxSleepThread2 (in win32kfull.sys)"
-    ));
-    assert!(display_kernel_symbol(
-        "blkdev_issue_flush (in [kernel.kallsyms])"
-    ));
+    for (module, function, expected) in [
+        ("ntoskrnl.exe", "KiSwapContext", false),
+        ("[kernel.kallsyms]", "__schedule", false),
+        ("afd.sys", "AfdReceive", true),
+        ("ntoskrnl.exe", "EtwpLogContextSwapEvent", false),
+        ("win32kfull.sys", "xxxSleepThread2", true),
+        ("[kernel.kallsyms]", "blkdev_issue_flush", true),
+    ] {
+        assert_eq!(
+            display_kernel_symbol(&Symbol::function(module, function)),
+            expected
+        );
+    }
 }
 
 #[test]
 fn long_symbols_are_bounded() {
     let symbol = "x".repeat(REPORTED_SYMBOL_CHARS + 20);
-    let compact = compact_function(&symbol);
+    let compact = compact_function(&Symbol::function("", symbol));
     assert_eq!(compact.chars().count(), REPORTED_SYMBOL_CHARS);
     assert!(compact.ends_with('…'));
 }
@@ -139,12 +146,12 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
     }
     graph.event(wake(205, current, 20)).unwrap();
     for site in &mut graph.wake_sites {
-        site.user_stack = vec![1];
+        site.user_stack = vec![1].into();
     }
     for node in &mut graph.nodes {
-        node.user_stack = vec![2];
+        node.user_stack = vec![2].into();
     }
-    let result = latency_candidates(&graph);
+    let result = latency_findings(&graph);
     assert_eq!(result.incomplete_paths, 0);
     assert_eq!(result.patterns.len(), 1);
     let pattern = &result.patterns[0];
@@ -169,7 +176,7 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
         .collect();
     assert_eq!(threads[..3], [(1, 10), (1, 11), (1, 10)]);
     // Evidence pools all visits while the route retains every step.
-    assert_eq!(path_evidence(pattern).times.total_ns(), 204);
+    assert_eq!(pattern.evidence().times.total_ns(), 204);
 }
 
 #[test]
@@ -208,12 +215,12 @@ fn visit_contributions_split_returns_and_aggregate_across_pool_workers() {
     }
     graph.finalize();
     for node in &mut graph.nodes {
-        node.user_stack = vec![node.start_ns % 100];
+        node.user_stack = vec![node.start_ns % 100].into();
     }
     for wake in &mut graph.wake_sites {
-        wake.user_stack = vec![1];
+        wake.user_stack = vec![1].into();
     }
-    let result = latency_candidates(&graph);
+    let result = latency_findings(&graph);
     assert_eq!(result.patterns.len(), 1);
     let group = &result.patterns[0];
     assert_eq!(group.count, 2);
@@ -304,12 +311,12 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
         trip.request_scoped = true;
     }
     for node in &mut graph.nodes {
-        node.user_stack = vec![2];
+        node.user_stack = vec![2].into();
     }
     for wake in &mut graph.wake_sites {
-        wake.user_stack = vec![1];
+        wake.user_stack = vec![1].into();
     }
-    let result = latency_candidates(&graph);
+    let result = latency_findings(&graph);
     let group = &result.patterns[0];
     assert_eq!(group.total_span_ns, 25);
     assert_eq!(group.visits.len(), 3);
@@ -350,11 +357,17 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
             70
         );
     }
-    graph.wake_sites[0].user_stack = vec![3];
+    graph.wake_sites[0].user_stack = vec![3].into();
     // Thread 70's untimed wake stacks are not requested. The initial caller
     // stack is requested because it is now shown separately.
-    let prepared = prepare_analysis(&trace_index, &graph, 1);
-    let requests = reported_stack_requests(&graph, &prepared);
+    let prepared = prepare_analysis(
+        &trace_index,
+        &graph,
+        1,
+        None,
+        &measured_cpu(&trace_index, &graph),
+    );
+    let requests = reported_stack_requests(&trace_index, &graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 2));
     assert!(requests.iter().any(|request| request.address == 3));
     assert!(requests.iter().all(|request| request.address != 1));
@@ -367,15 +380,28 @@ fn recorded_summary_and_details_use_the_same_calls() {
     let trace = perfeye::Trace::open(std::path::Path::new(&path), 0).unwrap();
     let selection =
         crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
-    let graph = &selection.analysis.graph;
-    let cpu = cpu_findings(graph);
-    assert_eq!(cpu.total_ns, graph.target_cpu_work_ns());
-    for process in &selection.analysis.summary.processes {
+    let graph = &selection.analysis.graph();
+    let cpu = prepare_cpu_report(
+        &measured_cpu(trace.index(), graph),
+        trace.index().duration_ns(),
+        usize::MAX,
+        None,
+    );
+    assert_eq!(
+        cpu.total_ns,
+        selection
+            .analysis
+            .processes()
+            .iter()
+            .map(|p| p.cpu_ns)
+            .sum::<u64>()
+    );
+    for process in selection.analysis.processes() {
         assert_eq!(
             cpu.threads
                 .iter()
                 .filter(|thread| thread.process_id == process.process_id)
-                .map(|thread| thread.cpu_ns)
+                .map(|thread| thread.cpu)
                 .sum::<u64>(),
             process.cpu_ns,
             "CPU mismatch for {} (pid {})",
@@ -384,7 +410,12 @@ fn recorded_summary_and_details_use_the_same_calls() {
         );
     }
     for &pid in &selection.cpu_pids {
-        let prepared = prepare_automatic_cpu_analysis(trace.index(), graph, 3, pid);
+        let prepared = prepare_automatic_cpu_analysis(
+            trace.index(),
+            &measured_cpu(trace.index(), graph),
+            3,
+            pid,
+        );
         let overview = thread_cpu_usage(trace.index(), &[pid], 2);
         assert_eq!(
             overview
@@ -411,16 +442,15 @@ fn recorded_summary_and_details_use_the_same_calls() {
             prepared.cpu.total_ns,
             selection
                 .analysis
-                .summary
-                .processes
+                .processes()
                 .iter()
                 .find(|process| process.process_id == pid)
                 .unwrap()
                 .cpu_ns
         );
     }
-    for finding in &selection.findings {
-        let prepared = prepare_latency_finding(trace.index(), graph, finding);
+    for finding in selection.findings() {
+        let prepared = prepare_latency_details(trace.index(), finding.details(), None);
         assert!(prepared.latency_only);
         assert!(prepared.cpu.threads.is_empty());
         assert_eq!(prepared.selected_patterns.len(), 1);
@@ -434,7 +464,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
             ),
             (finding.count, finding.total, finding.p95, finding.worst),
             "summary/detail disagreement for {:?}",
-            finding.route
+            finding.route()
         );
         for kind in [StateKind::Run, StateKind::Ready, StateKind::Wait] {
             assert_eq!(
@@ -455,7 +485,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
         assert_eq!(finding.times.total_ns(), finding.total);
         assert_eq!(pattern.routes.len(), 1);
         let route = pattern.routes.keys().next().unwrap();
-        assert_eq!(route, &finding.route);
+        assert_eq!(route, &finding.route());
         let BoundaryEvidence::Wake { site, .. } =
             representative_route(pattern).unwrap().boundaries[0]
         else {
@@ -468,7 +498,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
             (true, &caller.user_stack)
         };
         assert!(
-            reported_stack_requests(graph, &prepared).contains(&SymbolRequest {
+            reported_stack_requests(trace.index(), graph, &prepared).contains(&SymbolRequest {
                 thread_id: caller.thread_id,
                 process_id: caller.process_id,
                 address: frames[0],
@@ -477,7 +507,7 @@ fn recorded_summary_and_details_use_the_same_calls() {
     }
     eprintln!(
         "Checked {} matching summary/detail findings",
-        selection.findings.len()
+        selection.findings().len()
     );
 }
 
@@ -489,8 +519,8 @@ fn recorded_report_routes_match_their_timed_steps() {
     let mut checked = 0;
     let selection =
         crate::selection::analyze(&trace, &crate::selection::SelectionOptions::default()).unwrap();
-    let graph = &selection.analysis.graph;
-    for pattern in latency_candidates(graph).patterns {
+    let graph = &selection.analysis.graph();
+    for pattern in latency_findings(graph).patterns {
         assert_eq!(
             pattern
                 .visits
@@ -540,8 +570,14 @@ fn recorded_named_selector_uses_the_same_completed_groups() {
     };
     let selection = crate::selection::analyze(&trace, &options).unwrap();
     assert!(!selection.automatic);
-    let graph = &selection.analysis.graph;
-    let prepared = prepare_analysis(trace.index(), graph, 3);
+    let graph = &selection.analysis.graph();
+    let prepared = prepare_analysis(
+        trace.index(),
+        graph,
+        3,
+        None,
+        &measured_cpu(trace.index(), graph),
+    );
     let mut explicit: Vec<_> = prepared
         .latency
         .patterns
@@ -557,7 +593,7 @@ fn recorded_named_selector_uses_the_same_completed_groups() {
         })
         .map(|pattern| (pattern.count, pattern.total_span_ns))
         .collect();
-    let mut completed: Vec<_> = completed_latency_findings(graph, usize::MAX)
+    let mut completed: Vec<_> = CompletedCalls::new(graph, usize::MAX)
         .iter()
         .map(|finding| (finding.count, finding.total))
         .collect();
@@ -576,33 +612,33 @@ fn recorded_named_selector_uses_the_same_completed_groups() {
 #[test]
 fn diagnosis_selection_keeps_total_time_order_over_p95_and_max_outliers() {
     let patterns = vec![
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 1_000,
             spans: vec![10; 100],
             p95_span_ns: 10,
             max_span_ns: 10,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 900,
             spans: vec![9; 100],
             p95_span_ns: 9,
             max_span_ns: 9,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 400,
             spans: vec![20; 20],
             p95_span_ns: 20,
             max_span_ns: 20,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 199,
             spans: [vec![1; 99], vec![100]].concat(),
             p95_span_ns: 1,
             max_span_ns: 100,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
     ];
 
@@ -612,19 +648,19 @@ fn diagnosis_selection_keeps_total_time_order_over_p95_and_max_outliers() {
 #[test]
 fn diagnosis_selection_respects_the_limit() {
     let patterns = vec![
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 100,
             spans: vec![100],
             p95_span_ns: 100,
             max_span_ns: 100,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
-        LatencyPattern {
+        LatencyGroup {
             total_span_ns: 90,
             spans: vec![90],
             p95_span_ns: 90,
             max_span_ns: 90,
-            ..LatencyPattern::default()
+            ..LatencyGroup::default()
         },
     ];
 
@@ -666,7 +702,8 @@ fn automatic_cpu_analysis_skips_latency_and_scheduling() {
     }
     graph.finalize();
     assert!(!graph.fallback_bursts.is_empty());
-    let prepared = prepare_automatic_cpu_analysis(&trace_index, &graph, 3, 1);
+    let prepared =
+        prepare_automatic_cpu_analysis(&trace_index, &measured_cpu(&trace_index, &graph), 3, 1);
     assert!(prepared.latency.patterns.is_empty());
     assert!(prepared.selected_patterns.is_empty());
     assert!(
@@ -730,7 +767,7 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
             }
         }
     }
-    let candidates = latency_candidates(&graph);
+    let candidates = latency_findings(&graph);
     assert_eq!(candidates.patterns.len(), 1);
     let group = &candidates.patterns[0];
     assert_eq!(group.count, 2);
@@ -739,8 +776,14 @@ fn interrupt_stacks_are_requested_without_changing_episode_groups_or_routes() {
     assert_eq!(group.visits[0].times.wait_ns, 80);
     assert_eq!(group.routes.len(), 1);
     assert!(group.routes.contains_key(&vec![(2, 20), (1, 10), (2, 20)]));
-    let prepared = prepare_analysis(&trace_index, &graph, 3);
-    let requests = reported_stack_requests(&graph, &prepared);
+    let prepared = prepare_analysis(
+        &trace_index,
+        &graph,
+        3,
+        None,
+        &measured_cpu(&trace_index, &graph),
+    );
+    let requests = reported_stack_requests(&trace_index, &graph, &prepared);
     // Equal-duration representative is the last wait, interrupted context 40.
     assert!(requests.contains(&SymbolRequest {
         thread_id: 40,
@@ -846,16 +889,28 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
         .enumerate()
     {
         node.user_stack = if index < 2 {
-            vec![100 + index as u64, 200]
+            vec![100 + index as u64, 200].into()
         } else {
-            vec![999]
+            vec![999].into()
         };
+        let capture = trace_index
+            .run_slices
+            .iter_mut()
+            .find(|run| run.thread_id == node.thread_id && Some(run.end_ns) == node.end_ns)
+            .unwrap();
+        capture.user_stack = node.user_stack.clone();
     }
     for site in &mut graph.wake_sites {
-        site.user_stack = vec![if site.process_id == 2 { 300 } else { 400 }];
+        site.user_stack = vec![if site.process_id == 2 { 300 } else { 400 }].into();
     }
-    let prepared = prepare_analysis(&trace_index, &graph, 3);
-    let requests = reported_stack_requests(&graph, &prepared);
+    let prepared = prepare_analysis(
+        &trace_index,
+        &graph,
+        3,
+        None,
+        &measured_cpu(&trace_index, &graph),
+    );
+    let requests = reported_stack_requests(&trace_index, &graph, &prepared);
     assert!(requests.iter().any(|request| request.address == 999));
     assert!(requests.iter().any(|request| request.address == 300));
     for address in [100, 101, 200, 400] {
@@ -863,9 +918,9 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     }
     let thread = &prepared.cpu.threads[0];
     assert_eq!(thread.preemptions, 5);
-    assert_eq!(strongest_repeated_site(thread).unwrap().observations, 3);
+    assert_eq!(thread.site_samples, 3);
 
-    let candidates = latency_candidates(&graph);
+    let candidates = latency_findings(&graph);
     assert_eq!(candidates.patterns.len(), 1);
     let assessment = preemption_assessment(&candidates.patterns[0].visits[0], 1, 10);
     assert_eq!(assessment.preemptions, 5);
@@ -874,22 +929,23 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     let symbols: Vec<_> = requests
         .iter()
         .map(|request| match request.address {
-            999 => Some("sample.dll+0x3e7 <unresolved>".to_owned()),
-            300 => Some("caller.dll!CreateProcessW (in caller.dll)".to_owned()),
+            999 => Some(Symbol::module("sample.dll", 0x3e7)),
+            300 => Some(Symbol::function("caller.dll", "caller.dll!CreateProcessW")),
             _ => None,
         })
         .collect();
     print_latency_diagnoses(&trace_index, &graph, &prepared, &requests, &symbols);
 
     // Summary and detail share the same graph; latency details contain no CPU report.
-    let finding = completed_latency_findings(&graph, 1).remove(0);
-    let prepared = prepare_latency_finding(&trace_index, &graph, &finding);
+    let completed = CompletedCalls::new(&graph, 1);
+    let finding = completed.iter().next().unwrap();
+    let prepared = prepare_latency_details(&trace_index, finding.details(), None);
     assert!(prepared.cpu.threads.is_empty());
     print_analysis(&trace_index, &graph, &prepared, &requests, &symbols, false);
 
     // A kernel-only wait without any symbols still has captured addresses.
     graph.nodes[0].user_stack.clear();
-    graph.nodes[0].kernel_stack = vec![0xabc];
+    graph.nodes[0].kernel_stack = vec![0xabc].into();
     print_action_stack(&graph, 0, &HashMap::new());
 }
 
@@ -901,13 +957,13 @@ fn cpu_usage_details_require_one_percent_of_one_core() {
 
 #[test]
 fn reports_secondary_material_state() {
-    let pattern = LatencyWork {
+    let pattern = LatencySegment {
         times: StateTimes {
             run_ns: 550,
             ready_ns: 50,
             wait_ns: 400,
         },
-        ..LatencyWork::default()
+        ..LatencySegment::default()
     };
 
     assert_eq!(material_states(&pattern), [StateKind::Run, StateKind::Wait]);
@@ -915,9 +971,9 @@ fn reports_secondary_material_state() {
 
 #[test]
 fn distributed_cpu_and_ready_work_get_pooled_evidence() {
-    let mut group = LatencyPattern::default();
+    let mut group = LatencyGroup::default();
     for index in 0..10 {
-        let mut visit = LatencyWork::default();
+        let mut visit = LatencySegment::default();
         for (kind, ns) in [(StateKind::Run, 6), (StateKind::Ready, 4)] {
             visit.times.add(kind, ns);
             visit.contributors.insert(
@@ -955,7 +1011,7 @@ fn distributed_cpu_and_ready_work_get_pooled_evidence() {
         );
         group.visits.push(visit);
     }
-    let evidence = path_evidence(&group);
+    let evidence = group.evidence();
     assert_eq!((evidence.times.run_ns, evidence.times.ready_ns), (60, 40));
     assert_eq!(
         material_states(&evidence),
@@ -987,22 +1043,29 @@ fn cpu_details_keep_ranked_threads_below_twenty_percent() {
         })
         .collect();
     let mut graph = GraphBuilder::new(1, String::new(), &threads);
+    let mut trace_index = TraceIndex::default();
     for (time, outgoing, incoming) in [(0, 99, 10), (60, 10, 11), (80, 11, 12), (90, 12, 99)] {
         let mut e = switch(time, outgoing, incoming, RunEnd::Blocked);
         e.process_id = if outgoing == 99 { 2 } else { 1 };
+        trace_index.event(e.clone()).unwrap();
         graph.event(e).unwrap();
     }
-    let report = prepare_cpu_report(&graph, 100, 3, None);
+    let report = prepare_cpu_report(&measured_cpu(&trace_index, &graph), 100, 3, None);
     assert_eq!(report.total_ns, 90);
     assert_eq!(
         report
             .threads
             .iter()
-            .map(|thread| thread.cpu_ns)
+            .map(|thread| thread.cpu)
             .collect::<Vec<_>>(),
         [60, 20, 10]
     );
-    assert_eq!(prepare_cpu_report(&graph, 100, 2, None).threads.len(), 2);
+    assert_eq!(
+        prepare_cpu_report(&measured_cpu(&trace_index, &graph), 100, 2, None)
+            .threads
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -1034,12 +1097,12 @@ fn wait_reason_reporting_distinguishes_timeouts_unknown_and_mixed_waits() {
 
 #[test]
 fn material_cpu_contributors_keep_distinct_threads() {
-    let mut pattern = LatencyWork {
+    let mut pattern = LatencySegment {
         times: StateTimes {
             run_ns: 10_000,
             ..StateTimes::default()
         },
-        ..LatencyWork::default()
+        ..LatencySegment::default()
     };
     for (thread_id, total_ns) in [(100, 7_000), (200, 2_500), (300, 500)] {
         pattern.contributors.insert(

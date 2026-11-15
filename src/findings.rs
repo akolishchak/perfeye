@@ -8,35 +8,22 @@
 //!
 //! # Inspect a completed path
 //!
-//! [`completed_latency_findings`] ranks completed calls by their summed recorded time.
-//! [`latency_findings`] also includes fallbacks without a confirmed reply.
-//! A finding's `total` and CPU/READY/WAIT `times` cover all its occurrences.
-//! Its `route` describes the p95 occurrence and includes recorded waking threads,
-//! while [`finding_path`] supplies the timed states of that same occurrence.
+//! [`crate::Analysis::completed_calls`] ranks completed calls by summed time.
+//! Each group supplies its statistics, route and details through methods tied
+//! to the source analysis. [`latency_findings`] also includes fallbacks.
+//! Consumers constructing graphs directly can use [`CompletedCalls`].
 //!
 //! ```no_run
-//! use perfeye::{Trace, findings::{completed_latency_findings, finding_path, graph_links}};
-//! use std::path::Path;
-//!
-//! # fn main() -> Result<(), String> {
-//! let trace = Trace::open(Path::new("trace.etl"), 0)?;
-//! let target = trace.analyze_target(1234)?;
-//! let ranked = completed_latency_findings(&target.graph, 1);
-//! if let Some(finding) = ranked.first() {
-//!     assert_eq!(finding.times.total_ns(), finding.total);
-//!     println!("{} calls, {} ns total; totals: CPU {} + READY {} + WAIT {} ns",
-//!         finding.count, finding.total, finding.times.run_ns,
-//!         finding.times.ready_ns, finding.times.wait_ns);
-//!     println!("Recorded route: {:?}", finding.route);
-//!     let links = graph_links(&target.graph);
-//!     if let Some((_, path, _)) = finding_path(&target.graph, &links, finding) {
-//!         assert_eq!(path.iter().map(|step| step.duration_ns()).sum::<u64>(), finding.p95);
-//!         for step in path {
-//!             let node = &target.graph.nodes[step.node];
-//!             println!("pid {}, tid {}: {} for {} ns", node.process_id,
-//!                 trace.index().native_thread_id(node.thread_id),
-//!                 node.kind.label(), step.duration_ns());
-//!         }
+//! use perfeye::Trace;
+//! # fn main() -> Result<(), perfeye::Error> {
+//! let trace = Trace::open(std::path::Path::new("trace.etl"), 0)?;
+//! let analysis = trace.analyze_target(1234)?;
+//! for group in analysis.completed_calls(3) {
+//!     assert_eq!(group.times().total_ns(), group.statistics().total_ns);
+//!     println!("{} calls: {:?}", group.statistics().count, group.route());
+//!     for step in group.path() {
+//!         println!("pid {}: {:?}, {} ns", step.process_id, step.kind,
+//!             step.end_ns - step.start_ns);
 //!     }
 //! }
 //! # Ok(())
@@ -60,17 +47,23 @@ mod subpaths;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cpu::thread_cpu_usage_with_index;
 pub use cpu::*;
+#[cfg(test)]
+pub(crate) use latency::latency_finding_details;
 use latency::*;
 pub use latency::{
-    blocking_run, finding_path, graph_links, latency_finding_details, latency_findings,
-    preemption_assessment, ready_inputs,
+    blocking_run, graph_links, latency_findings, preemption_assessment, ready_inputs,
 };
+pub(crate) use latency::{detail_with_links, finding_path};
 pub use ready::{
     CompetitorStack, ReadyEvidence, ReadyInput, ReadyInterval, ReadyThread, SchedulingIndex,
 };
 use stacks::*;
-pub use subpaths::{LatencyFinding, completed_latency_findings};
+pub(crate) use subpaths::collect_completed;
+#[cfg(test)]
+pub(crate) use subpaths::completed_latency_findings;
+pub use subpaths::{CompletedCalls, LatencyFinding};
 
 #[derive(Clone, Copy, Default)]
 /// State durations in nanoseconds. READY and WAIT are distinct from CPU execution.
@@ -248,12 +241,12 @@ pub enum BoundaryKind {
     Completion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct BoundarySignature {
     pub kind: BoundaryKind,
     pub process_id: i32,
     pub peer_process_id: i32,
-    pub stack: u64,
+    pub stack: (bool, crate::stack::StackFrames),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -295,16 +288,7 @@ pub struct GraphLinks {
 impl LatencyGroup {
     /// Median of the sorted occurrence durations, in nanoseconds.
     pub fn median_ns(&self) -> u64 {
-        let values = &self.spans;
-        if values.is_empty() {
-            return 0;
-        }
-        let middle = values.len() / 2;
-        if values.len().is_multiple_of(2) {
-            values[middle - 1] + (values[middle] - values[middle - 1]) / 2
-        } else {
-            values[middle]
-        }
+        crate::statistics::median_sorted(&self.spans)
     }
 
     /// Most common observed route, with a stable thread-ID tie break.
@@ -316,11 +300,49 @@ impl LatencyGroup {
     }
 }
 
-/// Quantile of sorted durations using ceil((len - 1) * quantile). Empty input returns zero.
-fn percentile_sorted(values: &[u64], quantile: f64) -> u64 {
-    if values.is_empty() {
-        return 0;
+use crate::statistics::percentile_sorted;
+
+impl LatencyGroup {
+    /// Combine measured contributions across all visits before selecting stack evidence.
+    pub fn evidence(&self) -> LatencySegment {
+        let group = self;
+        let mut work = LatencySegment::default();
+        // Pool visits before choosing evidence: many short visits can dominate a call.
+        for visit in &group.visits {
+            for kind in [StateKind::Run, StateKind::Ready, StateKind::Wait] {
+                work.times.add(kind, visit.times.get(kind));
+            }
+            for (&key, source) in &visit.contributors {
+                let target = work.contributors.entry(key).or_default();
+                if target.intervals == 0 {
+                    target.wake_reason = source.wake_reason;
+                } else if target.wake_reason != source.wake_reason {
+                    target.mixed_wake_reasons = true;
+                }
+                target.mixed_wake_reasons |= source.mixed_wake_reasons;
+                target.total_ns = target.total_ns.saturating_add(source.total_ns);
+                target.intervals += source.intervals;
+                target
+                    .ready_intervals
+                    .extend_from_slice(&source.ready_intervals);
+                if source.max_ns >= target.max_ns {
+                    target.max_ns = source.max_ns;
+                    target.representative_node = source.representative_node;
+                    target.stack_node = source.stack_node;
+                    target.wake_site = source.wake_site;
+                }
+            }
+            for (&key, source) in &visit.preemption_stacks {
+                let target = work.preemption_stacks.entry(key).or_default();
+                if target.snapshots == 0 {
+                    target.representative_node = source.representative_node;
+                }
+                target.snapshots += source.snapshots;
+            }
+            for (&key, &count) in &visit.preemptions_by_thread {
+                *work.preemptions_by_thread.entry(key).or_default() += count;
+            }
+        }
+        work
     }
-    let index = ((values.len() - 1) as f64 * quantile).ceil() as usize;
-    values[index.min(values.len() - 1)]
 }

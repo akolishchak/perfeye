@@ -121,7 +121,13 @@ fn a_second_switch_in_does_not_supply_a_missing_cpu_switch_out() {
         index.event(event).unwrap();
     }
     assert_eq!(graph.target_cpu_work_ns(), 10);
-    assert_eq!(crate::findings::cpu_findings(&graph).total_ns, 10);
+    assert_eq!(
+        crate::findings::thread_cpu_usage(&index, &[1], usize::MAX)
+            .iter()
+            .map(|t| t.cpu)
+            .sum::<u64>(),
+        10
+    );
     assert_eq!(
         index
             .process_summaries()
@@ -1120,7 +1126,8 @@ fn short_wait_stacks_leave_the_existing_reply_boundary_unchanged() {
 fn recorded_worker_uses_each_demonstrated_dispatch_wait() {
     let trace = crate::Trace::open(std::path::Path::new("trace.etl"), 0).unwrap();
     let base = trace.index().first_timestamp_ns.unwrap();
-    let graph = trace.analyze_target(5856).unwrap().graph;
+    let graph_analysis = trace.analyze_target(5856).unwrap();
+    let graph = graph_analysis.graph();
     assert!(
         graph
             .workers
@@ -1291,7 +1298,6 @@ fn client_resume_without_new_target_activation_can_still_complete() {
         graph.event(event).unwrap();
     }
     assert_eq!(graph.round_trips.len(), 1);
-    assert!(!graph.round_trips[0].ambiguous);
     assert_eq!(graph.confident_round_trips().count(), 1);
     assert!(graph.roots[0].client_resumed);
 }
@@ -1324,7 +1330,6 @@ fn new_external_target_activation_after_client_resume_starts_separate_path() {
         graph.event(event).unwrap();
     }
     assert_eq!(graph.round_trips.len(), 1);
-    assert!(!graph.round_trips[0].ambiguous);
     assert_eq!(graph.confident_round_trips().count(), 1);
     assert_eq!(graph.client_roots, 2);
 }
@@ -1600,7 +1605,6 @@ fn worker_return_does_not_start_a_reverse_request() {
             .map(|path| graph.roots[path.root as usize].client_thread_id)
             .collect();
         assert_eq!(clients, HashSet::from([20]));
-        assert!(ready.paths.iter().all(|path| !path.ambiguous));
     }
 }
 
@@ -1810,11 +1814,9 @@ fn repeated_client_wakes_keep_both_open_paths_until_they_return() {
     let ready = &graph.nodes[graph.active_by_thread[&11]];
     assert_eq!(ready.paths.len(), 2);
     assert_eq!(graph.open_root_by_client[&20].len(), 2);
-    assert_eq!(graph.ambiguous_root_count(), 0);
 
     graph.event(wake(7, 11, 20)).unwrap();
     assert_eq!(graph.round_trips.len(), 2);
-    assert!(graph.round_trips.iter().all(|trip| !trip.ambiguous));
     assert_eq!(graph.round_trips[0].start_ns, 1);
     assert_eq!(graph.round_trips[1].start_ns, 2);
     graph.event(switch(8, 10, 20)).unwrap();
@@ -1929,7 +1931,6 @@ fn separate_wake_of_a_dependency_does_not_erase_its_existing_path() {
     }
 
     assert_eq!(graph.round_trips.len(), 1);
-    assert!(!graph.round_trips[0].ambiguous);
     assert_eq!(graph.confident_round_trips().count(), 1);
 }
 
@@ -1950,33 +1951,6 @@ fn unrelated_wake_at_repeated_wait_site_does_not_carry_old_request() {
     }
     assert_eq!(graph.client_roots, 1);
     assert!(!graph.active_by_thread.contains_key(&30));
-}
-
-#[test]
-fn ambiguous_target_path_stops_at_unlinked_repeated_wait() {
-    let threads = threads(&[(10, 1), (20, 2), (30, 3), (40, 4)]);
-    let mut graph = GraphBuilder::new(1, "target".into(), &threads)
-        .with_recurring_waits(Arc::new(HashSet::from([(10, 20)])));
-    for event in [
-        wake(10, 20, 10),
-        switch_with_reason(12, 20, 10, RunEnd::Blocked),
-        switch_with_reason(20, 10, 40, RunEnd::Blocked),
-    ] {
-        graph.event(event).unwrap();
-    }
-    let wait = graph.active_by_thread[&10];
-    graph.nodes[wait].paths[0].ambiguous = true;
-    graph.event(wake(30, 30, 10)).unwrap();
-    let ready = graph.active_by_thread[&10];
-    assert_eq!(graph.nodes[ready].paths.len(), 1);
-    assert_eq!(
-        graph.roots[graph.nodes[ready].paths[0].root as usize].client_thread_id,
-        30
-    );
-    assert_eq!(
-        graph.roots[0].target_terminal.as_ref().unwrap().score_ns,
-        10
-    );
 }
 
 #[test]
@@ -2100,7 +2074,6 @@ fn keeps_concurrent_roots_separate_when_their_paths_merge() {
     graph.event(wake(19, 10, 11)).unwrap();
 
     assert_eq!(graph.client_roots, 2);
-    assert_eq!(graph.ambiguous_root_count(), 0);
     assert_eq!(graph.integrity.root_merges, 1);
 }
 
@@ -2121,13 +2094,11 @@ fn external_merge_does_not_invalidate_either_request() {
         ] {
             graph.event(e).unwrap();
         }
-        assert_eq!(graph.ambiguous_root_count(), 0);
         if returns {
             graph
                 .event(switch_with_reason(9, 11, 30, RunEnd::Blocked))
                 .unwrap();
             graph.event(wake(10, 30, 10)).unwrap();
-            assert_eq!(graph.ambiguous_root_count(), 0);
         } else {
             // Target A resumes independently, then returns to its caller.
             graph.event(wake(9, 40, 10)).unwrap();
@@ -2141,7 +2112,6 @@ fn external_merge_does_not_invalidate_either_request() {
                 .unwrap();
             graph.event(wake(14, 11, 21)).unwrap();
             assert_eq!(graph.confident_round_trips().count(), 2);
-            assert_eq!(graph.ambiguous_root_count(), 0);
         }
     }
 }
@@ -2174,9 +2144,7 @@ fn preserves_both_roots_after_a_shared_worker_merge() {
     graph.finalize();
 
     assert_eq!(graph.round_trips.len(), 2);
-    assert!(graph.round_trips.iter().all(|trip| !trip.ambiguous));
     assert_eq!(graph.confident_round_trips().count(), 2);
-    assert_eq!(graph.ambiguous_root_count(), 0);
     assert!(
         graph
             .round_trips
@@ -2203,7 +2171,4 @@ fn waking_another_request_keeps_both_returns_separate() {
         graph.event(e).unwrap();
     }
     assert_eq!(graph.round_trips.len(), 2);
-    assert!(!graph.round_trips[0].ambiguous);
-    assert!(!graph.round_trips[1].ambiguous);
-    assert_eq!(graph.ambiguous_root_count(), 0);
 }

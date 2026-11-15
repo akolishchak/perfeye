@@ -12,24 +12,21 @@
 //! follow request order; retain the raw address when no location is available.
 //!
 //! ```no_run
-//! use perfeye::{Trace, findings::{cpu_findings, observed_cpu_site}, reader::SymbolRequest};
-//! use std::path::Path;
+//! use perfeye::{Trace, reader::SymbolRequest};
 //!
-//! # fn main() -> Result<(), String> {
-//! let trace = Trace::open(Path::new("trace.etl"), 0)?;
-//! let target = trace.analyze_target(1234)?;
-//! let cpu = cpu_findings(&target.graph);
-//! if let Some(thread) = cpu.threads.first() {
-//!     if let Some(sample) = observed_cpu_site(thread, &target.graph) {
-//!         let node = &target.graph.nodes[sample.node];
-//!         let requests: Vec<_> = node.kernel_stack.iter().chain(&node.user_stack)
+//! # fn main() -> Result<(), perfeye::Error> {
+//! let trace = Trace::open(std::path::Path::new("trace.etl"), 0)?;
+//! let cpu = trace.cpu_usage(&[1234], 1);
+//! if let Some(thread) = cpu.threads().next() {
+//!     if let Some(capture) = thread.stack() {
+//!         let requests: Vec<_> = capture.kernel_stack.iter().chain(&capture.user_stack)
 //!             .map(|&address| SymbolRequest {
-//!                 thread_id: node.thread_id, process_id: node.process_id, address,
+//!                 thread_id: thread.thread_id, process_id: thread.process_id, address,
 //!             }).collect();
-//!         let locations = trace.prepared_trace().symbolicate(&requests)?;
-//!         for (request, location) in requests.iter().zip(&locations) {
+//!         let symbols = trace.prepared_trace().resolve(&requests)?;
+//!         for (request, symbol) in requests.iter().zip(symbols) {
 //!             println!("0x{:x}: {}", request.address,
-//!                 location.as_deref().unwrap_or("<unresolved>"));
+//!                 symbol.map_or_else(|| "<unresolved>".into(), |s| s.name()));
 //!         }
 //!     }
 //! }

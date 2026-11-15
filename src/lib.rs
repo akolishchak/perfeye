@@ -10,40 +10,73 @@
 //! The library returns data and errors without printing. Stacks remain raw
 //! addresses until the caller explicitly requests symbol lookup through [`reader`].
 //!
-//! # Analyze one process
+//! # Measure CPU and calls
 //!
-//! Supply a PID from the trace. This example's application prints the results;
-//! the library calls themselves do not. CPU totals describe the process, while
-//! latency groups describe linked calls and may include work in other processes.
+//! CPU measurements use the trace index directly. Call analysis builds one graph
+//! for the selected processes and returns read-only groups with their evidence.
 //!
 //! ```no_run
-//! use perfeye::{Trace, findings};
+//! use perfeye::{Trace, Error};
 //! use std::path::Path;
 //!
-//! # fn main() -> Result<(), String> {
+//! # fn main() -> Result<(), Error> {
 //! let trace = Trace::open(Path::new("trace.etl"), 0)?;
-//! let target = trace.analyze_target(1234)?;
-//! let cpu = findings::cpu_findings(&target.graph);
-//! println!("Target CPU: {} ns across {} threads", cpu.total_ns, cpu.threads.len());
-//! let latency = findings::latency_findings(&target.graph);
-//! if let Some(group) = latency.patterns.first() {
-//!     println!("{} calls: median {} ns, p95 {} ns",
-//!         group.count, group.median_ns(), group.p95_span_ns);
+//! let cpu = trace.cpu_usage(&[1234], 3);
+//! println!("Selected processes used {} ns CPU", cpu.total_ns());
+//! for thread in cpu.threads() {
+//!     println!("thread {}: {} ns", thread.thread_id, thread.cpu);
+//!     let captured_stack = thread.stack();
+//! }
+//! let analysis = trace.analyze_target(1234)?;
+//! for group in analysis.completed_calls(3) {
+//!     let stats = group.statistics();
+//!     println!("{} calls: total {}, median {}, p95 {} ns",
+//!         stats.count, stats.total_ns, stats.median_ns, stats.p95_ns);
+//!     for step in group.path() {
+//!         println!("pid {}: {:?} for {} ns", step.process_id, step.kind,
+//!             step.end_ns - step.start_ns);
+//!     }
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! See [`findings`] for inspecting completed paths, [`findings::cpu_findings`]
-//! for CPU stack evidence, and [`reader`] for resolving a selected stack.
+//! # Measure an interceptor
+//!
+//! ```no_run
+//! use perfeye::{Trace, Error, contribution::InterceptorSelection};
+//! # fn main() -> Result<(), Error> {
+//! let trace = Trace::open(std::path::Path::new("trace.etl"), 0)?;
+//! let query = trace.interceptor_contributions(InterceptorSelection {
+//!     applications: &[1234], interceptors: &[5678], threads: &[],
+//! })?;
+//! let summary = query.summary(3);
+//! println!("{} ns summed, {} ns with overlaps counted once",
+//!     summary.totals.times.total_ns(), summary.overlap_adjusted_ns);
+//! if let Some(wait) = query.waits().next() {
+//!     let intervals = wait.path();
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`reader::PreparedTrace::resolve`] resolves selected addresses to structured
+//! [`symbol::Symbol`] values. Low-level event readers and [`findings`] remain
+//! available for custom inspection; the library itself never prints.
 pub mod analyze;
+pub mod error;
+pub use error::Error;
 pub mod contribution;
 pub mod event;
 pub mod findings;
 pub mod graph;
 mod platform;
 pub mod reader;
+pub mod stack;
+pub mod statistics;
+pub mod symbol;
+mod thread_index;
 pub mod trace_index;
 mod workers;
 
-pub use analyze::{AnalysisSummary, TargetAnalysis, Trace};
+pub use analyze::{Analysis, CallGroup, CpuThread, CpuUsage, PathStep, Trace};

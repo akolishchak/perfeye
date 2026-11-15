@@ -51,41 +51,39 @@ pub(super) fn material_target_path(
 
 /// Reconstruct the grouped contributions and p95 route for a collected finding.
 /// Use the same graph that supplied the finding.
-pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -> LatencyFindings {
-    let links = graph_links(graph);
-    let mut seen = HashSet::new();
-    let mut trips: Vec<_> = graph
-        .completed_call_paths()
-        .filter(|trip| trip.client_process_id == finding.key.source_process_id)
-        .collect();
-    // One call can have several saved histories. Sorting before deduplication
-    // keeps the greatest accumulated time for each occurrence.
-    trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
-    let paths = trips.into_iter().filter_map(|trip| {
+#[cfg(test)]
+pub(crate) fn latency_finding_details(
+    graph: &GraphBuilder,
+    finding: &LatencyFinding,
+) -> LatencyFindings {
+    detail_with_links(graph, &graph_links(graph), finding, true)
+}
+
+pub(crate) fn detail_with_links(
+    graph: &GraphBuilder,
+    links: &GraphLinks,
+    finding: &LatencyFinding,
+    representative: bool,
+) -> LatencyFindings {
+    let mut pattern = LatencyGroup::default();
+    for &index in &finding.occurrences {
+        let trip = graph.call(index);
         let path = graph.critical_path(trip);
-        if !material_target_path(graph, &links, &path, trip.activation_wake_site) {
-            return None;
-        }
         let boundaries = path_boundaries(
             graph,
-            &links,
+            links,
             &path,
             trip.activation_wake_site,
             Some(trip.completion_wake_site),
         );
-        if path_key(graph, trip.client_process_id, true, &boundaries).as_ref() != Some(&finding.key)
-            || !seen.insert((
-                trip.client_thread_id,
-                trip.start_ns,
-                graph.wake_sites[trip.activation_wake_site].wakee_thread_id,
-            ))
-        {
-            return None;
-        }
-        Some((path, trip.client_process_id, true, boundaries))
-    });
-    let mut latency = latency_patterns(graph, &links, paths);
-    if let Some((_, path, boundaries)) = finding_path(graph, &links, finding)
+        add_occurrence(graph, links, &mut pattern, &path, boundaries);
+    }
+    let mut latency = LatencyFindings {
+        patterns: vec![finish_pattern(pattern)],
+        incomplete_paths: 0,
+    };
+    if representative
+        && let Some((_, path, boundaries)) = finding_path(graph, links, finding)
         && let Some(pattern) = latency.patterns.first_mut()
     {
         // Keep the group-wide totals, but use the summary's same p95 occurrence
@@ -106,7 +104,7 @@ pub fn latency_finding_details(graph: &GraphBuilder, finding: &LatencyFinding) -
 /// Reconstruct the p95 occurrence identified by a collected finding.
 /// `graph` must supply the finding, and `links` must index that graph.
 /// Returns the completed call, its timed states, and its ordered wake/block evidence.
-pub fn finding_path<'a>(
+pub(crate) fn finding_path<'a>(
     graph: &'a GraphBuilder,
     links: &GraphLinks,
     finding: &LatencyFinding,
@@ -115,31 +113,16 @@ pub fn finding_path<'a>(
     Vec<PathSegment>,
     Vec<BoundaryEvidence>,
 )> {
-    graph
-        .completed_call_paths()
-        .filter(|trip| {
-            trip.start_ns == finding.start
-                && trip.response_wake_ns == finding.end
-                && trip.client_thread_id == finding.caller
-                && graph.wake_sites[trip.activation_wake_site].wakee_thread_id == finding.worker
-        })
-        .filter_map(|trip| {
-            let path = graph.critical_path(trip);
-            if !material_target_path(graph, links, &path, trip.activation_wake_site) {
-                return None;
-            }
-            let boundaries = path_boundaries(
-                graph,
-                links,
-                &path,
-                trip.activation_wake_site,
-                Some(trip.completion_wake_site),
-            );
-            (path_key(graph, trip.client_process_id, true, &boundaries).as_ref()
-                == Some(&finding.key))
-            .then_some((trip, path, boundaries))
-        })
-        .max_by_key(|(trip, _, _)| graph.critical_path_ns(trip))
+    let trip = graph.call(finding.representative);
+    let path = graph.critical_path(trip);
+    let boundaries = path_boundaries(
+        graph,
+        links,
+        &path,
+        trip.activation_wake_site,
+        Some(trip.completion_wake_site),
+    );
+    Some((trip, path, boundaries))
 }
 
 /// Group this target's completed paths and fallbacks using full raw wake/block stacks.
@@ -147,25 +130,23 @@ pub fn finding_path<'a>(
 /// Segment state times are sums across occurrences; no symbols or READY CPU scan are needed.
 pub fn latency_findings(graph: &GraphBuilder) -> LatencyFindings {
     let links = graph_links(graph);
-    let mut trips: Vec<_> = graph.completed_call_paths().collect();
-    trips.sort_by_key(|trip| std::cmp::Reverse(graph.critical_path_ns(trip)));
-    let round_trips = trips.into_iter().map(|trip| {
-        let path = graph.critical_path(trip);
-        let boundaries = path_boundaries(
-            graph,
-            &links,
-            &path,
-            trip.activation_wake_site,
-            Some(trip.completion_wake_site),
-        );
-        (path, trip.client_process_id, true, boundaries)
-    });
+    let (findings, incomplete) = super::subpaths::collect_completed(graph, &links, usize::MAX);
+    let mut patterns: Vec<_> = findings
+        .iter()
+        .flat_map(|finding| detail_with_links(graph, &links, finding, false).patterns)
+        .collect();
     let fallbacks = graph.confident_fallback_bursts().map(|burst| {
         let path = graph.fallback_critical_path(burst);
         let boundaries = path_boundaries(graph, &links, &path, burst.activation_wake_site, None);
         (path, burst.client_process_id, false, boundaries)
     });
-    latency_patterns(graph, &links, round_trips.chain(fallbacks))
+    let fallback = latency_patterns(graph, &links, fallbacks);
+    patterns.extend(fallback.patterns);
+    patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.total_span_ns));
+    LatencyFindings {
+        patterns,
+        incomplete_paths: incomplete + fallback.incomplete_paths,
+    }
 }
 
 pub(super) fn boundary_stack(
@@ -250,12 +231,32 @@ pub(super) fn boundary_signature(
         BoundaryEvidence::Block { .. } => (BoundaryKind::Block, 0),
     };
     let (process_id, user, frames) = boundary_stack(graph, evidence);
-    let stack = raw_stack_signature(user, frames)?;
+    if frames.is_empty() {
+        return None;
+    }
+    let stack = match evidence {
+        BoundaryEvidence::Wake { site, .. } => {
+            let site = &graph.wake_sites[site];
+            if user {
+                site.user_stack.clone()
+            } else {
+                site.kernel_stack.clone()
+            }
+        }
+        BoundaryEvidence::Block { node } => {
+            let node = &graph.nodes[node];
+            if user {
+                node.user_stack.clone()
+            } else {
+                node.kernel_stack.clone()
+            }
+        }
+    };
     Some(BoundarySignature {
         kind,
         process_id,
         peer_process_id,
-        stack,
+        stack: (user, stack),
     })
 }
 
@@ -292,9 +293,6 @@ pub(super) fn latency_patterns(
         if !material_target_path(graph, links, &path, site) {
             continue;
         }
-        let span_ns = path.iter().map(PathSegment::duration_ns).sum();
-        let visit_nodes = path_visit_nodes(graph, &path);
-        let thread_path = boundary_thread_path(graph, &boundary_path);
         let Some(key) = path_key(graph, source_process_id, returns_to_source, &boundary_path)
         else {
             incomplete_paths += 1;
@@ -309,45 +307,64 @@ pub(super) fn latency_patterns(
         )) {
             continue;
         }
-        let pattern = patterns.entry(key).or_default();
-        let route = pattern.routes.entry(thread_path).or_default();
-        route.count += 1;
-        route.boundaries = boundary_path;
-        route.visits = visit_nodes;
-        pattern.count += 1;
-        pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
-        pattern.spans.push(span_ns);
-        let mut visit = 0;
-        let mut previous = None;
-        // Align totals by position in the ordered visits. A later return to the
-        // same thread gets its own position rather than merging all that thread's work.
-        for segment in &path {
-            if previous.is_some_and(|previous| starts_new_visit(graph, previous, segment)) {
-                visit += 1;
-            }
-            previous = Some(segment);
-            if pattern.visits.len() <= visit {
-                pattern
-                    .visits
-                    .resize_with(visit + 1, LatencySegment::default);
-            }
-            add_contributor(graph, links, &mut pattern.visits[visit], segment);
-        }
+        add_occurrence(
+            graph,
+            links,
+            patterns.entry(key).or_default(),
+            &path,
+            boundary_path,
+        );
     }
-    let mut patterns: Vec<_> = patterns
-        .into_values()
-        .map(|mut pattern| {
-            pattern.spans.sort_unstable();
-            pattern.p95_span_ns = percentile_sorted(&pattern.spans, 0.95);
-            pattern.max_span_ns = pattern.spans.last().copied().unwrap_or(0);
-            pattern
-        })
-        .collect();
+    let mut patterns: Vec<_> = patterns.into_values().map(finish_pattern).collect();
     patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.total_span_ns));
     LatencyFindings {
         patterns,
         incomplete_paths,
     }
+}
+
+// The group already established occurrence membership. Accumulation must not
+// deduplicate it again using timestamps or thread identities.
+fn add_occurrence(
+    graph: &GraphBuilder,
+    links: &GraphLinks,
+    pattern: &mut LatencyGroup,
+    path: &[PathSegment],
+    boundary_path: Vec<BoundaryEvidence>,
+) {
+    let span_ns = path.iter().map(PathSegment::duration_ns).sum();
+    let visit_nodes = path_visit_nodes(graph, path);
+    let thread_path = boundary_thread_path(graph, &boundary_path);
+    let route = pattern.routes.entry(thread_path).or_default();
+    route.count += 1;
+    route.boundaries = boundary_path;
+    route.visits = visit_nodes;
+    pattern.count += 1;
+    pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
+    pattern.spans.push(span_ns);
+    let mut visit = 0;
+    let mut previous = None;
+    // Align totals by position in the ordered visits. A later return to the
+    // same thread gets its own position rather than merging all that thread's work.
+    for segment in path {
+        if previous.is_some_and(|previous| starts_new_visit(graph, previous, segment)) {
+            visit += 1;
+        }
+        previous = Some(segment);
+        if pattern.visits.len() <= visit {
+            pattern
+                .visits
+                .resize_with(visit + 1, LatencySegment::default);
+        }
+        add_contributor(graph, links, &mut pattern.visits[visit], segment);
+    }
+}
+
+fn finish_pattern(mut pattern: LatencyGroup) -> LatencyGroup {
+    pattern.spans.sort_unstable();
+    pattern.p95_span_ns = percentile_sorted(&pattern.spans, 0.95);
+    pattern.max_span_ns = pattern.spans.last().copied().unwrap_or(0);
+    pattern
 }
 
 pub(super) fn starts_new_visit(

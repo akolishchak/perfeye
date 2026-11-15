@@ -18,7 +18,10 @@ impl PreparedTrace {
         read_trace(&self.0, consumer)
     }
 
-    pub fn symbolicate(&self, requests: &[SymbolRequest]) -> Result<Vec<Option<String>>, String> {
+    pub fn symbolicate(
+        &self,
+        requests: &[SymbolRequest],
+    ) -> Result<Vec<Option<crate::symbol::Symbol>>, String> {
         symbolicate_trace(&self.0, requests)
     }
 }
@@ -161,7 +164,7 @@ extern "C" fn symbol_callback(
 pub fn symbolicate_trace(
     path: &Path,
     requests: &[SymbolRequest],
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<Option<crate::symbol::Symbol>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -187,7 +190,10 @@ pub fn symbolicate_trace(
     };
     if error == 0 {
         resolve_local_uuid_offsets(&mut symbols);
-        Ok(symbols)
+        Ok(symbols
+            .into_iter()
+            .map(|s| s.map(crate::symbol::Symbol::from_description))
+            .collect())
     } else {
         Err(format!(
             "macOS ktrace symbolication failed with error {error}"

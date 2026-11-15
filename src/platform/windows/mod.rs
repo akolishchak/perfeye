@@ -1,4 +1,5 @@
 //! Portable ETL ingestion; no Windows SDK or Python runtime is required.
+use crate::symbol::Symbol;
 mod raw;
 mod symbols;
 #[cfg(test)]
@@ -13,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
     time::SystemTime,
 };
 #[derive(PartialEq)]
@@ -31,7 +32,7 @@ impl TraceKey {
 }
 
 thread_local! {
-    static CACHE: RefCell<Option<(TraceKey, PreparedTrace)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<(TraceKey, Weak<PreparedData>)>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ pub struct PreparedTrace(Arc<PreparedData>);
 
 struct PreparedData {
     trace: Trace,
+    images: OnceLock<Result<Vec<symbols::Image>, String>>,
     metadata: Metadata,
     owners: HashMap<(u64, u32), Option<u32>>,
 }
@@ -53,8 +55,17 @@ impl PreparedTrace {
         path: &Path,
         requests: &[crate::reader::SymbolRequest],
         diagnostic: &mut dyn FnMut(&str),
-    ) -> Result<Vec<Option<String>>, String> {
-        symbols::symbolicate_trace(path, &self.0.trace, requests, diagnostic)
+    ) -> Result<Vec<Option<Symbol>>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let images = self
+            .0
+            .images
+            .get_or_init(|| symbols::images(&self.0.trace))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        symbols::resolve_images(path, images, requests, diagnostic)
     }
 }
 
@@ -183,7 +194,7 @@ pub fn prepare_trace<C: EventConsumer>(
             .borrow()
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, trace)| trace.clone())
+            .and_then(|(_, trace)| trace.upgrade().map(PreparedTrace))
     }) {
         trace.read(consumer)?;
         return Ok(trace);
@@ -193,11 +204,12 @@ pub fn prepare_trace<C: EventConsumer>(
     let owners = stack_owners(&trace)?;
     let trace = PreparedTrace(Arc::new(PreparedData {
         trace,
+        images: OnceLock::new(),
         metadata,
         owners,
     }));
     trace.read(consumer)?;
-    CACHE.with(|cache| *cache.borrow_mut() = Some((key, trace.clone())));
+    CACHE.with(|cache| *cache.borrow_mut() = Some((key, Arc::downgrade(&trace.0))));
     Ok(trace)
 }
 
@@ -209,7 +221,7 @@ pub fn symbolicate_trace_with(
     path: &Path,
     requests: &[crate::reader::SymbolRequest],
     diagnostic: &mut dyn FnMut(&str),
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<Option<Symbol>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -219,7 +231,8 @@ pub fn symbolicate_trace_with(
             .borrow()
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, trace)| trace.symbolicate_with(path, requests, diagnostic))
+            .and_then(|(_, trace)| trace.upgrade())
+            .map(|trace| PreparedTrace(trace).symbolicate_with(path, requests, diagnostic))
     }) {
         return result;
     }

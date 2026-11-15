@@ -52,3 +52,16 @@ pub(super) fn percent(part: u64, total: u64) -> f64 {
         part as f64 * 100.0 / total as f64
     }
 }
+
+/// Format nanoseconds as `ns`, `us`, `ms`, or `s`, with three fractional digits above `ns`.
+pub(crate) fn format_duration(ns: u64) -> String {
+    if ns >= 1_000_000_000 {
+        format!("{:.3} s", ns as f64 / 1_000_000_000.0)
+    } else if ns >= 1_000_000 {
+        format!("{:.3} ms", ns as f64 / 1_000_000.0)
+    } else if ns >= 1_000 {
+        format!("{:.3} us", ns as f64 / 1_000.0)
+    } else {
+        format!("{ns} ns")
+    }
+}

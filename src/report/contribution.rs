@@ -1,12 +1,12 @@
 use super::*;
 use perfeye::{
     Trace,
-    contribution::{ComponentContributions, ContributionInterval, ContributionLocations},
+    contribution::{ContributionInterval, ContributionLocations, InterceptorContributions},
 };
 
 pub fn print_contribution(
     trace: &Trace,
-    query: &ComponentContributions<'_>,
+    query: &InterceptorContributions<'_>,
     applications: &[i32],
     components: &[i32],
     threads: &[u64],
@@ -15,7 +15,7 @@ pub fn print_contribution(
 ) {
     let index = trace.index();
     let summary = query.summary(limit);
-    let groups = query.group_locations(&summary.groups);
+    let groups = summary.group_locations();
     let processes = |pids: &[i32]| {
         let mut names = std::collections::BTreeMap::<&str, Vec<i32>>::new();
         for &pid in pids {
@@ -62,7 +62,7 @@ pub fn print_contribution(
     println!("    {}", times(summary.totals.times));
     println!(
         "  Interceptor time with overlaps counted once: {}",
-        color(format_duration(summary.wall_ns), BOLD)
+        color(format_duration(summary.overlap_adjusted_ns), BOLD)
     );
     println!("    This does not estimate application time saved.");
     println!(
@@ -85,19 +85,19 @@ pub fn print_contribution(
     // Only expanded output reconstructs routes. Resolve stacks for displayed rows.
     let paths: Vec<_> = if full_path {
         summary
-            .groups
+            .groups()
             .iter()
-            .map(|g| query.path(&g.representative))
+            .map(|g| g.representative().path())
             .collect()
     } else {
         Vec::new()
     };
     let mut requests = Vec::new();
-    for (i, group) in summary.groups.iter().enumerate() {
-        append_run_requests(index, group.representative.blocking_run, &mut requests);
+    for (i, group) in summary.groups().iter().enumerate() {
+        append_run_requests(index, group.representative().blocking_run, &mut requests);
         if full_path {
-            let wake = &index.wakes[group.representative.ending_wake];
-            let (kernel, user) = index.wake_stacks(group.representative.ending_wake);
+            let wake = &index.wakes[group.representative().ending_wake];
+            let (kernel, user) = index.wake_stacks(group.representative().ending_wake);
             append_stack_requests(
                 wake.stack_thread_id,
                 wake.stack_process_id,
@@ -119,7 +119,7 @@ pub fn print_contribution(
     requests.retain(|request| seen.insert(*request));
     let symbols = trace
         .prepared_trace()
-        .symbolicate_with(&requests, &mut |message| eprintln!("perfeye: {message}"))
+        .resolve_with(&requests, &mut |message| eprintln!("perfeye: {message}"))
         .unwrap_or_else(|error| {
             eprintln!("perfeye: {error}");
             vec![None; requests.len()]
@@ -146,8 +146,8 @@ pub fn print_contribution(
             BOLD
         )
     );
-    for (rank, group) in summary.groups.iter().enumerate() {
-        let wait = &group.representative;
+    for (rank, group) in summary.groups().iter().enumerate() {
+        let wait = &group.representative();
         let block = &index.run_slices[wait.blocking_run];
         println!(
             "\n  #{} {} interceptor time · {} of {} waits with interceptor activity",
@@ -199,7 +199,7 @@ pub fn print_contribution(
         }
     }
     let shown: u64 = summary
-        .groups
+        .groups()
         .iter()
         .map(|g| g.totals.times.total_ns())
         .sum();
@@ -209,7 +209,7 @@ pub fn print_contribution(
         format_duration(summary.totals.times.total_ns()),
         format_duration(summary.totals.times.total_ns().saturating_sub(shown))
     );
-    if !full_path && !summary.groups.is_empty() {
+    if !full_path && !summary.groups().is_empty() {
         println!(
             "  --full-path shows each largest example's complete route, including external threads."
         );
@@ -340,7 +340,7 @@ fn print_locations(
 type StackKey<'a> = (i32, &'a [u64], &'a [u64]);
 struct StackPrinter<'a> {
     index: &'a TraceIndex,
-    resolved: HashMap<SymbolRequest, &'a Option<String>>,
+    resolved: HashMap<SymbolRequest, &'a Option<Symbol>>,
     shown: HashMap<StackKey<'a>, usize>,
     full: bool,
 }
@@ -401,19 +401,26 @@ impl<'a> StackPrinter<'a> {
                         process_id: pid,
                         address,
                     };
-                    self.resolved
-                        .get(&request)
-                        .and_then(|s| s.as_deref())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("{address:#018x} <unresolved>"))
+                    (
+                        address,
+                        self.resolved.get(&request).and_then(|s| s.as_ref()),
+                    )
                 })
-                .filter(|s| {
-                    !s.is_empty() && (!kernel || !s.contains(" (in ") || display_kernel_symbol(s))
+                .filter(|(_, symbol)| {
+                    symbol.is_none_or(|s| {
+                        s.matched != SymbolMatch::Capture
+                            && (!kernel || s.module.is_none() || display_kernel_symbol(s))
+                    })
                 })
                 .collect();
-            let next_module = symbols
-                .first()
-                .and_then(|first| symbols.iter().position(|s| module(s) != module(first)));
+            fn module<'a>(entry: &(u64, Option<&'a Symbol>)) -> Option<&'a str> {
+                entry.1.and_then(|s| s.module.as_deref())
+            }
+            let next_module = symbols.first().and_then(|first| {
+                symbols.iter().position(|s| {
+                    module(s) != module(first) || (module(s).is_none() && s.0 != first.0)
+                })
+            });
             let context = next_module.unwrap_or(2).max(2);
             for (i, symbol) in symbols.iter().enumerate().take(context + 2) {
                 if (2..context).contains(&i) {
@@ -426,21 +433,20 @@ impl<'a> StackPrinter<'a> {
                         if omitted == 1 { "" } else { "s" }
                     );
                 }
-                println!("{indent}→ {}", compact_symbol(symbol));
+                match symbol {
+                    (_, Some(symbol)) => println!("{indent}→ {}", compact_symbol(symbol)),
+                    (address, None) => println!(
+                        "{indent}→ {}",
+                        color(format!("{address:#018x} <unresolved>"), BOLD)
+                    ),
+                }
             }
         }
     }
 }
 
-fn module(symbol: &str) -> &str {
-    symbol.split_once(" (in ").map_or_else(
-        || symbol.split(['!', '+']).next().unwrap_or(symbol),
-        |(_, image)| image.split(')').next().unwrap_or(image),
-    )
-}
-
 fn print_path(
-    query: &ComponentContributions<'_>,
+    query: &InterceptorContributions<'_>,
     wait: &perfeye::contribution::WaitContribution,
     path: &[ContributionInterval],
     stacks: &mut StackPrinter<'_>,

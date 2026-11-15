@@ -1,132 +1,6 @@
 use super::*;
 
-#[derive(Default)]
-/// Measured target CPU work and raw preemption observations for one thread.
-pub struct CpuThreadWork {
-    /// CPU nanoseconds in complete target RUN states.
-    pub cpu_ns: u64,
-    /// Recorded preemptions, including those without captured stacks.
-    pub preemptions: usize,
-    /// Internal thread identity.
-    pub thread_id: u64,
-    /// Owning process ID.
-    pub process_id: i32,
-    /// Full-stack signatures mapped to captured preemption observations.
-    pub raw_sites: HashMap<u64, CpuSample>,
-}
-
-#[derive(Default)]
-/// A preemption stack observation. `node` indexes the supplied graph.
-pub struct CpuSample {
-    /// Number of matching full-stack captures.
-    pub observations: usize,
-    /// RUN node supplying representative frames.
-    pub node: usize,
-}
-
-#[derive(Default)]
-/// Complete measured target CPU usage, without report thresholds or thread limits.
-pub struct CpuFindings {
-    /// Summed measured CPU nanoseconds across target threads.
-    pub total_ns: u64,
-    /// All measured target threads, ordered by decreasing CPU time, then thread ID.
-    pub threads: Vec<CpuThreadWork>,
-}
-
-/// Most frequent full stack captured at least twice; ties prefer the earlier graph node.
-pub fn strongest_repeated_site(thread: &CpuThreadWork) -> Option<&CpuSample> {
-    thread
-        .raw_sites
-        .values()
-        .filter(|site| site.observations >= 2)
-        .max_by_key(|site| (site.observations, std::cmp::Reverse(site.node)))
-}
-
-/// Prefer a repeated stack; otherwise use the captured stack from the longest RUN.
-/// `graph` must be the graph used to compute `thread`.
-pub fn observed_cpu_site<'a>(
-    thread: &'a CpuThreadWork,
-    graph: &GraphBuilder,
-) -> Option<&'a CpuSample> {
-    strongest_repeated_site(thread).or_else(|| {
-        thread.raw_sites.values().max_by_key(|site| {
-            (
-                graph.nodes[site.node].duration_ns().unwrap_or(0),
-                std::cmp::Reverse(site.node),
-            )
-        })
-    })
-}
-
-/// Aggregate complete target RUN states; stacks are point observations, not CPU attribution.
-///
-/// Threads are ranked by measured execution time, even when stacks are missing.
-/// `observations` counts captures matching the full user stack, or the kernel
-/// stack when no user capture exists. It does not measure execution time there.
-///
-/// ```no_run
-/// use perfeye::{Trace, findings::{cpu_findings, observed_cpu_site}};
-/// use std::path::Path;
-///
-/// # fn main() -> Result<(), String> {
-/// let trace = Trace::open(Path::new("trace.etl"), 0)?;
-/// let target = trace.analyze_target(1234)?;
-/// let cpu = cpu_findings(&target.graph);
-/// if let Some(thread) = cpu.threads.first() {
-///     println!("Busiest tid {}: {} ns CPU, {} preemptions",
-///         trace.index().native_thread_id(thread.thread_id),
-///         thread.cpu_ns, thread.preemptions);
-///     match observed_cpu_site(thread, &target.graph) {
-///         Some(sample) => {
-///             let node = &target.graph.nodes[sample.node];
-///             let frames = if node.user_stack.is_empty() {
-///                 &node.kernel_stack
-///             } else {
-///                 &node.user_stack
-///             };
-///             println!("{} matching captures; frames: {:?}",
-///                 sample.observations, frames);
-///         }
-///         None => println!("CPU was measured, but no preemption stack was captured"),
-///     }
-/// }
-/// # Ok(())
-/// # }
-/// ```
-///
-/// See [`crate::reader`] for resolving the chosen capture's addresses.
-pub fn cpu_findings(graph: &GraphBuilder) -> CpuFindings {
-    let mut threads: HashMap<u64, CpuThreadWork> = HashMap::new();
-    for run in graph
-        .complete_nodes(StateKind::Run)
-        .filter(|node| graph.is_target_node(node) && node.run_end.is_some())
-    {
-        // Count measured CPU before checking capture coverage or switch-out reason.
-        // Missing stacks affect code location, not the thread's execution total.
-        let thread = threads.entry(run.thread_id).or_default();
-        thread.cpu_ns = thread.cpu_ns.saturating_add(run.duration_ns().unwrap_or(0));
-        thread.thread_id = run.thread_id;
-        thread.process_id = run.process_id;
-        if run.run_end != Some(RunEnd::Preempted) {
-            continue;
-        }
-        thread.preemptions += 1;
-        let (user, frames) = preferred_stack(run);
-        if let Some(signature) = raw_stack_signature(user, frames) {
-            let sample = thread.raw_sites.entry(signature).or_default();
-            sample.observations += 1;
-            if sample.observations == 1 {
-                sample.node = run.id;
-            }
-        }
-    }
-
-    let mut threads: Vec<_> = threads.into_values().collect();
-    threads.sort_by_key(|thread| (std::cmp::Reverse(thread.cpu_ns), thread.thread_id));
-    let total_ns = threads.iter().map(|thread| thread.cpu_ns).sum();
-    CpuFindings { total_ns, threads }
-}
-
+#[derive(Clone)]
 /// Per-thread measurements in nanoseconds; stack indices refer to [`TraceIndex::run_slices`].
 pub struct ThreadCpuUsage {
     /// Owning process ID.
@@ -144,6 +18,9 @@ pub struct ThreadCpuUsage {
     pub displaced: u64,
     /// Strongest recorded preemption stack, including single or unresolved observations.
     pub sample_slice: Option<usize>,
+    /// Longest execution interval among the representative captures at each stack.
+    /// Useful when no stack repeats; its duration is not attributed to the stack.
+    pub longest_sample_slice: Option<usize>,
     /// Number of captures matching the selected full preemption stack.
     pub site_samples: usize,
     /// All recorded preemptions of this thread, including missing stacks.
@@ -153,6 +30,7 @@ pub struct ThreadCpuUsage {
 }
 
 /// Compute CPU bursts, observed displacement, and wake triggers for the requested processes.
+/// Uses all complete execution intervals in the trace index.
 /// `max_threads` limits each process separately; use `usize::MAX` for all threads.
 /// Results follow `pids` order, with threads ranked by CPU time within each process.
 pub fn thread_cpu_usage(
@@ -160,16 +38,45 @@ pub fn thread_cpu_usage(
     pids: &[i32],
     max_threads: usize,
 ) -> Vec<ThreadCpuUsage> {
-    let mut by_thread: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut by_cpu_start = HashMap::new();
-    for (index, slice) in trace_index.run_slices.iter().enumerate() {
-        by_thread.entry(slice.thread_id).or_default().push(index);
-        by_cpu_start.insert((slice.cpu_id, slice.start_ns), index);
-    }
+    thread_cpu_usage_with_index(
+        trace_index,
+        &crate::thread_index::ThreadIndex::new(trace_index),
+        pids,
+        max_threads,
+        u64::MAX,
+    )
+}
+
+pub(crate) fn thread_cpu_usage_with_index(
+    trace_index: &TraceIndex,
+    thread_index: &crate::thread_index::ThreadIndex,
+    pids: &[i32],
+    max_threads: usize,
+    end_ns: u64,
+) -> Vec<ThreadCpuUsage> {
+    let by_thread: HashMap<_, _> = thread_index
+        .0
+        .iter()
+        .map(|(&tid, events)| {
+            // Keep complete switch-out intervals in the analysis window. A run
+            // crossing its end has no captured end within that window.
+            let end = events
+                .runs
+                .partition_point(|&i| trace_index.run_slices[i].end_ns <= end_ns);
+            (tid, &events.runs[..end])
+        })
+        .filter(|(_, runs)| !runs.is_empty())
+        .collect();
+    let by_cpu_start: HashMap<_, _> = trace_index
+        .run_slices
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.end_ns <= end_ns)
+        .map(|(i, s)| ((s.cpu_id, s.start_ns), i))
+        .collect();
     let mut next_start = vec![None; trace_index.run_slices.len()];
-    for slices in by_thread.values_mut() {
-        slices.sort_unstable_by_key(|&index| trace_index.run_slices[index].start_ns);
-        for pair in slices.windows(2) {
+    for events in thread_index.0.values() {
+        for pair in events.runs.windows(2) {
             next_start[pair[0]] = Some(trace_index.run_slices[pair[1]].start_ns);
         }
     }
@@ -189,14 +96,6 @@ pub fn thread_cpu_usage(
                 successor.end_ns.min(resume).saturating_sub(victim.end_ns);
         }
     }
-    let mut wakes: HashMap<u64, Vec<&crate::trace_index::WakeRecord>> = HashMap::new();
-    for wake in &trace_index.wakes {
-        wakes.entry(wake.wakee_thread_id).or_default().push(wake);
-    }
-    for events in wakes.values_mut() {
-        events.sort_unstable_by_key(|wake| wake.timestamp_ns);
-    }
-
     let mut rows = Vec::new();
     for &pid in pids {
         let mut threads: Vec<_> = by_thread
@@ -223,13 +122,13 @@ pub fn thread_cpu_usage(
             .collect();
         threads.sort_by_key(|&(tid, cpu)| (std::cmp::Reverse(cpu), tid));
         for (tid, cpu) in threads.into_iter().take(max_threads) {
-            let slices = &by_thread[&tid];
+            let slices = by_thread[&tid];
             let mut bursts = Vec::new();
             let mut burst_cpu: u64 = 0;
             let mut burst_start = None;
             let mut previous_block = None;
             let mut triggers: HashMap<u64, (u64, usize)> = HashMap::new();
-            let thread_wakes = wakes.get(&tid).map_or(&[][..], Vec::as_slice);
+            let thread_wakes = &thread_index.0[&tid].wakes;
             let mut wake_cursor = 0;
             let mut sites: HashMap<u64, (usize, usize)> = HashMap::new();
             let mut preemptions = 0;
@@ -251,20 +150,22 @@ pub fn thread_cpu_usage(
                     if let Some(blocked_at) = previous_block {
                         while thread_wakes
                             .get(wake_cursor)
-                            .is_some_and(|wake| wake.timestamp_ns <= blocked_at)
+                            .is_some_and(|&wi| trace_index.wakes[wi].timestamp_ns <= blocked_at)
                         {
                             wake_cursor += 1;
                         }
                         let first_wake = wake_cursor;
-                        while thread_wakes.get(wake_cursor).is_some_and(|wake| {
-                            wake.timestamp_ns <= burst_start.unwrap_or(slice.start_ns)
+                        while thread_wakes.get(wake_cursor).is_some_and(|&wi| {
+                            trace_index.wakes[wi].timestamp_ns
+                                <= burst_start.unwrap_or(slice.start_ns)
                         }) {
                             wake_cursor += 1;
                         }
                         // A single recorded wake between blocking and running
                         // identifies a trigger; several wakes leave it undecided.
                         if wake_cursor == first_wake + 1
-                            && let Some(waker) = thread_wakes[first_wake].waker_thread_id
+                            && let Some(waker) =
+                                trace_index.wakes[thread_wakes[first_wake]].waker_thread_id
                         {
                             let entry = triggers.entry(waker).or_default();
                             entry.0 += burst_cpu;
@@ -281,12 +182,21 @@ pub fn thread_cpu_usage(
             bursts.sort_unstable();
             let burst_p95 = percentile_sorted(&bursts, 0.95);
             let burst_worst = bursts.last().copied().unwrap_or(0);
-            let strongest = sites.into_iter().max_by_key(|(_, (count, _))| *count);
+            let longest_sample_slice = sites
+                .values()
+                .max_by_key(|(_, index)| {
+                    let run = &trace_index.run_slices[*index];
+                    (run.end_ns - run.start_ns, std::cmp::Reverse(*index))
+                })
+                .map(|(_, index)| *index);
+            let strongest = sites
+                .into_iter()
+                .max_by_key(|(_, (count, index))| (*count, std::cmp::Reverse(*index)));
             let site_samples = strongest.as_ref().map_or(0, |(_, (count, _))| *count);
             let sample_slice = strongest.map(|(_, (_, index))| index);
             let trigger = triggers
                 .into_iter()
-                .max_by_key(|(_, (triggered, _))| *triggered)
+                .max_by_key(|(tid, (triggered, _))| (*triggered, std::cmp::Reverse(*tid)))
                 .filter(|(_, (triggered, bursts))| *bursts >= 2 && *triggered >= cpu / 2)
                 .map(|(waker, _)| waker);
             rows.push(ThreadCpuUsage {
@@ -297,6 +207,7 @@ pub fn thread_cpu_usage(
                 burst_worst,
                 displaced: displaced.get(&tid).copied().unwrap_or(0),
                 sample_slice,
+                longest_sample_slice,
                 site_samples,
                 preemptions,
                 trigger,

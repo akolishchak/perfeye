@@ -19,11 +19,14 @@ pub(super) fn append_stack_requests(
     );
 }
 
-pub(super) fn display_kernel_symbol(symbol: &str) -> bool {
-    let Some((function, image)) = symbol.split_once(" (in ") else {
+pub(super) fn display_kernel_symbol(symbol: &Symbol) -> bool {
+    if symbol.matched == SymbolMatch::Capture {
+        return false;
+    }
+    let Some(image) = symbol.module.as_deref() else {
         return false;
     };
-    let image = image.split_once(')').map_or(image, |(image, _)| image);
+    let function = symbol.function.as_deref().unwrap_or("");
     if image.eq_ignore_ascii_case("[kernel.kallsyms]") {
         let function = function.split_once('+').map_or(function, |(name, _)| name);
         return !matches!(
@@ -68,28 +71,21 @@ pub(super) fn display_kernel_symbol(symbol: &str) -> bool {
     )
 }
 
-pub(super) fn source_location(symbol: &str) -> Option<&str> {
-    let (_, location) = symbol.rsplit_once(") (")?;
-    let location = location.strip_suffix(')')?;
-    location
-        .rsplit_once(':')
-        .filter(|(_, line)| line.parse::<u32>().is_ok())
-        .map(|_| location)
-}
-
-pub(super) fn compact_symbol(symbol: &str) -> String {
+pub(super) fn compact_symbol(symbol: &Symbol) -> String {
     let function = color(compact_function(symbol), BOLD);
-    match source_location(symbol) {
+    match symbol.source.as_deref().filter(|source| {
+        source
+            .rsplit_once(':')
+            .is_some_and(|(_, line)| line.parse::<u32>().is_ok())
+    }) {
         Some(location) => format!("{function} {}", color(format_args!("[{location}]"), DIM)),
         None => function,
     }
 }
 
-pub(super) fn compact_function(symbol: &str) -> String {
-    let function = symbol
-        .split_once(" (in ")
-        .map_or(symbol, |(function, _)| function);
-    let function = try_demangle(function)
+pub(super) fn compact_function(symbol: &Symbol) -> String {
+    let function = symbol.name();
+    let function = try_demangle(&function)
         .map(|name| format!("{name:#}"))
         .unwrap_or_else(|_| function.replace('`', "::"));
     if function.chars().count() <= REPORTED_SYMBOL_CHARS {
@@ -106,7 +102,7 @@ pub(super) fn print_compact_stack(
     process_id: i32,
     kernel_stack: &[u64],
     user_stack: &[u64],
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
+    resolved: &HashMap<SymbolRequest, &Option<Symbol>>,
     indent: &str,
 ) {
     if kernel_stack.is_empty() && user_stack.is_empty() {
@@ -123,7 +119,7 @@ pub(super) fn print_compact_stack(
                     address,
                     process_id,
                 })
-                .and_then(|symbol| symbol.as_deref())
+                .and_then(|symbol| symbol.as_ref())
                 .is_none_or(display_kernel_symbol)
         })
         .collect();
@@ -141,8 +137,8 @@ pub(super) fn print_compact_stack(
                 address,
                 process_id,
             };
-            match resolved.get(&request).and_then(|symbol| symbol.as_deref()) {
-                Some("") => {}
+            match resolved.get(&request).and_then(|symbol| symbol.as_ref()) {
+                Some(symbol) if symbol.matched == SymbolMatch::Capture => {}
                 Some(symbol) => println!("{indent}  → {}", compact_symbol(symbol)),
                 None => println!(
                     "{indent}  → {}",

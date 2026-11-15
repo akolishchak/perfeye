@@ -1,4 +1,5 @@
 //! Native Linux perf.data ingestion.
+use crate::symbol::Symbol;
 mod format;
 mod native;
 #[cfg(test)]
@@ -11,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::SystemTime;
@@ -35,7 +36,7 @@ impl TraceKey {
 
 struct CachedTrace {
     key: TraceKey,
-    trace: PreparedTrace,
+    trace: Weak<PreparedData>,
 }
 
 #[derive(Clone)]
@@ -54,13 +55,12 @@ impl PreparedTrace {
         )
     }
 
-    pub fn symbolicate(&self, requests: &[SymbolRequest]) -> Result<Vec<Option<String>>, String> {
+    pub fn symbolicate(&self, requests: &[SymbolRequest]) -> Result<Vec<Option<Symbol>>, String> {
         Ok(self.0.resolver.symbolicate(requests))
     }
 }
 
-// Legacy path-based calls retain the prepared trace on their current thread.
-// Multi-target analysis holds its own clone and shares the replay directly.
+// Reuse live handles without extending their lifetime or retaining replay files.
 thread_local! {
     static CACHE: RefCell<Option<CachedTrace>> = const { RefCell::new(None) };
 }
@@ -110,7 +110,7 @@ pub fn prepare_trace<C: EventConsumer>(
             .borrow()
             .as_ref()
             .filter(|cached| cached.key == key)
-            .map(|cached| cached.trace.clone())
+            .and_then(|cached| cached.trace.upgrade().map(PreparedTrace))
     });
     if let Some(trace) = cached {
         trace.read(consumer)?;
@@ -130,7 +130,7 @@ pub fn prepare_trace<C: EventConsumer>(
     CACHE.with(|cache| {
         *cache.borrow_mut() = Some(CachedTrace {
             key,
-            trace: trace.clone(),
+            trace: Arc::downgrade(&trace.0),
         });
     });
     Ok(trace)
@@ -143,17 +143,29 @@ pub fn read_trace<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<(),
 pub fn symbolicate_trace(
     path: &Path,
     requests: &[SymbolRequest],
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<Option<Symbol>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
-    let key = TraceKey::read(path)?;
-    CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let cached = cache
-            .as_ref()
-            .filter(|cached| cached.key == key)
-            .ok_or("read this Linux trace before requesting its symbols")?;
-        cached.trace.symbolicate(requests)
-    })
+    prepare_trace(path, &mut super::Discard)?.symbolicate(requests)
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the saved Linux rt-chain.data trace"]
+    fn dropping_prepared_trace_releases_replay_file() {
+        let trace = prepare_trace(
+            Path::new("lab-output/rt-chain.data"),
+            &mut super::super::Discard,
+        )
+        .unwrap();
+        let replay = trace.0.replay.0.clone();
+        let weak = Arc::downgrade(&trace.0);
+        assert!(replay.is_file());
+        drop(trace);
+        assert!(weak.upgrade().is_none());
+        assert!(!replay.exists());
+    }
 }

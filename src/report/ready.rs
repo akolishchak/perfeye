@@ -3,10 +3,10 @@ use super::*;
 pub(super) fn print_scheduling_competition(
     trace_index: &TraceIndex,
     graph: &GraphBuilder,
-    pattern: &LatencyWork,
+    pattern: &LatencySegment,
     count: usize,
-    analysis: &SchedulingAnalysis,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
+    analysis: &ReadyEvidence,
+    resolved: &HashMap<SymbolRequest, &Option<Symbol>>,
 ) {
     let average = |ns| format_duration(ns / count.max(1) as u64);
     let direct = ranked_direct_threads(analysis);
@@ -117,9 +117,7 @@ pub(super) fn print_scheduling_competition(
     }
 }
 
-pub(super) fn ranked_direct_threads(
-    analysis: &SchedulingAnalysis,
-) -> Vec<(&u64, &SchedulingThread)> {
+pub(super) fn ranked_direct_threads(analysis: &ReadyEvidence) -> Vec<(&u64, &ReadyThread)> {
     let mut threads: Vec<_> = analysis
         .threads
         .iter()
@@ -134,9 +132,7 @@ pub(super) fn ranked_direct_threads(
     threads
 }
 
-pub(super) fn ranked_saturated_threads(
-    analysis: &SchedulingAnalysis,
-) -> Vec<(&u64, &SchedulingThread)> {
+pub(super) fn ranked_saturated_threads(analysis: &ReadyEvidence) -> Vec<(&u64, &ReadyThread)> {
     let mut threads: Vec<_> = analysis
         .threads
         .iter()
@@ -146,9 +142,7 @@ pub(super) fn ranked_saturated_threads(
     threads
 }
 
-pub(super) fn material_saturated_processes(
-    analysis: &SchedulingAnalysis,
-) -> Vec<(i32, u64, usize)> {
+pub(super) fn material_saturated_processes(analysis: &ReadyEvidence) -> Vec<(i32, u64, usize)> {
     let mut processes: HashMap<i32, (u64, usize)> = HashMap::new();
     for evidence in analysis
         .threads
@@ -187,7 +181,7 @@ pub(super) fn top_stack(stacks: &HashMap<u64, CompetitorStack>) -> Option<&Compe
 }
 
 pub(super) fn top_saturated_site_for_process(
-    analysis: &SchedulingAnalysis,
+    analysis: &ReadyEvidence,
     process_id: i32,
 ) -> Option<(&(i32, u64), &CompetitorStack)> {
     analysis

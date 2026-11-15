@@ -1,5 +1,6 @@
 //! Small reader for the perf.data subset emitted by perfeye's Linux capture.
 
+use crate::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -36,7 +37,7 @@ pub(super) struct Resolver {
 }
 
 impl Resolver {
-    pub(super) fn symbolicate(&self, requests: &[SymbolRequest]) -> Vec<Option<String>> {
+    pub(super) fn symbolicate(&self, requests: &[SymbolRequest]) -> Vec<Option<Symbol>> {
         let mut answer = vec![None; requests.len()];
         let mut images: HashMap<&Path, Vec<(usize, u64)>> = HashMap::new();
         for (index, request) in requests.iter().enumerate() {
@@ -953,13 +954,13 @@ impl KernelSymbols {
         Some(&self.0[index].1)
     }
 
-    fn describe(&self, address: u64) -> Option<String> {
+    fn describe(&self, address: u64) -> Option<Symbol> {
         self.function(address)
-            .map(|name| format!("{name} (in [kernel.kallsyms])"))
+            .map(|name| Symbol::function("[kernel.kallsyms]", name))
     }
 }
 
-fn symbolize_image(path: &Path, requests: &[(usize, u64)], answer: &mut [Option<String>]) {
+fn symbolize_image(path: &Path, requests: &[(usize, u64)], answer: &mut [Option<Symbol>]) {
     let mut command = Command::new("addr2line");
     command
         .args(["--functions", "--demangle", "--exe"])
@@ -986,12 +987,9 @@ fn symbolize_image(path: &Path, requests: &[(usize, u64)], answer: &mut [Option<
         if function == "??" {
             continue;
         }
-        let mut description = format!("{function} (in {image})");
+        let mut description = Symbol::function(image, function);
         if source != "??:0" && source != "??:?" {
-            description.push_str(&format!(
-                " ({})",
-                source.rsplit('/').next().unwrap_or(&source)
-            ));
+            description.source = Some(source.rsplit('/').next().unwrap_or(&source).to_owned());
         }
         answer[index] = Some(description);
     }

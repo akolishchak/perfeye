@@ -3,10 +3,10 @@ use super::*;
 struct RenderContext<'a> {
     trace_index: &'a TraceIndex,
     graph: &'a GraphBuilder,
-    resolved: &'a HashMap<SymbolRequest, &'a Option<String>>,
+    resolved: &'a HashMap<SymbolRequest, &'a Option<Symbol>>,
 }
 
-pub(super) fn representative_route(pattern: &LatencyPattern) -> Option<&ThreadRoute> {
+pub(super) fn representative_route(pattern: &LatencyGroup) -> Option<&ThreadRoute> {
     pattern.representative_route()
 }
 
@@ -14,7 +14,7 @@ pub(super) fn path_thread_label(
     trace_index: &TraceIndex,
     graph: &GraphBuilder,
     thread: (i32, u64),
-    work: Option<&LatencyWork>,
+    work: Option<&LatencySegment>,
     count: usize,
 ) -> String {
     if count == 1 {
@@ -48,7 +48,7 @@ pub(super) fn path_thread_label(
     label
 }
 
-pub(super) fn visit_summary(work: &LatencyWork, count: usize, total_ns: u64) -> String {
+pub(super) fn visit_summary(work: &LatencySegment, count: usize, total_ns: u64) -> String {
     let largest = work
         .times
         .run_ns
@@ -89,7 +89,7 @@ pub(super) fn print_latency_diagnoses(
     graph: &GraphBuilder,
     prepared: &PreparedReport,
     symbol_requests: &[SymbolRequest],
-    symbols: &[Option<String>],
+    symbols: &[Option<Symbol>],
 ) {
     let resolved: HashMap<_, _> = symbol_requests.iter().copied().zip(symbols).collect();
     println!(
@@ -155,7 +155,7 @@ pub(super) fn print_latency_diagnoses(
             continue;
         };
         let caller = (activation.process_id, activation.thread_id);
-        let label = |thread: (i32, u64), work: Option<&LatencyWork>| {
+        let label = |thread: (i32, u64), work: Option<&LatencySegment>| {
             let role = if thread == caller {
                 "caller "
             } else if graph.target_pids.contains(&thread.0) {
@@ -254,10 +254,10 @@ pub(super) fn print_latency_diagnoses(
 
 fn print_visit_evidence(
     context: &RenderContext<'_>,
-    work: &LatencyWork,
+    work: &LatencySegment,
     displayed_thread: (i32, u64),
     count: usize,
-    scheduling: Option<&SchedulingAnalysis>,
+    scheduling: Option<&ReadyEvidence>,
 ) {
     let RenderContext {
         trace_index,
@@ -380,7 +380,7 @@ pub(super) fn wait_resume_reason(contributor: &Contributor) -> Option<&'static s
 pub(super) fn print_action_stack(
     graph: &GraphBuilder,
     stack_node: usize,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
+    resolved: &HashMap<SymbolRequest, &Option<Symbol>>,
 ) {
     let node = &graph.nodes[stack_node];
     print_compact_stack(
@@ -397,7 +397,7 @@ pub(super) fn print_preemption_action_stack(
     graph: &GraphBuilder,
     evidence: &PreemptionEvidence,
     assessment: &PreemptionAssessment,
-    resolved: &HashMap<SymbolRequest, &Option<String>>,
+    resolved: &HashMap<SymbolRequest, &Option<Symbol>>,
 ) {
     let node = &graph.nodes[evidence.representative_node];
     if evidence.snapshots > 1 {

@@ -1,6 +1,7 @@
 //! Resolve recorded image-relative addresses using matching local PDBs.
 use super::raw::{self, Trace, bytes, u32_at, u64_at, utf8, utf16};
 use crate::reader::SymbolRequest;
+use crate::symbol::{Symbol, SymbolMatch};
 use pdb::{FallibleIterator, SymbolData};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -49,7 +50,7 @@ impl PdbId {
     }
 }
 
-struct Image {
+pub(super) struct Image {
     pid: i32,
     base: u64,
     size: u64,
@@ -76,12 +77,8 @@ fn basename(value: &str) -> &str {
     value.rsplit(['\\', '/']).next().unwrap_or(value)
 }
 
-fn unresolved_image(image: &Image, address: u64) -> String {
-    let module = basename(&image.name);
-    format!(
-        "{module}+0x{:x} <unresolved> (in {module})",
-        address - image.base
-    )
+fn unresolved_image(image: &Image, address: u64) -> Symbol {
+    Symbol::module(basename(&image.name), address - image.base)
 }
 
 fn is_etw_capture_frame(name: &str) -> bool {
@@ -283,7 +280,7 @@ impl Symbols {
         Ok(result)
     }
 
-    fn resolve(&self, rva: u32, image: &str) -> Option<String> {
+    fn resolve(&self, rva: u32, image: &str) -> Option<Symbol> {
         let i = self
             .functions
             .partition_point(|f| f.start <= rva)
@@ -297,17 +294,19 @@ impl Symbols {
         // the operation being sampled, so retain their position while asking
         // the common reporter not to display them.
         if exact && is_etw_capture_frame(&name) {
-            return Some(String::new());
+            return Some(Symbol {
+                matched: SymbolMatch::Capture,
+                function: None,
+                ..Symbol::function("", "")
+            });
         }
         let module = basename(image);
-        let mut value = if exact {
-            format!("{module}!{name} (in {module})")
-        } else {
-            format!(
-                "{module}!{name}+0x{:x} [nearest] (in {module})",
-                rva - f.start
-            )
-        };
+        let mut value = Symbol::function(module, name);
+        value.qualified = true;
+        if !exact {
+            value.matched = SymbolMatch::Nearest;
+            value.displacement = Some(u64::from(rva - f.start));
+        }
         if exact
             && let Some(line) = self
                 .lines
@@ -316,13 +315,13 @@ impl Symbols {
                 .map(|i| &self.lines[i])
             && rva < line.end
         {
-            value.push_str(&format!(" ({})", line.source));
+            value.source = Some(line.source.clone());
         }
         Some(value)
     }
 }
 
-fn images(trace: &Trace) -> Result<Vec<Image>, String> {
+pub(super) fn images(trace: &Trace) -> Result<Vec<Image>, String> {
     let mut images = HashMap::<(i32, u64), Image>::new();
     let mut ids = HashMap::new();
     let mut ambiguous = HashSet::new();
@@ -381,11 +380,19 @@ pub(super) fn symbolicate_trace(
     trace: &Trace,
     requests: &[SymbolRequest],
     diagnostic: &mut dyn FnMut(&str),
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<Option<Symbol>>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
-    let images = images(trace)?;
+    resolve_images(path, &images(trace)?, requests, diagnostic)
+}
+
+pub(super) fn resolve_images(
+    path: &Path,
+    images: &[Image],
+    requests: &[SymbolRequest],
+    diagnostic: &mut dyn FnMut(&str),
+) -> Result<Vec<Option<Symbol>>, String> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut roots = vec![directory.to_owned(), directory.join("symbols")];
     if let Some(value) = std::env::var_os("PERFEYE_SYMBOL_PATH") {
@@ -533,7 +540,7 @@ mod tests {
             pdb_ambiguous: false,
         };
         assert_eq!(
-            unresolved_image(&image, 0x1234),
+            unresolved_image(&image, 0x1234).to_string(),
             "example.dll+0x234 <unresolved> (in example.dll)"
         );
     }
@@ -553,16 +560,25 @@ mod tests {
             }],
         };
         assert_eq!(
-            symbols.resolve(115, "test.exe").as_deref(),
+            symbols
+                .resolve(115, "test.exe")
+                .map(|s| s.to_string())
+                .as_deref(),
             Some("test.exe!work (in test.exe) (work.rs:7)")
         );
         assert_eq!(
-            symbols.resolve(121, "test.exe").as_deref(),
+            symbols
+                .resolve(121, "test.exe")
+                .map(|s| s.to_string())
+                .as_deref(),
             Some("test.exe!work (in test.exe)")
         );
         assert!(symbols.resolve(99, "test.exe").is_none());
         assert_eq!(
-            symbols.resolve(200, "test.exe").as_deref(),
+            symbols
+                .resolve(200, "test.exe")
+                .map(|s| s.to_string())
+                .as_deref(),
             Some("test.exe!work+0x64 [nearest] (in test.exe)")
         );
     }
@@ -582,7 +598,13 @@ mod tests {
                 }],
                 lines: Vec::new(),
             };
-            assert_eq!(symbols.resolve(115, "ntoskrnl.exe").as_deref(), Some(""));
+            assert_eq!(
+                symbols
+                    .resolve(115, "ntoskrnl.exe")
+                    .map(|s| s.to_string())
+                    .as_deref(),
+                Some("")
+            );
         }
     }
 }

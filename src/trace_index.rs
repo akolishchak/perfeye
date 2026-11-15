@@ -5,7 +5,6 @@
 //! clock. Stack addresses are leaf-first observations, not CPU-time attribution.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::event::{
     Event, EventConsumer, EventKind, RunEnd, StackKind, StackStatus, StackTiming, WakeReason,
@@ -43,9 +42,9 @@ pub struct RunSlice {
     /// The thread could not run again until it was woken.
     pub blocked: bool,
     /// Raw kernel addresses at switch-out; empty if not captured.
-    pub kernel_stack: Vec<u64>,
+    pub kernel_stack: crate::stack::StackFrames,
     /// Raw user addresses associated with switch-out; empty if not captured.
-    pub user_stack: Vec<u64>,
+    pub user_stack: crate::stack::StackFrames,
     /// Capture timing of the user stack, when available.
     pub user_stack_timing: Option<StackTiming>,
 }
@@ -65,8 +64,8 @@ pub struct WakeRecord {
     pub stack_process_id: i32,
     /// Recorded wake reason, if available.
     pub reason: Option<WakeReason>,
-    pub(crate) kernel_stack: Option<usize>,
-    pub(crate) user_stack: Option<usize>,
+    pub(crate) kernel_stack: Option<crate::stack::StackFrames>,
+    pub(crate) user_stack: Option<crate::stack::StackFrames>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,8 +164,7 @@ pub struct TraceIndex {
     pending_dispatch_by_cpu: HashMap<u32, u64>,
     pending_blocks: HashSet<u64>,
     idle_by_cpu: HashMap<u32, u64>,
-    wake_stacks: Vec<Vec<u64>>,
-    wake_stack_ids: HashMap<u64, Vec<usize>>,
+    pub(crate) stacks: std::sync::Arc<crate::stack::StackPool>,
 }
 
 impl TraceIndex {
@@ -179,32 +177,18 @@ impl TraceIndex {
             .unwrap_or(thread_id)
     }
 
-    fn intern_wake_stack(&mut self, frames: &[u64]) -> usize {
-        let mut hasher = DefaultHasher::new();
-        frames.hash(&mut hasher);
-        let hash = hasher.finish();
-        // Equal hashes only narrow the search; compare all frames before sharing storage.
-        if let Some(stack) = self
-            .wake_stack_ids
-            .get(&hash)
-            .into_iter()
-            .flatten()
-            .find(|&&stack| self.wake_stacks[stack] == frames)
-        {
-            return *stack;
-        }
-        let stack = self.wake_stacks.len();
-        self.wake_stacks.push(frames.to_vec());
-        self.wake_stack_ids.entry(hash).or_default().push(stack);
-        stack
-    }
-
     /// Return the kernel and user frames for an index into [`Self::wakes`].
     /// Missing captures are empty slices; an invalid index panics.
     pub fn wake_stacks(&self, wake: usize) -> (&[u64], &[u64]) {
         let wake = &self.wakes[wake];
-        let stack = |id: Option<usize>| id.map_or(&[][..], |id| self.wake_stacks[id].as_slice());
-        (stack(wake.kernel_stack), stack(wake.user_stack))
+        (
+            wake.kernel_stack
+                .as_ref()
+                .map_or(&[][..], |stack| stack.as_slice()),
+            wake.user_stack
+                .as_ref()
+                .map_or(&[][..], |stack| stack.as_slice()),
+        )
     }
 
     /// Return `(thread_id, wait_start_ns)` for repeated blocking at the same full stack.
@@ -458,8 +442,8 @@ impl EventConsumer for TraceIndex {
                         && !blocked
                         && reason == RunEnd::Preempted,
                     blocked,
-                    kernel_stack: Vec::new(),
-                    user_stack: Vec::new(),
+                    kernel_stack: Default::default(),
+                    user_stack: Default::default(),
                     user_stack_timing: None,
                 });
                 stack_target = Some(StackTarget::Run(slice));
@@ -500,7 +484,11 @@ impl EventConsumer for TraceIndex {
                 }
                 StackTarget::Run(_) => false,
             })
-            .then(|| self.intern_wake_stack(&frames));
+            .then(|| {
+                std::sync::Arc::get_mut(&mut self.stacks)
+                    .expect("trace index is still being built")
+                    .intern(frames.clone())
+            });
         for (index, &target) in targets.iter().enumerate() {
             let destination = match (target, kind) {
                 (StackTarget::Run(slice), StackKind::Kernel) => {
@@ -511,22 +499,25 @@ impl EventConsumer for TraceIndex {
                     Some(&mut self.run_slices[slice].user_stack)
                 }
                 (StackTarget::Wake(wake), StackKind::Kernel) => {
-                    self.wakes[wake].kernel_stack = wake_stack;
+                    self.wakes[wake].kernel_stack = wake_stack.clone();
                     None
                 }
                 (StackTarget::Wake(wake), StackKind::User) => {
                     if self.wakes[wake].waker_thread_id.is_some() {
-                        self.wakes[wake].user_stack = wake_stack;
+                        self.wakes[wake].user_stack = wake_stack.clone();
                     }
                     None
                 }
             };
             if let Some(destination) = destination {
-                *destination = if index + 1 == targets.len() {
+                let capture = if index + 1 == targets.len() {
                     std::mem::take(&mut frames)
                 } else {
                     frames.clone()
                 };
+                *destination = std::sync::Arc::get_mut(&mut self.stacks)
+                    .expect("trace index is still being built")
+                    .intern(capture);
             }
         }
     }
@@ -712,8 +703,8 @@ mod tests {
                 end_ns,
                 preempted: false,
                 blocked: true,
-                kernel_stack: Vec::new(),
-                user_stack: stack,
+                kernel_stack: Default::default(),
+                user_stack: stack.into(),
                 user_stack_timing: Some(StackTiming::AtEvent),
             });
         }

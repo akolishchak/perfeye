@@ -158,7 +158,7 @@ fn run() -> Result<(), String> {
     if options.from_ns > 0 {
         println!(
             "Analysis window starts {} into the recording.",
-            graph::format_duration(options.from_ns)
+            report::format_duration(options.from_ns)
         );
     }
     report::print_trace_coverage(scan.index());
@@ -183,7 +183,11 @@ fn run() -> Result<(), String> {
         let applications = resolve(&options.analysis)?;
         let components = resolve(&options.components)?;
         let query =
-            scan.component_contributions(&applications, &components, &options.component_threads)?;
+            scan.interceptor_contributions(perfeye::contribution::InterceptorSelection {
+                applications: &applications,
+                interceptors: &components,
+                threads: &options.component_threads,
+            })?;
         report::print_contribution(
             &scan,
             &query,
@@ -207,22 +211,20 @@ fn run() -> Result<(), String> {
     } else if result.candidate_count > 1 {
         println!("\nAnalyzed {} selected processes.", result.candidate_count);
     }
-    let graph = &result.analysis.graph;
     if result.automatic {
         report::print_overview(
-            scan.prepared_trace(),
-            scan.index(),
-            graph,
-            &result.findings,
+            &scan,
+            &result.analysis,
+            &result.findings(),
             &result.cpu_pids,
             options.top,
         );
-        for (rank, finding) in result.findings.iter().enumerate() {
+        for (rank, finding) in result.findings().iter().enumerate() {
             println!("\nDETAIL #{} — selected for latency", rank + 1);
             print_analysis(
                 scan.prepared_trace(),
                 scan.index(),
-                graph,
+                &result.analysis,
                 options.top,
                 None,
                 Some(finding),
@@ -231,12 +233,12 @@ fn run() -> Result<(), String> {
         for (rank, &pid) in result.cpu_pids.iter().enumerate() {
             println!(
                 "\nDETAIL #{} — selected for CPU",
-                result.findings.len() + rank + 1
+                result.findings().len() + rank + 1
             );
             print_analysis(
                 scan.prepared_trace(),
                 scan.index(),
-                graph,
+                &result.analysis,
                 options.top,
                 Some(pid),
                 None,
@@ -246,7 +248,7 @@ fn run() -> Result<(), String> {
         print_analysis(
             scan.prepared_trace(),
             scan.index(),
-            graph,
+            &result.analysis,
             options.top,
             None,
             None,
@@ -258,20 +260,36 @@ fn run() -> Result<(), String> {
 fn print_analysis(
     trace: &reader::PreparedTrace,
     trace_index: &TraceIndex,
-    graph: &graph::GraphBuilder,
+    analysis: &perfeye::Analysis<'_>,
     top: usize,
     cpu_process: Option<i32>,
-    finding: Option<&perfeye::findings::LatencyFinding>,
+    finding: Option<&perfeye::CallGroup<'_>>,
 ) {
-    let prepared = if let Some(finding) = finding {
-        report::prepare_latency_finding(trace_index, graph, finding)
-    } else if let Some(pid) = cpu_process {
-        report::prepare_automatic_cpu_analysis(trace_index, graph, top, pid)
+    let graph = analysis.graph();
+    let measured: Vec<_> = if finding.is_none() {
+        analysis
+            .cpu_usage(usize::MAX)
+            .threads()
+            .map(|thread| (*thread).clone())
+            .collect()
     } else {
-        report::prepare_analysis(trace_index, graph, top)
+        Vec::new()
     };
-    let symbol_requests = report::reported_stack_requests(graph, &prepared);
-    let symbols = match trace.symbolicate_with(&symbol_requests, &mut |message| {
+    let prepared = if let Some(finding) = finding {
+        report::prepare_latency_details(trace_index, finding.details(), Some(analysis.scheduling()))
+    } else if let Some(pid) = cpu_process {
+        report::prepare_automatic_cpu_analysis(trace_index, &measured, top, pid)
+    } else {
+        report::prepare_analysis(
+            trace_index,
+            graph,
+            top,
+            Some(analysis.scheduling()),
+            &measured,
+        )
+    };
+    let symbol_requests = report::reported_stack_requests(trace_index, graph, &prepared);
+    let symbols = match trace.resolve_with(&symbol_requests, &mut |message| {
         eprintln!("perfeye: {message}");
     }) {
         Ok(symbols) => symbols,

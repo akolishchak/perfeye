@@ -265,7 +265,6 @@ fn exit_notification_does_not_start_a_request_and_process_exit_closes_backlog() 
     read(&trace, &mut graph).unwrap();
     graph.finalize();
     assert_eq!(graph.client_roots, 2); // Two activations by 20, none by terminating 30.
-    assert_eq!(graph.ambiguous_root_count(), 0);
     assert_eq!(graph.censored_root_count(), 0);
     assert_eq!(graph.fallback_bursts.len(), 2);
     let burst = &graph.fallback_bursts[1];

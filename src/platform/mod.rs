@@ -50,6 +50,29 @@ impl PreparedTrace {
         }
     }
 
+    /// Resolve selected addresses as structured symbols, preserving request order.
+    /// Lookup is explicit and may access local debug files or download symbols.
+    pub fn resolve(
+        &self,
+        requests: &[crate::reader::SymbolRequest],
+    ) -> Result<Vec<Option<crate::symbol::Symbol>>, crate::Error> {
+        self.resolve_with(requests, &mut |_| {})
+    }
+    /// Structured lookup with optional progress and diagnostic messages.
+    pub fn resolve_with(
+        &self,
+        requests: &[crate::reader::SymbolRequest],
+        diagnostic: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Option<crate::symbol::Symbol>>, crate::Error> {
+        match &self.source {
+            PreparedSource::Windows(trace) => {
+                trace.symbolicate_with(&self.path, requests, diagnostic)
+            }
+            PreparedSource::Native(trace) => trace.symbolicate(requests),
+        }
+        .map_err(crate::Error::Symbols)
+    }
+
     /// Resolve only the requested addresses, returning one entry per request in order.
     /// `None` means no location was found; a location may contain only a module and offset.
     /// Symbol lookup may read local files, invoke native tools, or download Windows symbols.
@@ -67,13 +90,17 @@ impl PreparedTrace {
         requests: &[crate::reader::SymbolRequest],
         diagnostic: &mut dyn FnMut(&str),
     ) -> Result<Vec<Option<String>>, String> {
-        match &self.source {
-            PreparedSource::Windows(trace) => {
-                trace.symbolicate_with(&self.path, requests, diagnostic)
-            }
-            PreparedSource::Native(trace) => trace.symbolicate(requests),
-        }
+        self.resolve_with(requests, diagnostic)
+            .map(symbol_text)
+            .map_err(|error| error.to_string())
     }
+}
+
+fn symbol_text(symbols: Vec<Option<crate::symbol::Symbol>>) -> Vec<Option<String>> {
+    symbols
+        .into_iter()
+        .map(|symbol| symbol.map(|symbol| symbol.to_string()))
+        .collect()
 }
 
 /// Read events into a consumer and keep the trace ready for further replays.
@@ -116,9 +143,9 @@ pub fn symbolicate_trace_with(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("etl"))
     {
-        return windows::symbolicate_trace_with(path, requests, diagnostic);
+        return windows::symbolicate_trace_with(path, requests, diagnostic).map(symbol_text);
     }
-    native::symbolicate_trace(path, requests)
+    native::symbolicate_trace(path, requests).map(symbol_text)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -137,7 +164,7 @@ mod native {
         pub fn symbolicate(
             &self,
             requests: &[crate::reader::SymbolRequest],
-        ) -> Result<Vec<Option<String>>, String> {
+        ) -> Result<Vec<Option<crate::symbol::Symbol>>, String> {
             Ok(vec![None; requests.len()])
         }
     }
@@ -160,7 +187,26 @@ mod native {
     pub fn symbolicate_trace(
         _path: &std::path::Path,
         requests: &[crate::reader::SymbolRequest],
-    ) -> Result<Vec<Option<String>>, String> {
+    ) -> Result<Vec<Option<crate::symbol::Symbol>>, String> {
         Ok(vec![None; requests.len()])
+    }
+}
+
+// Used by standalone lookup when no prepared handle is held by the caller.
+#[cfg(target_os = "linux")]
+struct Discard;
+#[cfg(target_os = "linux")]
+impl crate::event::EventConsumer for Discard {
+    type StackTarget = ();
+    fn event(&mut self, _: crate::event::Event) -> Result<Option<()>, String> {
+        Ok(None)
+    }
+    fn stack(
+        &mut self,
+        _: &[()],
+        _: crate::event::StackKind,
+        _: Vec<u64>,
+        _: crate::event::StackTiming,
+    ) {
     }
 }

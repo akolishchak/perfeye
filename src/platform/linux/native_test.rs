@@ -339,7 +339,14 @@ fn native_perf_reader() {
     let symbol = symbols[0]
         .as_ref()
         .expect("perf should resolve the recorded ELF mapping");
-    assert!(symbol.contains("perfeye_linux_symbol_fixture"), "{symbol}");
+    assert!(
+        symbol
+            .function
+            .as_deref()
+            .unwrap()
+            .contains("perfeye_linux_symbol_fixture"),
+        "{symbol}"
+    );
     // Optimized DWARF can locate this instruction in inlined black_box code.
     // Check the actual address's source line instead of assuming this file.
     let location = Command::new("addr2line")
@@ -352,7 +359,7 @@ fn native_perf_reader() {
     let location = String::from_utf8(location.stdout).unwrap();
     let location = location.trim().rsplit('/').next().unwrap();
     assert!(!location.starts_with("??"), "missing fixture DWARF");
-    assert!(symbol.ends_with(&format!(" ({location})")), "{symbol}");
+    assert!(symbol.source.as_deref() == Some(location), "{symbol}");
 
     let mut graph = crate::graph::GraphBuilder::new(1, "target".into(), &trace_index.threads);
     read_trace(&temporary.0, &mut graph).unwrap();

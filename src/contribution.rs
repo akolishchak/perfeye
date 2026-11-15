@@ -1,57 +1,16 @@
-//! Component time on recorded dependencies that end an application's waits.
+//! Interceptor time on recorded dependencies that end an application's waits.
 //!
-//! Select application PIDs, component PIDs, and optional dedicated component
-//! thread lifetimes through [`crate::Trace::component_contributions`]. Measurements
+//! Select application PIDs, interceptor PIDs, and optional dedicated interceptor
+//! thread lifetimes through [`crate::Trace::interceptor_contributions`]. Measurements
 //! include CPU, READY and retained WAIT within each application wait. External
-//! threads are followed but contribute zero component time. [`ContributionSummary`]
-//! also merges component intervals across waits to count overlapping time once.
+//! threads are followed but contribute zero interceptor time. [`ContributionSummary`]
+//! also merges interceptor intervals across waits to count overlapping time once.
 //! These attributed timings do not predict application time saved.
 
 use crate::{findings::StateTimes, graph::StateKind, trace_index::TraceIndex, workers::Workers};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Default)]
-struct ThreadEvents {
-    runs: Vec<usize>,
-    wakes: Vec<usize>,
-}
-
-// Store references to existing records; stacks and intervals stay in TraceIndex.
-pub(crate) struct ThreadIndex(HashMap<u64, ThreadEvents>);
-
-impl ThreadIndex {
-    pub(crate) fn new(index: &TraceIndex) -> Self {
-        let mut threads = HashMap::<u64, ThreadEvents>::new();
-        for (i, run) in index.run_slices.iter().enumerate() {
-            threads.entry(run.thread_id).or_default().runs.push(i);
-        }
-        for (i, wake) in index.wakes.iter().enumerate() {
-            threads
-                .entry(wake.wakee_thread_id)
-                .or_default()
-                .wakes
-                .push(i);
-        }
-        for events in threads.values_mut() {
-            // Usually already ordered. Retain record order for equal timestamps.
-            if events
-                .runs
-                .windows(2)
-                .any(|p| index.run_slices[p[0]].start_ns > index.run_slices[p[1]].start_ns)
-            {
-                events.runs.sort_by_key(|&i| index.run_slices[i].start_ns);
-            }
-            if events
-                .wakes
-                .windows(2)
-                .any(|p| index.wakes[p[0]].timestamp_ns > index.wakes[p[1]].timestamp_ns)
-            {
-                events.wakes.sort_by_key(|&i| index.wakes[i].timestamp_ns);
-            }
-        }
-        Self(threads)
-    }
-}
+use crate::thread_index::ThreadIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Why a dependency walk left time unattributed.
@@ -137,11 +96,18 @@ impl ContributionTotals {
 }
 
 /// Waits with matching application block and final wake stacks and process identities.
-pub struct ContributionGroup {
+pub struct ContributionGroup<'query, 'trace> {
     /// Summed measurements for every matching wait, including zero contributions.
     pub totals: ContributionTotals,
     /// Actual occurrence with the greatest component contribution, for detail.
-    pub representative: WaitContribution,
+    representative: ApplicationWait<'query, 'trace>,
+}
+
+impl<'query, 'trace> ContributionGroup<'query, 'trace> {
+    /// Actual wait with the greatest interceptor contribution in this group.
+    pub fn representative(&self) -> &ApplicationWait<'query, 'trace> {
+        &self.representative
+    }
 }
 
 /// Component locations across measured application waits, combining threads within each process.
@@ -176,20 +142,6 @@ pub struct ContributionSite {
     pub run: usize,
     /// Summed attributed WAIT duration at this location.
     pub time_ns: u64,
-    /// Number of times this location contributes to application-wait measurements.
-    /// The same component wait can contribute to several application waits.
-    pub attributions: usize,
-    /// Distinct recorded component waits contributing at this location.
-    pub waits: usize,
-    /// Sum of their full block-to-wake durations, counting each component wait once.
-    /// This total and the per-wait statistics describe the same recorded waits.
-    pub wait_ns: u64,
-    /// Median full block-to-wake duration, counting each component wait once.
-    pub median_ns: u64,
-    /// 95th percentile of those full wait durations, using ceil((count - 1) * 0.95).
-    pub p95_ns: u64,
-    /// Longest full wait duration among those distinct component waits.
-    pub worst_ns: u64,
     /// Application waits with a positive contribution at this stack.
     pub application_waits: usize,
     /// Median contribution per affected application wait.
@@ -201,27 +153,50 @@ pub struct ContributionSite {
 }
 
 /// Overall component measurements and groups ranked by summed component time.
-pub struct ContributionSummary {
+pub struct ContributionSummary<'query, 'trace> {
+    query: &'query InterceptorContributions<'trace>,
     /// All selected application waits, before grouping and display limits.
     pub totals: ContributionTotals,
     /// Component interval union across all waits, threads and state kinds.
     /// Parallel or repeated attribution of the same time counts once.
     /// This overlap-adjusted duration does not predict application time saved.
-    pub wall_ns: u64,
+    pub overlap_adjusted_ns: u64,
     /// Waits missing the boundary stacks required for grouping.
     pub ungrouped: ContributionTotals,
     /// Highest contributing groups; only this list is affected by the result limit.
-    pub groups: Vec<ContributionGroup>,
+    groups: Vec<ContributionGroup<'query, 'trace>>,
     /// Component stacks across all waits, before display limits.
     pub locations: ContributionLocations,
+}
+
+impl<'query, 'trace> ContributionSummary<'query, 'trace> {
+    /// Selected groups in descending order of summed interceptor contribution.
+    pub fn groups(&self) -> &[ContributionGroup<'query, 'trace>] {
+        &self.groups
+    }
+
+    /// Stack measurements for the selected groups, in the same order.
+    /// Matching waits are revisited without retaining all reconstructed paths.
+    pub fn group_locations(&self) -> Vec<ContributionLocations> {
+        self.query.group_locations(&self.groups)
+    }
 }
 
 #[derive(Hash, PartialEq, Eq)]
 struct WaitKey<'a>(i32, &'a [u64], &'a [u64], i32, i32, &'a [u64], &'a [u64]);
 
+/// Processes and additional internal thread lifetimes included in an interceptor query.
+pub struct InterceptorSelection<'a> {
+    /// Application processes whose actual blocked intervals are measured.
+    pub applications: &'a [i32],
+    /// Processes performing interception work.
+    pub interceptors: &'a [i32],
+    /// Additional dedicated threads, using internal lifetime identities.
+    pub threads: &'a [u64],
+}
 /// A reusable query borrowing a trace's records and cached worker information.
-/// Construct with [`crate::Trace::component_contributions`]. No symbols are resolved.
-pub struct ComponentContributions<'a> {
+/// Construct with [`crate::Trace::interceptor_contributions`]. No symbols are resolved.
+pub struct InterceptorContributions<'a> {
     index: &'a TraceIndex,
     threads: &'a ThreadIndex,
     workers: &'a Workers,
@@ -230,7 +205,26 @@ pub struct ComponentContributions<'a> {
     component_threads: HashSet<u64>,
 }
 
-impl<'a> ComponentContributions<'a> {
+/// One application's measured wait, tied to the query that supplies its path.
+/// Fields of the measurement can be inspected through Deref; the view is read-only.
+pub struct ApplicationWait<'query, 'trace> {
+    query: &'query InterceptorContributions<'trace>,
+    measurement: WaitContribution,
+}
+impl std::ops::Deref for ApplicationWait<'_, '_> {
+    type Target = WaitContribution;
+    fn deref(&self) -> &WaitContribution {
+        &self.measurement
+    }
+}
+impl ApplicationWait<'_, '_> {
+    /// Reconstruct this wait's intervals using the owning query.
+    pub fn path(&self) -> Vec<ContributionInterval> {
+        self.query.path(&self.measurement)
+    }
+}
+
+impl<'a> InterceptorContributions<'a> {
     pub(crate) fn new(
         index: &'a TraceIndex,
         threads: &'a ThreadIndex,
@@ -319,11 +313,14 @@ impl<'a> ComponentContributions<'a> {
     }
 
     /// Measure each actual application wait once, including wholly unattributed waits.
-    /// Results borrow no paths; reconstruct selected details with [`Self::path`].
-    pub fn waits(&self) -> impl Iterator<Item = WaitContribution> + '_ {
+    /// Results borrow no paths; reconstruct selected details with [`ApplicationWait::path`].
+    pub fn waits(&self) -> impl Iterator<Item = ApplicationWait<'_, 'a>> + '_ {
         (0..self.index.wakes.len())
             .filter_map(|wi| self.wait(wi))
-            .map(|wait| self.measure(wait, |_| {}))
+            .map(|wait| ApplicationWait {
+                query: self,
+                measurement: self.measure(wait, |_| {}),
+            })
     }
 
     fn measure(
@@ -349,7 +346,7 @@ impl<'a> ComponentContributions<'a> {
     /// Reconstruct one measurement's followed intervals in timestamp order.
     /// Gaps between intervals are unattributed time.
     /// Pass a measurement produced by this query; stacks remain in the trace index.
-    pub fn path(&self, wait: &WaitContribution) -> Vec<ContributionInterval> {
+    fn path(&self, wait: &WaitContribution) -> Vec<ContributionInterval> {
         let mut parts = Vec::new();
         self.walk(wait, |part| parts.push(part));
         parts.reverse();
@@ -485,7 +482,16 @@ impl<'a> ComponentContributions<'a> {
 
     /// Group and rank waits by summed component time. Overall totals and overlap-adjusted time
     /// cover every selected wait, including ungrouped results and groups beyond `limit`.
-    pub fn summary(&self, limit: usize) -> ContributionSummary {
+    pub fn summary(&self, limit: usize) -> ContributionSummary<'_, 'a> {
+        self.summarize(limit, true)
+    }
+
+    /// Measure totals and overlap-adjusted time without accumulating stack statistics.
+    pub fn totals(&self) -> ContributionSummary<'_, 'a> {
+        self.summarize(0, false)
+    }
+
+    fn summarize(&self, limit: usize, stacks: bool) -> ContributionSummary<'_, 'a> {
         // Borrow full stack slices for collision-safe grouping without stack copies.
         let mut groups = HashMap::<WaitKey<'_>, ContributionGroup>::new();
         let mut totals = ContributionTotals::default();
@@ -498,7 +504,9 @@ impl<'a> ComponentContributions<'a> {
             };
             let wait = self.measure(wait, |part| {
                 wall.insert(part.start_ns, part.end_ns);
-                locations.add(self.index, part);
+                if stacks {
+                    locations.add(self.index, part);
+                }
             });
             locations.end_wait();
             totals.add(&wait);
@@ -506,13 +514,19 @@ impl<'a> ComponentContributions<'a> {
                 ungrouped.add(&wait);
                 continue;
             };
+            if limit == 0 {
+                continue;
+            }
             let group = groups.entry(key).or_insert_with(|| ContributionGroup {
                 totals: ContributionTotals::default(),
-                representative: wait,
+                representative: ApplicationWait {
+                    query: self,
+                    measurement: wait,
+                },
             });
             group.totals.add(&wait);
             if wait.times.total_ns() > group.representative.times.total_ns() {
-                group.representative = wait;
+                group.representative.measurement = wait;
             }
         }
         let mut groups: Vec<_> = groups
@@ -528,8 +542,9 @@ impl<'a> ComponentContributions<'a> {
         });
         groups.truncate(limit);
         ContributionSummary {
+            query: self,
             totals,
-            wall_ns: wall.total,
+            overlap_adjusted_ns: wall.total,
             ungrouped,
             groups,
             locations: locations.finish(),
@@ -538,7 +553,7 @@ impl<'a> ComponentContributions<'a> {
 
     /// Accumulate component stacks for selected groups, in the supplied group order.
     /// Only matching waits are traversed; no complete paths or stack copies are stored.
-    pub fn group_locations(&self, groups: &[ContributionGroup]) -> Vec<ContributionLocations> {
+    fn group_locations(&self, groups: &[ContributionGroup<'_, '_>]) -> Vec<ContributionLocations> {
         let selected: HashMap<_, _> = groups
             .iter()
             .enumerate()
@@ -588,7 +603,6 @@ impl<'a> ComponentContributions<'a> {
 struct Locations<'a> {
     result: ContributionLocations,
     observed: HashSet<usize>,
-    observed_waits: HashSet<usize>,
     samples: HashMap<ProcessStack<'a>, ContributionSample>,
     waits: HashMap<ProcessStack<'a>, WaitLocation>,
     current_wait: HashMap<ProcessStack<'a>, u64>,
@@ -600,7 +614,6 @@ type ProcessStack<'a> = (i32, &'a [u64], &'a [u64]);
 #[derive(Default)]
 struct WaitLocation {
     site: ContributionSite,
-    durations: Vec<u64>,
     contributions: Vec<u64>,
 }
 
@@ -640,16 +653,7 @@ impl<'a> Locations<'a> {
                     ..Default::default()
                 });
                 location.site.time_ns += duration;
-                location.site.attributions += 1;
                 *self.current_wait.entry(key).or_default() += duration;
-                if self.observed_waits.insert(ri) {
-                    // A clipped contribution still refers to the same recorded wait.
-                    // Count its full duration once for the per-wait statistics.
-                    let wi = part.wake.expect("retained wait has an ending wake");
-                    let wait_ns = index.wakes[wi].timestamp_ns - run.end_ns;
-                    location.site.wait_ns += wait_ns;
-                    location.durations.push(wait_ns);
-                }
             }
             _ => {}
         }
@@ -669,27 +673,12 @@ impl<'a> Locations<'a> {
     fn finish(mut self) -> ContributionLocations {
         self.end_wait();
         for (_, mut location) in self.waits {
-            location.durations.sort_unstable();
-            let values = &location.durations;
-            let n = values.len();
-            let middle = n / 2;
+            let stats = crate::statistics::DurationStats::from_samples(&mut location.contributions);
             let site = &mut location.site;
-            site.waits = n;
-            site.median_ns = if n.is_multiple_of(2) {
-                values[middle - 1] + (values[middle] - values[middle - 1]) / 2
-            } else {
-                values[middle]
-            };
-            site.p95_ns = values[((n - 1) as f64 * 0.95).ceil() as usize];
-            site.worst_ns = values[n - 1];
-            location.contributions.sort_unstable();
-            let values = &location.contributions;
-            let n = values.len();
-            site.application_waits = n;
-            site.contribution_median_ns =
-                values[(n - 1) / 2] + (values[n / 2] - values[(n - 1) / 2]) / 2;
-            site.contribution_p95_ns = values[((n - 1) as f64 * 0.95).ceil() as usize];
-            site.contribution_worst_ns = values[n - 1];
+            site.application_waits = stats.count;
+            site.contribution_median_ns = stats.median_ns;
+            site.contribution_p95_ns = stats.p95_ns;
+            site.contribution_worst_ns = stats.max_ns;
             self.result.wait_sites.push(location.site);
         }
         self.result.cpu_sites = self.samples.into_values().collect();

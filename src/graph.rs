@@ -75,9 +75,9 @@ pub struct WakeSite {
     /// Process owning the recipient.
     pub wakee_process_id: i32,
     /// Raw leaf-first kernel frames; empty if unavailable.
-    pub kernel_stack: Vec<u64>,
+    pub kernel_stack: crate::stack::StackFrames,
     /// Raw leaf-first user frames; retained only for an identified waking thread.
-    pub user_stack: Vec<u64>,
+    pub user_stack: crate::stack::StackFrames,
     /// Capture timing of the user frames, if available.
     pub user_stack_timing: Option<StackTiming>,
 }
@@ -105,7 +105,6 @@ struct PathInfo {
     score_before_ns: u64,
     // Index in GraphBuilder::roots. Keeping it to 32 bits reduces per-state storage.
     root: u32,
-    ambiguous: bool,
     // Thread awaiting this branch's return. For A -> B -> C, C's caller is B,
     // while root still identifies A's request. Returning to B restores B's caller.
     caller: u64,
@@ -138,9 +137,9 @@ pub struct Node {
     /// Logical CPU for RUN states, otherwise `None`.
     pub cpu_id: Option<u32>,
     /// Raw leaf-first kernel frames associated with this state's switch-out.
-    pub kernel_stack: Vec<u64>,
+    pub kernel_stack: crate::stack::StackFrames,
     /// Raw leaf-first user frames associated with this state's switch-out.
-    pub user_stack: Vec<u64>,
+    pub user_stack: crate::stack::StackFrames,
     /// Capture timing of the user frames, if available.
     pub user_stack_timing: Option<StackTiming>,
     /// A user capture was expected, even if no frames arrived.
@@ -165,14 +164,12 @@ struct Candidate {
     // A PathInfo advanced through its node up to the current event.
     score_ns: u64,
     root: usize,
-    ambiguous: bool,
     caller: u64,
     linked: bool,
     predecessor: Predecessor,
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct PathEnd {
     score_ns: u64,
     root: usize,
@@ -209,7 +206,6 @@ struct ClientRoot {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 /// A linked call ending when a reply wakes its starting thread.
 /// Stored timestamps measure wall time; [`GraphBuilder::critical_path_ns`]
 /// measures the accumulated state time of the selected linked sequence.
@@ -224,8 +220,6 @@ pub struct RoundTrip {
     pub client_thread_id: u64,
     /// Process owning the starting thread.
     pub client_process_id: i32,
-    /// The saved history was marked ambiguous during reconstruction.
-    pub ambiguous: bool,
     /// The recorded wake history stays within the call's worker jobs.
     pub request_scoped: bool,
     /// Index of the starting wake in [`GraphBuilder::wake_sites`].
@@ -235,7 +229,6 @@ pub struct RoundTrip {
     terminal: Option<PathEnd>,
 }
 
-#[allow(dead_code)]
 impl RoundTrip {
     /// Elapsed nanoseconds from activation to reply wake, unlike the timestamp field.
     pub fn response_wake_ns(&self) -> u64 {
@@ -250,7 +243,6 @@ impl RoundTrip {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 /// Target activity without a confirmed reply, ending at its saved blocking boundary.
 pub struct FallbackBurst {
     /// Timestamp of the wake starting the activity.
@@ -261,14 +253,11 @@ pub struct FallbackBurst {
     pub client_thread_id: u64,
     /// Process owning that starting thread.
     pub client_process_id: i32,
-    /// The saved history was marked ambiguous during reconstruction.
-    pub ambiguous: bool,
     /// Index of the starting wake in [`GraphBuilder::wake_sites`].
     pub activation_wake_site: usize,
     terminal: Option<PathEnd>,
 }
 
-#[allow(dead_code)]
 impl FallbackBurst {
     /// Wall time between activation and the saved end boundary, in nanoseconds.
     pub fn elapsed_ns(&self) -> u64 {
@@ -376,6 +365,7 @@ pub struct GraphBuilder {
     workers: Arc<crate::workers::Workers>,
     // Worker discovery enables nested calls and worker-aware reply handling.
     track_calls: bool,
+    stacks: Arc<crate::stack::StackPool>,
     // Coverage notifications can refer to a thread after its RUN has closed.
     last_closed_run: HashMap<u64, usize>,
     total_cpu_work_ns: u64,
@@ -396,7 +386,6 @@ pub struct GraphBuilder {
     pub last_timestamp_ns: u64,
 }
 
-#[allow(dead_code)]
 impl GraphBuilder {
     /// Create a low-level event consumer using known thread-to-process identities.
     /// Feed ordered events, then call [`Self::finalize`]. Worker discovery is provided
@@ -450,6 +439,7 @@ impl GraphBuilder {
             recurring_waits: Arc::new(HashSet::new()),
             workers: Arc::new(crate::workers::Workers::default()),
             track_calls: false,
+            stacks: Arc::new(crate::stack::StackPool::default()),
             last_closed_run: HashMap::new(),
             total_cpu_work_ns: 0,
             target_cpu_work_ns: 0,
@@ -468,6 +458,11 @@ impl GraphBuilder {
     /// Obtain these from [`crate::trace_index::TraceIndex::recurring_waits`].
     pub fn with_recurring_waits(mut self, waits: Arc<HashSet<(u64, u64)>>) -> Self {
         self.recurring_waits = waits;
+        self
+    }
+
+    pub(crate) fn with_stacks(mut self, stacks: Arc<crate::stack::StackPool>) -> Self {
+        self.stacks = stacks;
         self
     }
 
@@ -515,7 +510,6 @@ impl GraphBuilder {
                     .score_before_ns
                     .saturating_add(until_ns.saturating_sub(node.start_ns)),
                 root: path.root as usize,
-                ambiguous: path.ambiguous,
                 caller: path.caller,
                 linked: path.linked,
                 predecessor: Predecessor {
@@ -544,8 +538,8 @@ impl GraphBuilder {
             start_ns,
             end_ns: None,
             cpu_id,
-            kernel_stack: Vec::new(),
-            user_stack: Vec::new(),
+            kernel_stack: Default::default(),
+            user_stack: Default::default(),
             user_stack_timing: None,
             user_stack_expected: false,
             run_end: None,
@@ -770,7 +764,6 @@ impl GraphBuilder {
         Some(PathInfo {
             score_before_ns: 0,
             root: u32::try_from(root).expect("too many calls in one graph"),
-            ambiguous: false,
             caller: client_thread_id,
             active: true,
             linked: true,
@@ -819,7 +812,6 @@ impl GraphBuilder {
         PathInfo {
             score_before_ns: candidate.score_ns,
             root: u32::try_from(candidate.root).expect("too many calls in one graph"),
-            ambiguous: candidate.ambiguous,
             caller: candidate.caller,
             active: true,
             linked: candidate.linked,
@@ -898,7 +890,6 @@ impl GraphBuilder {
             client_run_ns: resumed.then_some(at_ns),
             client_thread_id,
             client_process_id: root.client_process_id,
-            ambiguous: candidate.ambiguous,
             request_scoped: candidate.linked,
             activation_wake_site: root.activation_wake_site,
             completion_wake_site,
@@ -946,10 +937,6 @@ impl GraphBuilder {
                 end_ns: at_ns,
                 client_thread_id: state.client_thread_id,
                 client_process_id: state.client_process_id,
-                ambiguous: state
-                    .target_terminal
-                    .as_ref()
-                    .is_some_and(|terminal| terminal.ambiguous),
                 activation_wake_site: state.activation_wake_site,
                 terminal: state.target_terminal.as_ref().map(|candidate| PathEnd {
                     score_ns: candidate.score_ns,
@@ -1144,8 +1131,8 @@ impl GraphBuilder {
                 has_waker,
                 wakee_thread_id: wakee,
                 wakee_process_id: self.process_id_for_thread(wakee),
-                kernel_stack: Vec::new(),
-                user_stack: Vec::new(),
+                kernel_stack: Default::default(),
+                user_stack: Default::default(),
                 user_stack_timing: None,
             });
             site
@@ -1373,7 +1360,7 @@ impl GraphBuilder {
                 let linked = wake_candidates
                     .iter()
                     .any(|waker| waker.root == candidate.root);
-                linked || (self.is_target(wakee) && !candidate.ambiguous && !worker_activation)
+                linked || (self.is_target(wakee) && !worker_activation)
             });
         }
         let external_target_wake = has_waker
@@ -1520,23 +1507,23 @@ impl GraphBuilder {
         self.target_threads.len()
     }
 
-    /// Completed outer calls whose saved histories are not marked ambiguous.
+    /// Completed outer calls.
     pub fn confident_round_trips(&self) -> impl Iterator<Item = &RoundTrip> {
-        self.round_trips.iter().filter(|trip| !trip.ambiguous)
+        self.round_trips.iter()
     }
 
     /// Completed calls whose histories stay within recorded worker jobs and wake links.
-    /// Includes nested calls from outside the target; excludes ambiguous histories.
+    /// Includes nested calls from outside the target.
     pub fn completed_call_paths(&self) -> impl Iterator<Item = &RoundTrip> {
         self.round_trips
             .iter()
             .chain(&self.call_paths)
-            .filter(|trip| !trip.ambiguous && trip.request_scoped)
+            .filter(|trip| trip.request_scoped)
     }
 
-    /// Fallback bursts whose saved histories are not marked ambiguous.
+    /// Fallback bursts with saved endpoints.
     pub fn confident_fallback_bursts(&self) -> impl Iterator<Item = &FallbackBurst> {
-        self.fallback_bursts.iter().filter(|burst| !burst.ambiguous)
+        self.fallback_bursts.iter()
     }
 
     /// Outer requests with neither a completed reply nor a saved fallback end.
@@ -1565,17 +1552,12 @@ impl GraphBuilder {
             .count()
     }
 
-    /// Completed outer calls and fallback bursts marked ambiguous.
-    pub fn ambiguous_root_count(&self) -> usize {
-        self.round_trips
-            .iter()
-            .filter(|trip| trip.ambiguous)
-            .count()
-            + self
-                .fallback_bursts
-                .iter()
-                .filter(|burst| burst.ambiguous)
-                .count()
+    pub(crate) fn call(&self, index: usize) -> &RoundTrip {
+        if index < self.round_trips.len() {
+            &self.round_trips[index]
+        } else {
+            &self.call_paths[index - self.round_trips.len()]
+        }
     }
 
     /// Reconstruct this graph's saved sequence for `trip`, in forward order.
@@ -1780,11 +1762,14 @@ impl EventConsumer for GraphBuilder {
                     &mut self.wake_sites[site].user_stack
                 }
             };
-            *destination = if index + 1 == targets.len() {
-                std::mem::take(&mut frames)
-            } else {
-                frames.clone()
-            };
+            *destination = self.stacks.get(&frames).unwrap_or_else(|| {
+                let capture = if index + 1 == targets.len() {
+                    std::mem::take(&mut frames)
+                } else {
+                    frames.clone()
+                };
+                capture.into()
+            });
         }
     }
 
@@ -1835,19 +1820,6 @@ impl PathSegment {
     /// Nanoseconds contributed by this portion of the state.
     pub fn duration_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
-    }
-}
-
-/// Format nanoseconds as `ns`, `us`, `ms`, or `s`, with three fractional digits above `ns`.
-pub fn format_duration(ns: u64) -> String {
-    if ns >= 1_000_000_000 {
-        format!("{:.3} s", ns as f64 / 1_000_000_000.0)
-    } else if ns >= 1_000_000 {
-        format!("{:.3} ms", ns as f64 / 1_000_000.0)
-    } else if ns >= 1_000 {
-        format!("{:.3} us", ns as f64 / 1_000.0)
-    } else {
-        format!("{ns} ns")
     }
 }
 

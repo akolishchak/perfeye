@@ -4,7 +4,8 @@ use super::*;
 /// Durations and timestamps are nanoseconds. State times cover all occurrences;
 /// the route describes the occurrence at the 95th percentile of path time.
 pub struct LatencyFinding {
-    pub(crate) key: PathKey,
+    pub(crate) occurrences: Vec<usize>,
+    pub(crate) representative: usize,
     /// Activation timestamp of the p95 occurrence.
     pub start: u64,
     /// Reply-wake timestamp of the p95 occurrence.
@@ -14,7 +15,7 @@ pub struct LatencyFinding {
     /// Internal identity of its first recipient, which need not be a worker.
     pub worker: u64,
     /// Full ordered `(process_id, internal_thread_id)` route of that occurrence.
-    pub route: Vec<(i32, u64)>,
+    route: std::sync::OnceLock<Vec<(i32, u64)>>,
     /// Number of distinct recorded occurrences.
     pub count: usize,
     /// Summed CPU + READY + WAIT path time over those occurrences.
@@ -29,6 +30,43 @@ pub struct LatencyFinding {
     pub times: StateTimes,
 }
 
+impl LatencyFinding {
+    pub(crate) fn route(&self, graph: &GraphBuilder, links: &GraphLinks) -> &[(i32, u64)] {
+        self.route.get_or_init(|| {
+            let (_, _, boundaries) = finding_path(graph, links, self).unwrap();
+            boundary_thread_path(graph, &boundaries)
+        })
+    }
+}
+
+/// Completed groups for consumers that construct a graph directly.
+/// Evidence methods use the graph borrowed by this collection.
+pub struct CompletedCalls<'graph> {
+    graph: &'graph GraphBuilder,
+    links: GraphLinks,
+    findings: Vec<LatencyFinding>,
+}
+impl<'graph> CompletedCalls<'graph> {
+    /// Group and rank completed calls, retaining at most `limit` groups.
+    pub fn new(graph: &'graph GraphBuilder, limit: usize) -> Self {
+        let links = graph_links(graph);
+        let findings = collect_completed(graph, &links, limit).0;
+        Self {
+            graph,
+            links,
+            findings,
+        }
+    }
+    /// Read-only groups whose evidence belongs to this graph.
+    pub fn iter(&self) -> impl Iterator<Item = crate::CallGroup<'_>> {
+        self.findings.iter().map(|finding| crate::CallGroup {
+            graph: self.graph,
+            links: &self.links,
+            finding,
+        })
+    }
+}
+
 /// Rank one graph's completed call groups by summed path time.
 /// Each occurrence must spend at least 5% of its path time in the target or
 /// work invoked by the target. Work after returning to an outside caller is excluded
@@ -36,36 +74,59 @@ pub struct LatencyFinding {
 /// Calls missing a boundary stack are excluded from grouping. Nested calls can
 /// overlap, so totals across groups are not additive. Only the returned groups'
 /// p95 routes are reconstructed; other occurrences retain references to calls.
-pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<LatencyFinding> {
+#[cfg(test)]
+pub(crate) fn completed_latency_findings(
+    graph: &GraphBuilder,
+    limit: usize,
+) -> Vec<LatencyFinding> {
+    collect_completed(graph, &graph_links(graph), limit).0
+}
+
+pub(crate) fn collect_completed(
+    graph: &GraphBuilder,
+    links: &GraphLinks,
+    limit: usize,
+) -> (Vec<LatencyFinding>, usize) {
     if limit == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     struct Sample<'a> {
         trip: &'a crate::graph::RoundTrip,
+        index: usize,
         times: StateTimes,
     }
-    let links = graph_links(graph);
+    let mut incomplete = 0;
     let mut groups = HashMap::<PathKey, Vec<Sample<'_>>>::new();
-    for trip in graph.completed_call_paths() {
+    for (index, trip) in graph
+        .round_trips
+        .iter()
+        .chain(&graph.call_paths)
+        .enumerate()
+        .filter(|(_, trip)| trip.request_scoped)
+    {
         let path = graph.critical_path(trip);
-        if !material_target_path(graph, &links, &path, trip.activation_wake_site) {
+        if !material_target_path(graph, links, &path, trip.activation_wake_site) {
             continue;
         }
         let boundaries = path_boundaries(
             graph,
-            &links,
+            links,
             &path,
             trip.activation_wake_site,
             Some(trip.completion_wake_site),
         );
         let Some(key) = path_key(graph, trip.client_process_id, true, &boundaries) else {
+            incomplete += 1;
             continue;
         };
         let mut times = StateTimes::default();
         for segment in &path {
             times.add(graph.nodes[segment.node].kind, segment.duration_ns());
         }
-        groups.entry(key).or_default().push(Sample { trip, times });
+        groups
+            .entry(key)
+            .or_default()
+            .push(Sample { trip, index, times });
     }
     let mut groups: Vec<_> = groups
         .into_iter()
@@ -98,10 +159,10 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
             samples[0].trip.completion_wake_site,
         )
     });
-    groups
+    let findings = groups
         .into_iter()
         .take(limit)
-        .map(|(key, mut samples, times)| {
+        .map(|(_key, mut samples, times)| {
             samples.sort_by_key(|sample| {
                 (
                     sample.times.total_ns(),
@@ -113,38 +174,32 @@ pub fn completed_latency_findings(graph: &GraphBuilder, limit: usize) -> Vec<Lat
             });
             let sample = &samples[((samples.len() - 1) * 95).div_ceil(100)];
             let trip = sample.trip;
-            let path = graph.critical_path(trip);
-            let boundaries = path_boundaries(
-                graph,
-                &links,
-                &path,
-                trip.activation_wake_site,
-                Some(trip.completion_wake_site),
-            );
-            let middle = samples.len() / 2;
-            let high = samples[middle].times.total_ns();
-            let median = if samples.len().is_multiple_of(2) {
-                let low = samples[middle - 1].times.total_ns();
-                low + (high - low) / 2
-            } else {
-                high
-            };
+            let durations: Vec<_> = samples.iter().map(|s| s.times.total_ns()).collect();
+            let stats = crate::statistics::DurationStats::from_sorted(&durations);
             LatencyFinding {
-                key,
+                representative: sample.index,
+                occurrences: {
+                    let mut members: Vec<_> = samples.iter().map(|sample| sample.index).collect();
+                    members.sort_by_key(|&i| {
+                        (std::cmp::Reverse(graph.critical_path_ns(graph.call(i))), i)
+                    });
+                    members
+                },
                 start: trip.start_ns,
                 end: trip.response_wake_ns,
                 caller: trip.client_thread_id,
                 worker: graph.wake_sites[trip.activation_wake_site].wakee_thread_id,
-                route: boundary_thread_path(graph, &boundaries),
+                route: std::sync::OnceLock::new(),
                 count: samples.len(),
                 total: times.total_ns(),
                 p95: sample.times.total_ns(),
-                median,
+                median: stats.median_ns,
                 worst: samples.last().unwrap().times.total_ns(),
                 times,
             }
         })
-        .collect()
+        .collect();
+    (findings, incomplete)
 }
 
 #[cfg(test)]
@@ -251,6 +306,22 @@ mod tests {
     }
 
     #[test]
+    fn representative_routes_are_built_only_on_request() {
+        let mut graph = graph();
+        append_call(&mut graph, 0, 20, 0x101, 0);
+        append_call(&mut graph, 100, 20, 0x102, 5);
+        let calls = CompletedCalls::new(&graph, 3);
+        assert_eq!(calls.findings.len(), 2);
+        assert!(calls.findings.iter().all(|f| f.route.get().is_none()));
+        let first = calls.iter().next().unwrap();
+        let route = first.route();
+        assert!(!route.is_empty());
+        assert!(std::ptr::eq(route.as_ptr(), first.route().as_ptr()));
+        assert!(calls.findings[1].route.get().is_none());
+        assert_eq!(first.details().patterns[0].count, first.statistics().count);
+    }
+
+    #[test]
     fn state_totals_cover_all_occurrences_and_route_uses_p95() {
         let mut graph = graph();
         append_call(&mut graph, 0, 20, 0x101, 0);
@@ -261,7 +332,11 @@ mod tests {
             (2, 40, 20, 30)
         );
         assert_eq!(finding.caller, 21);
-        assert!(finding.route.contains(&(2, 21)));
+        assert!(
+            finding
+                .route(&graph, &graph_links(&graph))
+                .contains(&(2, 21))
+        );
         assert_eq!(finding.times.run_ns, 36);
         assert_eq!(finding.times.ready_ns, 4);
         assert_eq!(finding.times.wait_ns, 0);
@@ -384,7 +459,7 @@ mod tests {
             );
             for site in &mut graph.wake_sites {
                 if site.thread_id == 10 {
-                    site.user_stack = vec![0x300, 0x301, 0x302];
+                    site.user_stack = vec![0x300, 0x301, 0x302].into();
                 }
             }
             if delegated_job {
@@ -394,7 +469,7 @@ mod tests {
                     .iter_mut()
                     .find(|site| site.thread_id == 10 && site.wakee_thread_id == 21)
                     .unwrap()
-                    .user_stack = vec![0x400, 0x401, 0x402];
+                    .user_stack = vec![0x400, 0x401, 0x402].into();
             }
             // A reply recipient can also be classified as a worker elsewhere.
             graph = graph.with_workers(std::sync::Arc::new(crate::workers::Workers {

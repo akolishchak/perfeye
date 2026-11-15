@@ -411,19 +411,21 @@ output. Saved lab reports are always plain.
 Open a trace, analyze a PID from it, and obtain latency and CPU findings:
 
 ```rust,no_run
-use perfeye::{
-    Trace,
-    findings::{latency_findings, cpu_findings},
-};
+use perfeye::{Trace, Error};
 use std::path::Path;
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Error> {
     let trace = Trace::open(Path::new("trace.etl"), 0)?;
-    let target = trace.analyze_target(1234)?;
-    let latency = latency_findings(&target.graph);
-    let cpu = cpu_findings(&target.graph);
+    let cpu = trace.cpu_usage(&[1234], 3);
+    println!("Target CPU: {} ns", cpu.total_ns());
 
-    println!("Target CPU: {} ns; groups: {}", cpu.total_ns, latency.patterns.len());
+    let analysis = trace.analyze_target(1234)?;
+    for group in analysis.completed_calls(3) {
+        let stats = group.statistics();
+        println!("{} calls: total {} ns, p95 {} ns",
+            stats.count, stats.total_ns, stats.p95_ns);
+        let path = group.path();
+    }
     Ok(())
 }
 ```
@@ -435,25 +437,25 @@ intervals, wakes, and captured stacks. Access it through `trace.index()`;
 reuse the opened `Trace` to analyze additional processes.
 
 Use `trace.analyze_targets(&[1234, 5678])` to analyze several processes together.
-`analysis.summary.processes` lists the selected processes and their CPU totals.
-`findings::completed_latency_findings(&analysis.graph, 3)` returns the leading
-completed call groups; summary and detail evidence use that same graph.
+`analysis.processes()` lists the selected processes and their CPU totals.
+`analysis.completed_calls(3)` returns leading completed groups. A group provides
+statistics, its representative path, and detailed measurements from the same calls.
 
-For interceptor measurements, use
-`trace.component_contributions(&[application_pid], &[component_pid], &[])?`.
+For interceptor measurements, pass application PIDs, interceptor PIDs and optional
+dedicated threads through `InterceptorSelection` to `trace.interceptor_contributions(...)`.
 The query's `waits()` iterator provides individual measurements; `summary(3)`
 returns ranked groups, interceptor stack locations, and summed and overlap-adjusted
-time. `group_locations(&summary.groups)` provides stack locations for the selected
+time. `summary.group_locations()` provides stack locations for the selected
 groups. Matching full stacks are combined across threads within each process.
-`path(&wait)` reconstructs the selected wait's dependency intervals. These queries use
+`wait.path()` reconstructs that wait's dependency intervals. These queries use
 `TraceIndex` directly and do not require a target graph.
 
 Durations use nanoseconds. Internal thread IDs distinguish reused TIDs;
 `TraceIndex::native_thread_id` returns the OS TID for display.
 
 To find which threads ran while a thread waited for a CPU, build a
-`SchedulingIndex` from `trace.index()`. Symbol lookup is also optional: it turns
-selected stack addresses into module and function names.
+`SchedulingIndex` from `trace.index()`. `trace.prepared_trace().resolve(...)` explicitly resolves selected addresses to
+structured module, function, source and resolution information.
 
 [How perfeye works](CORE.md) explains call boundaries and path construction.
 Run `cargo doc --no-deps --open` for API documentation and examples, including

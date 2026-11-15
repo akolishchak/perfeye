@@ -94,7 +94,7 @@ fn path_identity_includes_source_process() {
         kind: BoundaryKind::Activation,
         process_id: 20,
         peer_process_id: 1,
-        stack: 7,
+        stack: (true, vec![7].into()),
     };
     let left = PathKey {
         source_process_id: 20,
@@ -132,8 +132,8 @@ fn wake_identity_uses_code_stack_instead_of_worker_thread() {
             has_waker: true,
             wakee_thread_id: 20,
             wakee_process_id: 2,
-            kernel_stack: Vec::new(),
-            user_stack: vec![1, 2, 3],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![1, 2, 3].into(),
             user_stack_timing: None,
         },
         WakeSite {
@@ -142,8 +142,8 @@ fn wake_identity_uses_code_stack_instead_of_worker_thread() {
             has_waker: true,
             wakee_thread_id: 20,
             wakee_process_id: 2,
-            kernel_stack: Vec::new(),
-            user_stack: vec![1, 2, 3],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![1, 2, 3].into(),
             user_stack_timing: None,
         },
     ];
@@ -174,7 +174,7 @@ fn wake_identity_uses_code_stack_instead_of_worker_thread() {
     );
 
     graph.wake_sites[1].user_stack.clear();
-    graph.wake_sites[1].kernel_stack = vec![1, 2, 3];
+    graph.wake_sites[1].kernel_stack = vec![1, 2, 3].into();
     assert_ne!(
         boundary_signature(&graph, first),
         boundary_signature(&graph, second),
@@ -200,8 +200,8 @@ fn thread_path_comes_from_observed_wake_transitions() {
             has_waker: true,
             wakee_thread_id: 10,
             wakee_process_id: 1,
-            kernel_stack: Vec::new(),
-            user_stack: vec![1],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![1].into(),
             user_stack_timing: None,
         },
         WakeSite {
@@ -209,8 +209,8 @@ fn thread_path_comes_from_observed_wake_transitions() {
             process_id: 1,
             wakee_thread_id: 20,
             wakee_process_id: 2,
-            kernel_stack: Vec::new(),
-            user_stack: vec![2],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![2].into(),
             has_waker: true,
             user_stack_timing: None,
         },
@@ -220,8 +220,8 @@ fn thread_path_comes_from_observed_wake_transitions() {
             has_waker: true,
             wakee_thread_id: 10,
             wakee_process_id: 1,
-            kernel_stack: Vec::new(),
-            user_stack: vec![3],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![3].into(),
             user_stack_timing: None,
         },
         WakeSite {
@@ -230,8 +230,8 @@ fn thread_path_comes_from_observed_wake_transitions() {
             wakee_thread_id: 30,
             has_waker: true,
             wakee_process_id: 3,
-            kernel_stack: Vec::new(),
-            user_stack: vec![4],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![4].into(),
             user_stack_timing: None,
         },
     ];
@@ -310,7 +310,7 @@ fn involuntary_preemption_does_not_fragment_path_grouping() {
     graph.event(wake(40, 10, 20)).unwrap();
 
     for site in &mut graph.wake_sites {
-        site.user_stack = vec![0xaaaa, 0xbbbb];
+        site.user_stack = vec![0xaaaa, 0xbbbb].into();
     }
     let patterns = patterns_from_paths(
         &graph,
@@ -380,16 +380,16 @@ fn different_blocking_stacks_form_different_path_groups() {
         .iter()
         .position(|node| node.thread_id == 11 && node.kind == StateKind::Run)
         .unwrap();
-    graph.nodes[run_10].user_stack = vec![1, 2, 3, 4];
-    graph.nodes[run_11].user_stack = vec![5, 6, 7, 8];
+    graph.nodes[run_10].user_stack = vec![1, 2, 3, 4].into();
+    graph.nodes[run_11].user_stack = vec![5, 6, 7, 8].into();
     graph.wake_sites.push(WakeSite {
         thread_id: 30,
         process_id: 3,
         has_waker: true,
         wakee_thread_id: 10,
         wakee_process_id: 1,
-        kernel_stack: Vec::new(),
-        user_stack: vec![9, 10],
+        kernel_stack: Vec::new().into(),
+        user_stack: vec![9, 10].into(),
         user_stack_timing: None,
     });
 
@@ -458,19 +458,70 @@ fn stack_identity_includes_deeper_callers() {
 }
 
 #[test]
-fn cpu_code_site_requires_repeated_observation() {
-    let mut thread = CpuThreadWork::default();
-    thread.raw_sites.insert(
-        1,
-        CpuSample {
-            observations: 1,
-            node: 1,
+fn cpu_code_sites_keep_repetition_and_single_capture_choices() {
+    let mut index = TraceIndex::default();
+    index.threads.insert(
+        10,
+        ThreadInfo {
+            process_id: 1,
+            process_name: "test".into(),
         },
     );
-    assert!(strongest_repeated_site(&thread).is_none());
+    for (start, end, frames) in [(0, 10, vec![1]), (10, 30, vec![2]), (30, 31, vec![1])] {
+        index.run_slices.push(RunSlice {
+            thread_id: 10,
+            cpu_id: 0,
+            start_ns: start,
+            end_ns: end,
+            preempted: true,
+            blocked: false,
+            kernel_stack: Default::default(),
+            user_stack: frames.into(),
+            user_stack_timing: None,
+        });
+    }
+    let rows = thread_cpu_usage(&index, &[1], 1);
+    assert_eq!(rows[0].site_samples, 2);
+    assert_eq!(rows[0].sample_slice, Some(0));
+    assert_eq!(rows[0].longest_sample_slice, Some(1));
+}
 
-    thread.raw_sites.get_mut(&1).unwrap().observations = 2;
-    assert_eq!(strongest_repeated_site(&thread).unwrap().observations, 2);
+#[test]
+fn cpu_window_excludes_crossing_runs_and_their_stack_samples() {
+    let mut index = TraceIndex::default();
+    index.threads.insert(
+        10,
+        ThreadInfo {
+            process_id: 1,
+            process_name: "test".into(),
+        },
+    );
+    for (start_ns, end_ns, frame) in [(0, 10, 1), (10, 30, 2), (30, 40, 2)] {
+        index.run_slices.push(RunSlice {
+            thread_id: 10,
+            cpu_id: 0,
+            start_ns,
+            end_ns,
+            preempted: true,
+            blocked: false,
+            kernel_stack: Default::default(),
+            user_stack: vec![frame].into(),
+            user_stack_timing: None,
+        });
+    }
+    let threads = crate::thread_index::ThreadIndex::new(&index);
+    for end in [10, 20] {
+        let rows = thread_cpu_usage_with_index(&index, &threads, &[1], 1, end);
+        assert_eq!(rows[0].cpu, 10);
+        assert_eq!(rows[0].preemptions, 1);
+        assert_eq!(rows[0].site_samples, 1);
+        assert_eq!(rows[0].sample_slice, Some(0));
+        assert_eq!(rows[0].longest_sample_slice, Some(0));
+    }
+    let full = thread_cpu_usage(&index, &[1], 1);
+    assert_eq!(full[0].cpu, 40);
+    assert_eq!(full[0].site_samples, 2);
+    assert_eq!(full[0].sample_slice, Some(1));
 }
 
 #[test]
@@ -490,8 +541,8 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         end_ns: 150,
         preempted: true,
         blocked: false,
-        kernel_stack: Vec::new(),
-        user_stack: vec![0xaaaa, 0xbbbb],
+        kernel_stack: Vec::new().into(),
+        user_stack: vec![0xaaaa, 0xbbbb].into(),
         user_stack_timing: None,
     });
     trace_index.run_slices.push(RunSlice {
@@ -501,8 +552,8 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         end_ns: 170,
         preempted: true,
         blocked: false,
-        kernel_stack: Vec::new(),
-        user_stack: vec![0xcccc, 0xdddd],
+        kernel_stack: Vec::new().into(),
+        user_stack: vec![0xcccc, 0xdddd].into(),
         user_stack_timing: None,
     });
     let inputs = [ReadyInput {
@@ -520,7 +571,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
         start_ns: 130,
         end_ns: 160,
     });
-    let analysis = SchedulingIndex::new(&trace_index).analyze(&trace_index, &inputs);
+    let analysis = SchedulingIndex::new(&trace_index).analyze(&inputs);
     let pressure = &analysis.threads[&20];
     assert_eq!(pressure.process_id, 2);
     assert_eq!(pressure.direct_ns, 50);
@@ -546,7 +597,7 @@ fn ready_diagnosis_finds_the_direct_preemptor_and_cpu_competition() {
             ..Contributor::default()
         },
     );
-    SchedulingIndex::new(&trace_index).analyze_segment(&trace_index, &mut segment);
+    SchedulingIndex::new(&trace_index).analyze_segment(&mut segment);
     let evidence = segment.ready.as_ref().unwrap();
     assert_eq!(evidence.saturated_ready_ns, analysis.saturated_ready_ns);
     assert_eq!(evidence.threads[&20].direct_ns, pressure.direct_ns);
@@ -578,8 +629,8 @@ fn cpu_trace_index_findings_keep_single_raw_samples_and_burst_triggers() {
             end_ns: end,
             preempted,
             blocked: !preempted,
-            kernel_stack: Vec::new(),
-            user_stack: vec![100, 200, 300],
+            kernel_stack: Vec::new().into(),
+            user_stack: vec![100, 200, 300].into(),
             user_stack_timing: None,
         });
     }

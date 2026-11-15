@@ -1,5 +1,5 @@
 use super::*;
-use crate::reader::PreparedTrace;
+use perfeye::{Analysis, Trace};
 
 #[derive(Clone)]
 struct Site {
@@ -40,15 +40,15 @@ struct CpuRow {
 }
 
 pub fn print_overview(
-    trace: &PreparedTrace,
-    trace_index: &TraceIndex,
-    graph: &GraphBuilder,
-    repeated: &[Finding],
+    trace: &Trace,
+    analysis: &Analysis<'_>,
+    repeated: &[perfeye::CallGroup<'_>],
     cpu_pids: &[i32],
     cpu_thread_limit: usize,
 ) {
-    let mut latency = latency_rows(trace_index, graph, repeated);
-    let mut cpu = cpu_rows(trace_index, cpu_pids, cpu_thread_limit.min(2));
+    let trace_index = trace.index();
+    let mut latency = latency_rows(trace_index, analysis, repeated);
+    let mut cpu = cpu_rows(trace, cpu_pids, cpu_thread_limit.min(2));
     let mut requests = Vec::new();
     for site in latency
         .iter()
@@ -71,7 +71,8 @@ pub fn print_overview(
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(*request));
     let symbols = trace
-        .symbolicate_with(&requests, &mut |message| {
+        .prepared_trace()
+        .resolve_with(&requests, &mut |message| {
             eprintln!("perfeye: {message}");
         })
         .unwrap_or_else(|error| {
@@ -237,17 +238,15 @@ pub fn print_overview(
 
 fn latency_rows(
     trace_index: &TraceIndex,
-    graph: &GraphBuilder,
-    findings: &[Finding],
+    analysis: &Analysis<'_>,
+    findings: &[perfeye::CallGroup<'_>],
 ) -> Vec<LatencyRow> {
     let mut rows = Vec::new();
-    let links = graph_links(graph);
-    let mut scheduling = None;
+    let graph = analysis.graph();
+    let links = analysis.links();
     for finding in findings {
         let boundary_links = &links;
-        let Some((trip, path, _)) = finding_path(graph, boundary_links, finding) else {
-            continue;
-        };
+        let (trip, path, _) = finding.recorded_path();
         let activation = &graph.wake_sites[trip.activation_wake_site];
         let mut times = StateTimes::default();
         let mut by_process: HashMap<(StateKind, i32), u64> = HashMap::new();
@@ -320,18 +319,15 @@ fn latency_rows(
                                 && run.run_end == Some(RunEnd::Preempted)
                         })?
                         .cpu_id?;
-                    let index = scheduling.get_or_insert_with(|| SchedulingIndex::new(trace_index));
-                    let analysis = index.analyze(
-                        trace_index,
-                        &[ReadyInput {
-                            thread_id: node.thread_id,
-                            interval: ReadyInterval {
-                                start_ns: segment.start_ns,
-                                end_ns: segment.end_ns,
-                                preempted_on_cpu: Some(cpu),
-                            },
-                        }],
-                    );
+                    let index = analysis.scheduling();
+                    let analysis = index.analyze(&[ReadyInput {
+                        thread_id: node.thread_id,
+                        interval: ReadyInterval {
+                            start_ns: segment.start_ns,
+                            end_ns: segment.end_ns,
+                            preempted_on_cpu: Some(cpu),
+                        },
+                    }]);
                     let competitor = analysis
                         .threads
                         .values()
@@ -348,7 +344,7 @@ fn latency_rows(
             }
         });
         rows.push(LatencyRow {
-            path: route_parts(trace_index, &finding.route),
+            path: route_parts(trace_index, finding.route()),
             count: finding.count,
             total: finding.total,
             median: finding.median,
@@ -363,11 +359,11 @@ fn latency_rows(
                 pid: activation.process_id,
                 tid: activation.thread_id,
                 kernel: if activation.user_stack.is_empty() {
-                    activation.kernel_stack.clone()
+                    activation.kernel_stack.to_vec()
                 } else {
                     Vec::new()
                 },
-                user: activation.user_stack.clone(),
+                user: activation.user_stack.to_vec(),
             },
         });
     }
@@ -378,15 +374,17 @@ fn site_from_node(node: &crate::graph::Node) -> Site {
     Site {
         pid: node.process_id,
         tid: node.thread_id,
-        kernel: node.kernel_stack.clone(),
-        user: node.user_stack.clone(),
+        kernel: node.kernel_stack.to_vec(),
+        user: node.user_stack.to_vec(),
     }
 }
 
-fn cpu_rows(trace_index: &TraceIndex, pids: &[i32], limit: usize) -> Vec<CpuRow> {
-    let processes = trace_index.process_summaries();
-    thread_cpu_usage(trace_index, pids, limit)
-        .into_iter()
+fn cpu_rows(trace: &Trace, pids: &[i32], limit: usize) -> Vec<CpuRow> {
+    let trace_index = trace.index();
+    let processes = trace.processes();
+    let usage = trace.cpu_usage(pids, limit);
+    usage
+        .threads()
         .map(|usage| {
             let process = processes
                 .iter()
@@ -401,8 +399,8 @@ fn cpu_rows(trace_index: &TraceIndex, pids: &[i32], limit: usize) -> Vec<CpuRow>
                     Site {
                         pid: usage.process_id,
                         tid,
-                        kernel: slice.kernel_stack.clone(),
-                        user: slice.user_stack.clone(),
+                        kernel: slice.kernel_stack.to_vec(),
+                        user: slice.user_stack.to_vec(),
                     }
                 });
             let trigger = usage
@@ -561,7 +559,7 @@ fn latency_cell(row: &LatencyRow) -> String {
 
 fn location(
     site: &Site,
-    resolved: &HashMap<SymbolRequest, Option<String>>,
+    resolved: &HashMap<SymbolRequest, Option<Symbol>>,
     trace_index: &TraceIndex,
 ) -> Option<String> {
     let lookup = |frames: &[u64], kernel: bool| -> Vec<String> {
@@ -575,9 +573,8 @@ fn location(
                         process_id: site.pid,
                         address,
                     })?
-                    .as_deref()?;
-                (!symbol.is_empty()
-                    && !symbol.contains("<unresolved>")
+                    .as_ref()?;
+                (!matches!(symbol.matched, SymbolMatch::Capture | SymbolMatch::Module)
                     && (!kernel || display_kernel_symbol(symbol)))
                 .then(|| compact_function(symbol))
             })
@@ -620,8 +617,11 @@ fn location(
                 process_id: site.pid,
                 address,
             })
-            .and_then(|symbol| symbol.as_deref())
-            .filter(|symbol| symbol.contains("+0x") && !symbol.starts_with("0x"))
+            .and_then(|symbol| symbol.as_ref())
+            .filter(|symbol| {
+                symbol.displacement.is_some()
+                    && !symbol.module.as_deref().unwrap_or("").starts_with("0x")
+            })
     }) {
         return Some(clip(&compact_function(symbol), 65));
     }
