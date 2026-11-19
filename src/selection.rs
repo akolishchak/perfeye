@@ -24,7 +24,6 @@ pub struct SelectionResult<'a> {
     pub cpu_pids: Vec<i32>,
     pub automatic: bool,
     pub candidate_count: usize,
-    pub eligible_count: usize,
     pub observed_count: usize,
 }
 
@@ -39,7 +38,7 @@ pub fn analyze<'a>(
     options: &SelectionOptions,
 ) -> Result<SelectionResult<'a>, String> {
     let processes = trace.processes();
-    let (targets, automatic) = select_processes(options, processes, trace.eligible_processes())?;
+    let (targets, automatic) = select_processes(options, processes, || trace.eligible_processes())?;
     let pids: Vec<_> = targets.iter().map(|process| process.process_id).collect();
     let analysis = trace.analyze_targets(&pids)?;
     let cpu_pids = targets
@@ -54,10 +53,6 @@ pub fn analyze<'a>(
         cpu_pids,
         automatic,
         candidate_count: targets.len(),
-        eligible_count: processes
-            .iter()
-            .filter(|process| trace.eligible_processes().contains(&process.process_id))
-            .count(),
         observed_count: processes
             .iter()
             .filter(|process| process.process_id > 0)
@@ -65,10 +60,10 @@ pub fn analyze<'a>(
     })
 }
 
-pub(crate) fn select_processes<'a>(
+pub(crate) fn select_processes<'a, 'b>(
     options: &SelectionOptions,
     summaries: &'a [ProcessSummary],
-    eligible: &HashSet<i32>,
+    eligible: impl FnOnce() -> &'b HashSet<i32>,
 ) -> Result<(Vec<&'a ProcessSummary>, bool), String> {
     let explicit = !options.pids.is_empty() || !options.processes.is_empty();
     let mut selected = HashSet::new();
@@ -103,7 +98,7 @@ pub(crate) fn select_processes<'a>(
         selected.extend(matches.into_iter().map(|process| process.process_id));
     }
     if !explicit {
-        selected.extend(eligible);
+        selected.extend(eligible());
         selected.extend(
             summaries
                 .iter()
@@ -149,8 +144,10 @@ mod tests {
             processes: vec!["MSEDGE.EXE".into()],
             targets: 1,
         };
-        let (selected, automatic) =
-            select_processes(&options, &summaries, &HashSet::new()).unwrap();
+        let (selected, automatic) = select_processes(&options, &summaries, || {
+            panic!("explicit selection needs no eligibility pass")
+        })
+        .unwrap();
         assert!(!automatic);
         assert_eq!(
             selected
@@ -168,8 +165,8 @@ mod tests {
             targets: 1,
             ..SelectionOptions::default()
         };
-        let (selected, automatic) =
-            select_processes(&options, &summaries, &HashSet::from([20])).unwrap();
+        let eligible = HashSet::from([20]);
+        let (selected, automatic) = select_processes(&options, &summaries, || &eligible).unwrap();
         assert!(automatic);
         assert_eq!(
             selected

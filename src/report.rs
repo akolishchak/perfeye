@@ -47,8 +47,17 @@ pub struct PreparedReport {
     selected_patterns: Vec<usize>,
     evidence: Vec<LatencySegment>,
     cpu: CpuReport,
-    latency_only: bool,
+    p95_route: Option<Vec<(i32, u64)>>,
     cpu_process: Option<i32>,
+}
+
+impl PreparedReport {
+    fn route<'a>(&self, group: &'a LatencyGroup) -> Option<&'a ThreadRoute> {
+        match &self.p95_route {
+            Some(key) => group.routes.get(key),
+            None => group.representative_route(),
+        }
+    }
 }
 
 pub fn print_trace_coverage(index: &TraceIndex) {
@@ -104,7 +113,7 @@ pub fn print_analysis(
     cpu_first: bool,
 ) {
     println!();
-    let heading = if prepared.latency_only {
+    let heading = if prepared.p95_route.is_some() {
         "LATENCY".to_owned()
     } else if let Some(pid) = prepared.cpu_process {
         format!("{} (pid {pid})", graph.process_name(pid))
@@ -121,7 +130,7 @@ pub fn print_analysis(
         color("PERFEYE", BOLD),
         format_duration(trace_index.duration_ns())
     );
-    if !prepared.latency_only {
+    if prepared.p95_route.is_none() {
         let (expected_user, user_stacks, kernel_only_stacks) = graph
             .complete_nodes(StateKind::Run)
             .filter(|node| graph.is_target_node(node))
@@ -167,7 +176,7 @@ pub fn print_analysis(
         print_target_cpu_usage(trace_index, graph, &prepared.cpu, symbol_requests, symbols);
     } else {
         print_latency_diagnoses(trace_index, graph, prepared, symbol_requests, symbols);
-        if !prepared.latency_only {
+        if prepared.p95_route.is_none() {
             print_target_cpu_usage(trace_index, graph, &prepared.cpu, symbol_requests, symbols);
         }
     }

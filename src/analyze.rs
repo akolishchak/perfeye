@@ -1,12 +1,10 @@
 //! Reusable trace data, CPU queries, call analysis and interceptor measurement.
 
 use crate::Error;
-use crate::event::{
-    Event, EventConsumer, EventKind, StackKind, StackStatus, StackTiming, WakeReason,
-};
+use crate::event::WakeReason;
 use crate::graph::GraphBuilder;
 use crate::reader::{self, PreparedTrace};
-use crate::trace_index::{ProcessSummary, StackTarget, TraceIndex};
+use crate::trace_index::{ProcessSummary, TraceIndex};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -16,7 +14,7 @@ pub struct Trace {
     prepared: PreparedTrace,
     trace_index: TraceIndex,
     processes: Vec<ProcessSummary>,
-    eligible: HashSet<i32>,
+    eligible: OnceLock<HashSet<i32>>,
     recurring_waits: OnceLock<Arc<HashSet<(u64, u64)>>>,
     workers: OnceLock<Arc<crate::workers::Workers>>,
     thread_index: OnceLock<crate::thread_index::ThreadIndex>,
@@ -174,11 +172,12 @@ impl<'trace> Analysis<'trace> {
     }
     /// Measured CPU for the selected processes up to the graph's stopping point.
     /// The graph stops when all selected processes exit, or at trace end.
-    /// Only execution intervals with a recorded switch-out by that point count.
+    /// Counts intervals whose switch-in and switch-out are both in the analysis window.
     pub fn cpu_usage(&self, max_threads: usize) -> CpuUsage<'_> {
         let pids: Vec<_> = self.processes.iter().map(|p| p.process_id).collect();
         let index = self.trace.index();
-        if self.graph.last_timestamp_ns >= index.last_timestamp_ns {
+        if index.clipped_runs.is_empty() && self.graph.last_timestamp_ns >= index.last_timestamp_ns
+        {
             return self.trace.cpu_usage(&pids, max_threads);
         }
         let rows = self.cpu.get_or_init(|| {
@@ -191,7 +190,7 @@ impl<'trace> Analysis<'trace> {
                 threads,
                 &pids,
                 usize::MAX,
-                self.graph.last_timestamp_ns,
+                Some(self.graph.last_timestamp_ns),
             )
         });
         CpuUsage::select(index, rows, &pids, max_threads)
@@ -225,7 +224,7 @@ impl CallGroup<'_> {
         Vec<crate::graph::PathSegment>,
         Vec<crate::findings::BoundaryEvidence>,
     ) {
-        crate::findings::finding_path(self.graph, self.links, self.finding).unwrap()
+        crate::findings::finding_path(self.graph, self.links, self.finding)
     }
     /// Timed states of the p95 occurrence, reconstructed on demand.
     pub fn path(&self) -> impl Iterator<Item = PathStep<'_>> {
@@ -255,7 +254,9 @@ impl CallGroup<'_> {
             })
     }
     /// Aggregate evidence from this group's occurrences, without regrouping the graph.
-    pub fn details(&self) -> crate::findings::LatencyFindings {
+    /// Every observed route retains its count. The entry for [`Self::route`] uses
+    /// the p95 occurrence's wake, block and visit evidence.
+    pub fn details(&self) -> crate::findings::LatencyGroup {
         crate::findings::detail_with_links(self.graph, self.links, self.finding, true)
     }
 }
@@ -273,28 +274,26 @@ impl Trace {
         }
         // Build metadata and match stack captures across the full trace first.
         // Clipping earlier could lose context needed by events inside the window.
-        let mut discovery = Discovery::new(from_ns);
-        let prepared = reader::prepare_trace(path, &mut discovery)?;
+        let mut trace_index = TraceIndex::default();
+        let prepared = reader::prepare_trace(path, &mut trace_index)?;
         let start_ns = if from_ns == 0 {
             0
         } else {
-            if from_ns >= discovery.trace_index.duration_ns() {
+            if from_ns >= trace_index.duration_ns() {
                 return Err(Error::InvalidSelection(
                     "analysis offset is at or beyond the end of this trace".into(),
                 ));
             }
-            let start = discovery.trace_index.first_timestamp_ns.unwrap() + from_ns;
-            discovery.trace_index.retain_from(start);
+            let start = trace_index.first_timestamp_ns.unwrap() + from_ns;
+            trace_index.retain_from(start);
             start
         };
-        let eligible = discovery.eligible_processes();
-        let trace_index = discovery.trace_index;
         let processes = trace_index.process_summaries();
         Ok(Self {
             prepared,
             trace_index,
             processes,
-            eligible,
+            eligible: OnceLock::new(),
             recurring_waits: OnceLock::new(),
             workers: OnceLock::new(),
             thread_index: OnceLock::new(),
@@ -318,10 +317,11 @@ impl Trace {
         &self.processes
     }
 
-    /// Processes observed receiving a cross-process wake and subsequently
-    /// running with user-stack evidence. This is evidence, not a ranking.
+    /// Processes with user-stack evidence and a thread observed running after a
+    /// cross-process wake. Calculated on the first request.
     pub fn eligible_processes(&self) -> &HashSet<i32> {
-        &self.eligible
+        self.eligible
+            .get_or_init(|| eligible_processes(&self.trace_index))
     }
 
     /// Measure CPU usage directly from recorded execution intervals.
@@ -340,7 +340,7 @@ impl Trace {
                     .map(|p| p.process_id)
                     .collect::<Vec<_>>(),
                 usize::MAX,
-                u64::MAX,
+                None,
             )
         });
         CpuUsage::select(&self.trace_index, rows, pids, max_threads)
@@ -353,21 +353,23 @@ impl Trace {
         &self,
         selection: crate::contribution::InterceptorSelection<'_>,
     ) -> Result<crate::contribution::InterceptorContributions<'_>, Error> {
+        selection
+            .validate(&self.trace_index)
+            .map_err(Error::InvalidSelection)?;
         let index = self
             .thread_index
             .get_or_init(|| crate::thread_index::ThreadIndex::new(&self.trace_index));
         let workers = self
             .workers
             .get_or_init(|| Arc::new(crate::workers::Workers::discover(&self.trace_index)));
-        crate::contribution::InterceptorContributions::new(
+        Ok(crate::contribution::InterceptorContributions::new(
             &self.trace_index,
             index,
             workers,
             selection.applications,
             selection.interceptors,
             selection.threads,
-        )
-        .map_err(Error::InvalidSelection)
+        ))
     }
 
     /// Reconstruct one process and other threads connected by recorded wakes in the window.
@@ -443,104 +445,84 @@ impl Trace {
     }
 }
 
-#[derive(Default)]
-struct Discovery {
-    trace_index: TraceIndex,
-    from_ns: u64,
-    first_ns: Option<u64>,
-    // Earliest qualifying wake per thread pair; process identities are checked
-    // after discovery, when metadata from the entire trace is available.
-    external_wakes: HashMap<(u64, u64), u64>,
-}
-
-impl Discovery {
-    fn new(from_ns: u64) -> Self {
-        Self {
-            from_ns,
-            ..Self::default()
-        }
-    }
-
-    fn eligible_processes(&self) -> HashSet<i32> {
-        let user_processes: HashSet<_> = self
-            .trace_index
-            .run_slices
-            .iter()
-            .filter(|slice| !slice.user_stack.is_empty())
-            .filter_map(|slice| self.trace_index.threads.get(&slice.thread_id))
-            .map(|thread| thread.process_id)
-            .collect();
-        let last_run: HashMap<_, _> =
-            self.trace_index
-                .run_slices
-                .iter()
-                .fold(HashMap::new(), |mut runs, slice| {
-                    runs.entry(slice.thread_id)
-                        .and_modify(|end: &mut u64| *end = (*end).max(slice.end_ns))
-                        .or_insert(slice.end_ns);
-                    runs
-                });
-        self.external_wakes
-            .iter()
-            .filter_map(|(&(waker_tid, wakee_tid), &at_ns)| {
-                let waker = self.trace_index.threads.get(&waker_tid)?;
-                let wakee = self.trace_index.threads.get(&wakee_tid)?;
-                (waker.process_id > 0
-                    && wakee.process_id > 0
-                    && waker.process_id != wakee.process_id
-                    && user_processes.contains(&wakee.process_id)
-                    && last_run.get(&wakee_tid).is_some_and(|end| *end > at_ns))
-                .then_some(wakee.process_id)
-            })
-            .collect()
-    }
-}
-
-impl EventConsumer for Discovery {
-    type StackTarget = StackTarget;
-
-    fn event(&mut self, event: Event) -> Result<Option<Self::StackTarget>, String> {
-        let first = *self.first_ns.get_or_insert(event.timestamp_ns);
-        if event.timestamp_ns >= first.saturating_add(self.from_ns)
-            && let EventKind::Wake {
-                wakee,
-                waker: Some(waker),
-                reason,
-            } = event.kind
-            && !matches!(
-                reason,
-                Some(
-                    WakeReason::ConditionRecheck
-                        | WakeReason::ThreadExit
-                        | WakeReason::InterruptContext
-                )
-            )
+fn eligible_processes(index: &TraceIndex) -> HashSet<i32> {
+    let mut user_processes = HashSet::new();
+    let mut last_run = HashMap::<u64, u64>::new();
+    for slice in &index.run_slices {
+        let last = last_run.entry(slice.thread_id).or_default();
+        *last = (*last).max(slice.end_ns);
+        if !slice.user_stack.is_empty()
+            && let Some(thread) = index.threads.get(&slice.thread_id)
         {
-            self.external_wakes
-                .entry((waker, wakee))
-                .or_insert(event.timestamp_ns);
+            user_processes.insert(thread.process_id);
         }
-        self.trace_index.event(event)
     }
-
-    fn stack(
-        &mut self,
-        targets: &[Self::StackTarget],
-        kind: StackKind,
-        frames: Vec<u64>,
-        timing: StackTiming,
-    ) {
-        self.trace_index.stack(targets, kind, frames, timing);
-    }
-
-    fn stack_status(&mut self, thread_id: u64, targets: &[Self::StackTarget], status: StackStatus) {
-        self.trace_index.stack_status(thread_id, targets, status);
-    }
+    let start = index.first_timestamp_ns.unwrap_or(0);
+    // In an out-of-order trace only the first qualifying record for a pair counts.
+    // With ordered timestamps, every later wake already has the same or a later time.
+    let mut seen = (index.timestamp_regressions > 0).then(HashSet::new);
+    index
+        .wakes
+        .iter()
+        .filter_map(|w| {
+            let from = w.waker_thread_id?;
+            let to = w.wakee_thread_id;
+            if w.timestamp_ns < start
+                || matches!(
+                    w.reason,
+                    Some(
+                        WakeReason::ConditionRecheck
+                            | WakeReason::ThreadExit
+                            | WakeReason::InterruptContext
+                    )
+                )
+                || seen.as_mut().is_some_and(|pairs| !pairs.insert((from, to)))
+            {
+                return None;
+            }
+            let source = index.threads.get(&from)?.process_id;
+            let pid = index.threads.get(&to)?.process_id;
+            (source > 0
+                && pid > 0
+                && source != pid
+                && user_processes.contains(&pid)
+                && last_run.get(&to).is_some_and(|&end| end > w.timestamp_ns))
+            .then_some(pid)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_order_wakes_use_the_first_qualifying_wake_per_pair() {
+        use crate::event::{
+            EventConsumer, EventKind, RunEnd, StackKind, StackTiming,
+            test_events::{event, wake},
+        };
+        let mut index = TraceIndex::default();
+        let switch = |at, from, to| {
+            event(
+                at,
+                from,
+                EventKind::Switch {
+                    incoming: to,
+                    reason: RunEnd::Blocked,
+                    handoff: false,
+                },
+            )
+        };
+        index.event(switch(1, 20, 10)).unwrap();
+        let run = index.event(switch(5, 10, 20)).unwrap().unwrap();
+        index.stack(&[run], StackKind::User, vec![1], StackTiming::AtEvent);
+        index.event(wake(8, 20, 10)).unwrap();
+        index.event(wake(2, 20, 10)).unwrap();
+        assert!(eligible_processes(&index).is_empty());
+        index.event(wake(3, 21, 10)).unwrap();
+        assert_eq!(eligible_processes(&index), HashSet::from([1]));
+    }
 
     #[test]
     #[ignore = "requires PERFEYE_WINDOWS_LABS with saved Windows labs"]
@@ -609,6 +591,16 @@ mod tests {
     #[ignore = "requires the saved trace.etl recording"]
     fn public_queries_share_measurements_and_stack_storage() {
         let trace = Trace::open(Path::new("trace.etl"), 0).unwrap();
+        let invalid = crate::contribution::InterceptorSelection {
+            applications: &[],
+            interceptors: &[],
+            threads: &[],
+        };
+        assert!(matches!(
+            trace.interceptor_contributions(invalid),
+            Err(Error::InvalidSelection(_))
+        ));
+        assert!(trace.workers.get().is_none() && trace.thread_index.get().is_none());
         let cpu = trace.cpu_usage(&[5856, 5856], usize::MAX);
         let measured = trace
             .processes()
@@ -633,8 +625,8 @@ mod tests {
                 stats.p95_ns
             );
             let detail = group.details();
-            assert_eq!(detail.patterns[0].count, stats.count);
-            assert_eq!(detail.patterns[0].total_span_ns, stats.total_ns);
+            assert_eq!(detail.count, stats.count);
+            assert_eq!(detail.total_span_ns, stats.total_ns);
         }
         let graph = analysis.graph();
         let node = graph

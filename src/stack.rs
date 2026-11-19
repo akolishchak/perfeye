@@ -1,7 +1,8 @@
 //! Shared raw stack frames. Captures retain their own kind and timing.
 use std::{
-    collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
+    borrow::Borrow,
+    collections::HashSet,
+    hash::{BuildHasher, RandomState},
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -43,20 +44,17 @@ impl From<Vec<u64>> for StackFrames {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct StackPool(HashMap<u64, Vec<StackFrames>>);
-fn hash(frames: &[u64]) -> u64 {
-    let mut hash = DefaultHasher::new();
-    frames.hash(&mut hash);
-    hash.finish()
+impl Borrow<[u64]> for StackFrames {
+    fn borrow(&self) -> &[u64] {
+        self.as_slice()
+    }
 }
-impl StackPool {
+
+#[derive(Default)]
+pub(crate) struct StackPool<S = RandomState>(HashSet<StackFrames, S>);
+impl<S: BuildHasher> StackPool<S> {
     pub(crate) fn get(&self, frames: &[u64]) -> Option<StackFrames> {
-        self.0
-            .get(&hash(frames))?
-            .iter()
-            .find(|stack| stack.as_slice() == frames)
-            .cloned()
+        self.0.get(frames).cloned()
     }
     pub(crate) fn intern(&mut self, frames: Vec<u64>) -> StackFrames {
         if frames.is_empty() {
@@ -65,9 +63,8 @@ impl StackPool {
         if let Some(stack) = self.get(&frames) {
             return stack;
         }
-        let key = hash(&frames);
         let stack = StackFrames::from(frames);
-        self.0.entry(key).or_default().push(stack.clone());
+        self.0.insert(stack.clone());
         stack
     }
 }
@@ -85,7 +82,7 @@ mod tests {
     use super::*;
     #[test]
     fn equal_captures_share_frames_and_mutation_is_isolated() {
-        let mut pool = StackPool::default();
+        let mut pool: StackPool = StackPool::default();
         let mut a = pool.intern(vec![1, 2, 3]);
         let b = pool.intern(vec![1, 2, 3]);
         assert!(std::ptr::eq(a.as_slice(), b.as_slice()));
@@ -95,9 +92,21 @@ mod tests {
     }
     #[test]
     fn hash_collisions_do_not_merge_different_stacks() {
-        let mut pool = StackPool::default();
-        pool.0.insert(hash(&[1, 2]), vec![vec![3, 4].into()]);
-        assert!(pool.get(&[1, 2]).is_none());
-        assert_eq!(pool.intern(vec![1, 2]), [1, 2]);
+        use std::hash::{BuildHasherDefault, Hasher};
+        #[derive(Default)]
+        struct Collision;
+        impl Hasher for Collision {
+            fn write(&mut self, _: &[u8]) {}
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        let mut pool = StackPool::<BuildHasherDefault<Collision>>::default();
+        pool.intern(vec![1, 2]);
+        assert!(pool.get(&[3, 4]).is_none());
+        pool.intern(vec![3, 4]);
+        for key in [[1, 2], [3, 4]] {
+            assert_eq!(pool.get(&key).unwrap(), key);
+        }
     }
 }

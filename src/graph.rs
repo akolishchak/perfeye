@@ -699,7 +699,6 @@ impl GraphBuilder {
         &mut self,
         client_thread_id: u64,
         at_ns: u64,
-        waited: bool,
         activation_wake_site: usize,
         nested: bool,
     ) -> Option<PathInfo> {
@@ -732,7 +731,7 @@ impl GraphBuilder {
             start_ns: at_ns,
             client_thread_id,
             client_process_id,
-            client_waiting: waited,
+            client_waiting: false,
             client_resumed: false,
             client_recheck_pending: false,
             completed: false,
@@ -865,16 +864,15 @@ impl GraphBuilder {
 
     fn complete_round_trip(
         &mut self,
-        candidate: Candidate,
+        candidate: &Candidate,
         at_ns: u64,
-        resumed: bool,
         completion_wake_site: usize,
         close: bool,
-    ) -> bool {
+    ) {
         let root = &self.roots[candidate.root];
         if !root.open || !root.client_waiting {
             self.integrity.unconfirmed_client_returns += 1;
-            return false;
+            return;
         }
         let client_thread_id = root.client_thread_id;
         let nested = root.nested;
@@ -887,7 +885,7 @@ impl GraphBuilder {
         let result = RoundTrip {
             start_ns: root.start_ns,
             response_wake_ns: at_ns,
-            client_run_ns: resumed.then_some(at_ns),
+            client_run_ns: None,
             client_thread_id,
             client_process_id: root.client_process_id,
             request_scoped: candidate.linked,
@@ -908,21 +906,13 @@ impl GraphBuilder {
             self.round_trips.push(result);
         }
         self.roots[candidate.root].completed |= close || root.return_wake.is_some();
-        if !resumed {
-            self.pending_client_resumes
-                .entry(client_thread_id)
-                .or_default()
-                .push((local, trip));
+        self.pending_client_resumes
+            .entry(client_thread_id)
+            .or_default()
+            .push((local, trip));
+        if close {
+            self.close_root(candidate.root, at_ns, false);
         }
-        if !close {
-            return true;
-        }
-        self.roots[candidate.root].open = false;
-        self.unregister_root(candidate.root);
-        self.retire_root(candidate.root, at_ns);
-        self.roots[candidate.root].target_active_count = 0;
-        self.roots[candidate.root].live_branches = 0;
-        true
     }
 
     fn close_root(&mut self, root: usize, at_ns: u64, fallback: bool) {
@@ -1075,7 +1065,7 @@ impl GraphBuilder {
                 .get(index + 1)
                 .is_none_or(|next| next.root != candidate.root)
                 && !pending;
-            self.complete_round_trip(candidate.clone(), at_ns, false, wake_site, close);
+            self.complete_round_trip(candidate, at_ns, wake_site, close);
         }
         candidates.retain(|candidate| self.roots[candidate.root].open);
         true
@@ -1400,7 +1390,6 @@ impl GraphBuilder {
             && let Some(path) = self.start_root(
                 waker,
                 at_ns,
-                false,
                 wake_site.expect("an external target wake has a stack site"),
                 false,
             )
@@ -1422,7 +1411,7 @@ impl GraphBuilder {
                     && !self.is_target(wakee)))
             && waker != wakee
             && let Some(site) = wake_site
-            && let Some(path) = self.start_root(waker, at_ns, false, site, true)
+            && let Some(path) = self.start_root(waker, at_ns, site, true)
         {
             chosen.push(path);
         }

@@ -23,6 +23,11 @@ each complete execution interval once toward thread and process CPU totals,
 including work outside the calls it finds. An interval without a recorded
 start has no measured duration.
 
+If the analysis window starts at 12 ms in this example, the CPU overview
+counts the remaining 2 ms. CPU details for the selected processes require
+both switches inside the window. Those details end when all selected processes
+have exited or the trace ends.
+
 Switches and wakes divide each thread's time into three states:
 
 | State | Starts | Ends | Time measured |
@@ -65,6 +70,10 @@ flowchart TB
     G --> L["Calls and their CPU, READY, WAIT time"]
 ```
 
+The interceptor analysis uses the TraceIndex directly. It follows wakes
+backward from the end of each application wait and measures the interceptor's
+share of that wait. [Interceptor contribution](docs/direct-interceptor-contribution.md)
+
 ### 2. Start calls and follow their wake links
 
 The starting wake gives a call a caller, a first woken thread, and a start
@@ -91,8 +100,11 @@ ended B's wait. That time is counted once. Each call is handled separately.
 
 A path that leaves a running thread through a wake includes execution only up
 to that wake. For example, if T runs from 1 to 4 ms and wakes S at 3 ms, the
-path through T → S includes T's execution from 1 to 3 ms. **Path time** is the
-sum of the CPU, READY, and WAIT intervals along the selected sequence. With
+path through T → S includes T's execution from 1 to 3 ms. If T is preempted
+at 4 ms, its stack at that instant is too late to identify what it was executing
+before the wake.
+
+**Path time** is the sum of the CPU, READY, and WAIT intervals along the selected sequence. With
 no gaps, a completed path's time equals the elapsed time from its starting
 wake to its reply.
 
@@ -311,9 +323,9 @@ separately from calls ending with a fallback.
 
 Full-stack matching separates calls that share a syscall but have different
 calling code. Matching uses the user stack when available, otherwise the
-kernel stack, keeping the two kinds distinct. Thread IDs are ignored so
-workers in one process can handle occurrences of the same call. Different
-processes remain separate.
+kernel stack, keeping the two kinds distinct. Calls handled by different
+workers in the same process can match. Within the group, perfeye counts how
+many calls followed each sequence of threads.
 
 Matching uses addresses, so symbols are needed only for selected evidence
 being displayed. Groups can look alike in a report when a deeper frame or
@@ -326,7 +338,7 @@ The path time includes CPU, READY, and WAIT on every process in that path.
 Separate calls, including nested calls, can overlap and include the same work;
 totals across groups are therefore not additive.
 
-Automatic mode ranks completed-call groups by total path time. Explicit
-process analysis uses the same completed-call checks and ranking, and also
-includes fallbacks. See [Reading the report](README.md#reading-the-report) for statistics,
-representative occurrences, and CPU competition evidence.
+Automatic mode ranks completed-call groups by total path time and shows the
+thread sequence of the call at the group's 95th percentile (p95). Explicit
+process analysis also ranks by total path time, includes fallbacks, and shows
+the most frequent thread sequence in each group. [Reading the report](README.md#reading-the-report)

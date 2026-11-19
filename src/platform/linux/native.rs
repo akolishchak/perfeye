@@ -85,7 +85,7 @@ pub(super) fn read<C: EventConsumer>(path: &Path, consumer: &mut C) -> Result<Re
     let mut decoder = Decoder {
         attributes,
         ids,
-        formats,
+        formats: &formats,
         metadata: Metadata::default(),
         socket_readers: HashSet::new(),
         stacks: Stacks::new(build_ids),
@@ -164,7 +164,7 @@ impl Sorter {
 struct Decoder<'a, C> {
     attributes: Vec<Attribute>,
     ids: HashMap<u64, usize>,
-    formats: HashMap<u64, EventFormat>,
+    formats: &'a HashMap<u64, EventFormat>,
     metadata: Metadata,
     socket_readers: HashSet<u64>,
     stacks: Stacks,
@@ -241,7 +241,7 @@ impl<C: EventConsumer> Decoder<'_, C> {
             input.u64()?;
         }
         let attribute = &self.attributes[attribute_index];
-        let Some(format) = self.formats.get(&attribute.config).cloned() else {
+        let Some(format) = self.formats.get(&attribute.config) else {
             return Ok(());
         };
         let sample = Sample::read(&mut input, attribute)?;
@@ -282,10 +282,10 @@ impl<C: EventConsumer> Decoder<'_, C> {
         };
         let event = if format.name == "sched_switch" {
             self.switches += 1;
-            self.switch(&format, &sample, pid, tid, thread_name)?
+            self.switch(format, &sample, pid, tid, thread_name)?
         } else {
             self.wakes += 1;
-            self.wake(&format, &sample, pid, tid, thread_name)?
+            self.wake(format, &sample, pid, tid, thread_name)?
         };
         let is_switch = matches!(event.kind, EventKind::Switch { .. });
         let target = self.consumer.event(event)?;

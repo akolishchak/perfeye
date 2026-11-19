@@ -491,10 +491,7 @@ fn a_delegated_reply_keeps_other_worker_branches_until_their_own_returns() {
     let finding = findings.iter().find(|f| f.start == 10).unwrap();
     assert_eq!((finding.count, finding.total), (1, 30));
     let details = crate::findings::latency_finding_details(&graph, finding);
-    assert_eq!(
-        (details.patterns[0].count, details.patterns[0].total_span_ns),
-        (1, 30)
-    );
+    assert_eq!((details.count, details.total_span_ns), (1, 30));
 }
 
 #[test]

@@ -172,13 +172,13 @@ fn run() -> Result<(), String> {
             if options.pids.is_empty() && options.processes.is_empty() {
                 return Ok(Vec::new());
             }
-            Ok(
-                selection::select_processes(options, scan.processes(), scan.eligible_processes())?
-                    .0
-                    .iter()
-                    .map(|process| process.process_id)
-                    .collect(),
-            )
+            Ok(selection::select_processes(options, scan.processes(), || {
+                scan.eligible_processes()
+            })?
+            .0
+            .iter()
+            .map(|process| process.process_id)
+            .collect())
         };
         let applications = resolve(&options.analysis)?;
         let components = resolve(&options.components)?;
@@ -204,7 +204,7 @@ fn run() -> Result<(), String> {
         println!(
             "\nAnalyzed {} processes as one target ({} of {} running processes passed the latency filter); showing up to {} CPU processes and latency groups.",
             result.candidate_count,
-            result.eligible_count,
+            scan.eligible_processes().len(),
             result.observed_count,
             options.analysis.targets
         );
@@ -276,7 +276,7 @@ fn print_analysis(
         Vec::new()
     };
     let prepared = if let Some(finding) = finding {
-        report::prepare_latency_details(trace_index, finding.details(), Some(analysis.scheduling()))
+        report::prepare_latency_details(trace_index, finding, Some(analysis.scheduling()))
     } else if let Some(pid) = cpu_process {
         report::prepare_automatic_cpu_analysis(trace_index, &measured, top, pid)
     } else {

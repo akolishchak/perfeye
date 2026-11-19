@@ -40,7 +40,6 @@ impl Field {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct EventFormat {
     pub(super) name: String,
     pub(super) fields: HashMap<String, Field>,

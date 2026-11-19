@@ -67,8 +67,7 @@ fn waking_thread_is_followed_only_during_the_wait_it_ended() {
     wake(&mut index, 6, Some(20), 1);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     let path = wait.path();
     let observed: Vec<_> = path
@@ -94,8 +93,7 @@ fn missing_nested_history_keeps_the_waiting_threads_earlier_work() {
     wake(&mut index, 6, Some(20), 1);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(
         (wait.times.run_ns, wait.outside_ns, wait.unattributed_ns),
@@ -126,8 +124,7 @@ fn earlier_worker_job_is_not_included_after_a_new_activation() {
     let threads = ThreadIndex::new(&index);
     let mut workers = Workers::default();
     workers.job_ends.insert((20, 3 * MS));
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(
         (wait.times.run_ns, wait.outside_ns, wait.unattributed_ns),
@@ -149,12 +146,18 @@ fn parallel_waits_have_distinct_summed_and_wall_time() {
     wake(&mut index, 16, Some(21), 2); // B contributes [6,16).
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[20]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[20]);
     let summary = query.summary(0);
     assert_eq!(summary.totals.times.total_ns(), 20 * MS);
     assert_eq!(summary.totals.times.run_ns, 11 * MS);
     assert_eq!(summary.totals.times.ready_ns, 9 * MS);
+    let totals = query.totals();
+    assert_eq!(
+        totals.totals.times.total_ns(),
+        summary.totals.times.total_ns()
+    );
+    assert_eq!(totals.overlap_adjusted_ns, summary.overlap_adjusted_ns);
+    assert_eq!(totals.ungrouped.count, summary.ungrouped.count);
     assert_eq!(summary.overlap_adjusted_ns, 15 * MS);
     assert_eq!(summary.totals.count, 2);
     assert_eq!(summary.ungrouped.count, 2);
@@ -178,8 +181,7 @@ fn duplicate_nested_waits_and_external_gaps_count_once_in_wall_time() {
     wake(&mut index, 15, Some(20), 2);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let summary = query.summary(3);
     assert_eq!(summary.totals.times.total_ns(), 16 * MS);
     assert_eq!(summary.overlap_adjusted_ns, 8 * MS);
@@ -279,8 +281,7 @@ fn delegation_internal_wait_and_dedicated_worker_exclude_external_time() {
         let threads = ThreadIndex::new(&index);
         let mut workers = Workers::default();
         workers.job_waits.insert((20, 5 * MS));
-        let query =
-            InterceptorContributions::new(&index, &threads, &workers, &[10], &[20], &[40]).unwrap();
+        let query = InterceptorContributions::new(&index, &threads, &workers, &[10], &[20], &[40]);
         let wait = query.waits().next().unwrap();
         check(&query, &wait);
         assert_eq!(
@@ -311,8 +312,7 @@ fn external_worker_can_reply_directly_to_application() {
         }
         let threads = ThreadIndex::new(&index);
         let workers = Workers::default();
-        let query =
-            InterceptorContributions::new(&index, &threads, &workers, &[10], &[20], &[]).unwrap();
+        let query = InterceptorContributions::new(&index, &threads, &workers, &[10], &[20], &[]);
         let wait = query.waits().next().unwrap();
         check(&query, &wait);
         assert_eq!(wait.times.total_ns(), 3 * MS);
@@ -330,8 +330,7 @@ fn unknown_sources_stop_without_inventing_component_work() {
     wake(&mut index, 12, Some(20), 1);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(wait.unattributed_ns, 5 * MS);
     assert_eq!(wait.times.run_ns, 4 * MS);
@@ -339,8 +338,7 @@ fn unknown_sources_stop_without_inventing_component_work() {
     assert_eq!(wait.stop, ContributionStop::UnknownWake);
     check(&query, &wait);
     index.wakes.last_mut().unwrap().waker_thread_id = None;
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(wait.unattributed_ns, 10 * MS);
     assert_eq!(wait.times.total_ns(), 0);
@@ -358,8 +356,7 @@ fn stale_blocks_wakes_before_switch_out_and_duplicate_wakes_are_rejected() {
     }
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let waits: Vec<_> = query.waits().collect();
     // Only the first wake after switch-out ends the recorded wait.
     assert_eq!(waits.len(), 1);
@@ -377,8 +374,7 @@ fn equal_timestamp_wake_cycle_stops() {
     wake(&mut index, 3, Some(20), 1);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(wait.stop, ContributionStop::InconsistentState);
     assert_eq!(wait.unattributed_ns, MS);
@@ -396,8 +392,7 @@ fn missing_wake_leaves_prefix_unattributed_even_for_worker_wait() {
     let threads = ThreadIndex::new(&index);
     let mut workers = Workers::default();
     workers.job_waits.insert((20, 2 * MS));
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!(wait.stop, ContributionStop::MissingState);
     assert_eq!(wait.unattributed_ns, 4 * MS);
@@ -430,8 +425,7 @@ fn grouping_uses_full_stacks_and_keeps_zero_contributions_and_overall_totals() {
     }
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let all = query.summary(10);
     let one = query.summary(1);
     let none = query.summary(0);
@@ -463,8 +457,7 @@ fn grouping_uses_full_stacks_and_keeps_zero_contributions_and_overall_totals() {
         },
     );
     let threads = ThreadIndex::new(&index);
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let summary = query.summary(2);
     assert_eq!(summary.groups[0].totals.count, 2);
     assert_eq!(summary.groups[0].totals.affected, 1);
@@ -588,8 +581,7 @@ fn wait_stack_statistics_combine_visits_per_application_wait() {
     let threads = ThreadIndex::new(&index);
     let mut workers = Workers::default();
     workers.job_waits.extend([(20, 2 * MS), (20, 5 * MS)]);
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let summary = query.summary(1);
     let groups = summary.group_locations();
     for site in [&summary.locations.wait_sites[0], &groups[0].wait_sites[0]] {
@@ -725,8 +717,7 @@ fn group_locations_include_threads_absent_from_the_largest_example() {
     }
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let summary = query.summary(1);
     assert_eq!(summary.groups.len(), 1);
     assert_eq!(summary.groups[0].totals.count, 2);
@@ -755,8 +746,7 @@ fn ready_time_before_first_run_is_clipped_to_application_wait() {
     wake(&mut index, 9, Some(20), 1);
     let threads = ThreadIndex::new(&index);
     let workers = Workers::default();
-    let query =
-        InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]).unwrap();
+    let query = InterceptorContributions::new(&index, &threads, &workers, &[1], &[20], &[]);
     let wait = query.waits().next().unwrap();
     assert_eq!((wait.times.run_ns, wait.times.ready_ns), (3 * MS, 4 * MS));
     check(&query, &wait);

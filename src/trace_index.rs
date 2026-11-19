@@ -158,6 +158,8 @@ pub struct TraceIndex {
     /// Recorded thread names, indexed by internal thread identity.
     pub thread_names: HashMap<u64, String>,
     native_thread_ids: HashMap<u64, u64>,
+    // Switch-outs whose switch-in was before the selected window.
+    pub(crate) clipped_runs: HashSet<(u32, u64, u64)>,
     cpu_work_by_thread: HashMap<u64, u64>,
     slices_by_thread: HashMap<u64, u64>,
     running_by_cpu: HashMap<u32, Running>,
@@ -232,10 +234,15 @@ impl TraceIndex {
         self.first_timestamp_ns = Some(start_ns);
         self.cpu_work_by_thread.clear();
         self.slices_by_thread.clear();
+        self.clipped_runs.retain(|&(_, _, end)| end > start_ns);
         self.run_slices.retain_mut(|slice| {
-            slice.start_ns = slice.start_ns.max(start_ns);
-            if slice.start_ns >= slice.end_ns {
+            if slice.start_ns.max(start_ns) >= slice.end_ns {
                 return false;
+            }
+            if slice.start_ns < start_ns {
+                self.clipped_runs
+                    .insert((slice.cpu_id, slice.thread_id, slice.end_ns));
+                slice.start_ns = start_ns;
             }
             *self.cpu_work_by_thread.entry(slice.thread_id).or_default() +=
                 slice.end_ns - slice.start_ns;

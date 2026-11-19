@@ -55,7 +55,7 @@ pub(super) fn material_target_path(
 pub(crate) fn latency_finding_details(
     graph: &GraphBuilder,
     finding: &LatencyFinding,
-) -> LatencyFindings {
+) -> LatencyGroup {
     detail_with_links(graph, &graph_links(graph), finding, true)
 }
 
@@ -63,8 +63,8 @@ pub(crate) fn detail_with_links(
     graph: &GraphBuilder,
     links: &GraphLinks,
     finding: &LatencyFinding,
-    representative: bool,
-) -> LatencyFindings {
+    prefer_p95: bool,
+) -> LatencyGroup {
     let mut pattern = LatencyGroup::default();
     for &index in &finding.occurrences {
         let trip = graph.call(index);
@@ -76,29 +76,16 @@ pub(crate) fn detail_with_links(
             trip.activation_wake_site,
             Some(trip.completion_wake_site),
         );
-        add_occurrence(graph, links, &mut pattern, &path, boundaries);
-    }
-    let mut latency = LatencyFindings {
-        patterns: vec![finish_pattern(pattern)],
-        incomplete_paths: 0,
-    };
-    if representative
-        && let Some((_, path, boundaries)) = finding_path(graph, links, finding)
-        && let Some(pattern) = latency.patterns.first_mut()
-    {
-        // Keep the group-wide totals, but use the summary's same p95 occurrence
-        // for route and node indices so its displayed details can be reproduced.
-        pattern.routes.clear();
-        pattern.routes.insert(
-            boundary_thread_path(graph, &boundaries),
-            ThreadRoute {
-                count: pattern.count,
-                boundaries,
-                visits: path_visit_nodes(graph, &path),
-            },
+        add_occurrence(
+            graph,
+            links,
+            &mut pattern,
+            &path,
+            boundaries,
+            !prefer_p95 || index == finding.representative,
         );
     }
-    latency
+    finish_pattern(pattern)
 }
 
 /// Reconstruct the p95 occurrence identified by a collected finding.
@@ -108,11 +95,11 @@ pub(crate) fn finding_path<'a>(
     graph: &'a GraphBuilder,
     links: &GraphLinks,
     finding: &LatencyFinding,
-) -> Option<(
+) -> (
     &'a crate::graph::RoundTrip,
     Vec<PathSegment>,
     Vec<BoundaryEvidence>,
-)> {
+) {
     let trip = graph.call(finding.representative);
     let path = graph.critical_path(trip);
     let boundaries = path_boundaries(
@@ -122,7 +109,7 @@ pub(crate) fn finding_path<'a>(
         trip.activation_wake_site,
         Some(trip.completion_wake_site),
     );
-    Some((trip, path, boundaries))
+    (trip, path, boundaries)
 }
 
 /// Group this target's completed paths and fallbacks using full raw wake/block stacks.
@@ -133,7 +120,7 @@ pub fn latency_findings(graph: &GraphBuilder) -> LatencyFindings {
     let (findings, incomplete) = super::subpaths::collect_completed(graph, &links, usize::MAX);
     let mut patterns: Vec<_> = findings
         .iter()
-        .flat_map(|finding| detail_with_links(graph, &links, finding, false).patterns)
+        .map(|finding| detail_with_links(graph, &links, finding, false))
         .collect();
     let fallbacks = graph.confident_fallback_bursts().map(|burst| {
         let path = graph.fallback_critical_path(burst);
@@ -313,6 +300,7 @@ pub(super) fn latency_patterns(
             patterns.entry(key).or_default(),
             &path,
             boundary_path,
+            true,
         );
     }
     let mut patterns: Vec<_> = patterns.into_values().map(finish_pattern).collect();
@@ -331,14 +319,16 @@ fn add_occurrence(
     pattern: &mut LatencyGroup,
     path: &[PathSegment],
     boundary_path: Vec<BoundaryEvidence>,
+    replace_route: bool,
 ) {
     let span_ns = path.iter().map(PathSegment::duration_ns).sum();
-    let visit_nodes = path_visit_nodes(graph, path);
     let thread_path = boundary_thread_path(graph, &boundary_path);
     let route = pattern.routes.entry(thread_path).or_default();
+    if route.count == 0 || replace_route {
+        route.boundaries = boundary_path;
+        route.visits = path_visit_nodes(graph, path);
+    }
     route.count += 1;
-    route.boundaries = boundary_path;
-    route.visits = visit_nodes;
     pattern.count += 1;
     pattern.total_span_ns = pattern.total_span_ns.saturating_add(span_ns);
     pattern.spans.push(span_ns);

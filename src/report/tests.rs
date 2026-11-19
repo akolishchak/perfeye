@@ -166,7 +166,7 @@ fn long_path_keeps_repeated_thread_visits_in_order() {
             .sum::<u64>(),
         204
     );
-    let route = representative_route(pattern).unwrap();
+    let route = pattern.representative_route().unwrap();
     assert!(route.boundaries.len() > 40);
     assert_eq!(route.visits.len(), 41);
     let threads: Vec<_> = route
@@ -336,7 +336,7 @@ fn repeated_wakes_split_same_thread_work_without_counting_the_waker_twice() {
             .collect::<Vec<_>>(),
         [11, 10, 4]
     );
-    let route = representative_route(group).unwrap();
+    let route = group.representative_route().unwrap();
     let wakers: Vec<_> = route
         .visits
         .iter()
@@ -450,8 +450,8 @@ fn recorded_summary_and_details_use_the_same_calls() {
         );
     }
     for finding in selection.findings() {
-        let prepared = prepare_latency_details(trace.index(), finding.details(), None);
-        assert!(prepared.latency_only);
+        let prepared = prepare_latency_details(trace.index(), &finding, None);
+        assert!(prepared.p95_route.is_some());
         assert!(prepared.cpu.threads.is_empty());
         assert_eq!(prepared.selected_patterns.len(), 1);
         let pattern = &prepared.latency.patterns[prepared.selected_patterns[0]];
@@ -483,12 +483,13 @@ fn recorded_summary_and_details_use_the_same_calls() {
             );
         }
         assert_eq!(finding.times.total_ns(), finding.total);
-        assert_eq!(pattern.routes.len(), 1);
-        let route = pattern.routes.keys().next().unwrap();
-        assert_eq!(route, &finding.route());
-        let BoundaryEvidence::Wake { site, .. } =
-            representative_route(pattern).unwrap().boundaries[0]
-        else {
+        assert_eq!(
+            pattern.routes.values().map(|r| r.count).sum::<usize>(),
+            finding.count
+        );
+        let route = prepared.route(pattern).unwrap();
+        assert_eq!(route.boundaries, finding.recorded_path().2);
+        let BoundaryEvidence::Wake { site, .. } = route.boundaries[0] else {
             panic!("missing caller stack");
         };
         let caller = &graph.wake_sites[site];
@@ -584,7 +585,7 @@ fn recorded_named_selector_uses_the_same_completed_groups() {
         .iter()
         .filter(|pattern| {
             matches!(
-                representative_route(pattern).unwrap().boundaries.last(),
+                pattern.representative_route().unwrap().boundaries.last(),
                 Some(BoundaryEvidence::Wake {
                     kind: BoundaryKind::Completion,
                     ..
@@ -939,7 +940,7 @@ fn only_the_strongest_raw_cpu_site_is_requested_for_symbolication() {
     // Summary and detail share the same graph; latency details contain no CPU report.
     let completed = CompletedCalls::new(&graph, 1);
     let finding = completed.iter().next().unwrap();
-    let prepared = prepare_latency_details(&trace_index, finding.details(), None);
+    let prepared = prepare_latency_details(&trace_index, &finding, None);
     assert!(prepared.cpu.threads.is_empty());
     print_analysis(&trace_index, &graph, &prepared, &requests, &symbols, false);
 

@@ -439,14 +439,15 @@ reuse the opened `Trace` to analyze additional processes.
 Use `trace.analyze_targets(&[1234, 5678])` to analyze several processes together.
 `analysis.processes()` lists the selected processes and their CPU totals.
 `analysis.completed_calls(3)` returns leading completed groups. A group provides
-statistics, its representative path, and detailed measurements from the same calls.
+statistics and the path of its p95 occurrence. `group.details().routes` gives the
+number of calls following each thread route.
 
 For interceptor measurements, pass application PIDs, interceptor PIDs and optional
 dedicated threads through `InterceptorSelection` to `trace.interceptor_contributions(...)`.
-The query's `waits()` iterator provides individual measurements; `summary(3)`
-returns ranked groups, interceptor stack locations, and summed and overlap-adjusted
-time. `summary.group_locations()` provides stack locations for the selected
-groups. Matching full stacks are combined across threads within each process.
+Use `query.totals()` for summed and overlap-adjusted time. `query.summary(3)` adds
+the three leading groups and overall stack locations. `query.waits()` gives
+individual waits. `summary.group_locations()` provides stack locations for the
+selected groups. Matching full stacks are combined across threads within each process.
 `wait.path()` reconstructs that wait's dependency intervals. These queries use
 `TraceIndex` directly and do not require a target graph.
 

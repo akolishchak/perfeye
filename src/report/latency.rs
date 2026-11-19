@@ -25,7 +25,7 @@ pub fn prepare_analysis(
         trace_index,
         latency,
         selected,
-        false,
+        None,
         scheduling,
         prepare_cpu_report(measured, trace_index.duration_ns(), limit, None),
     )
@@ -33,15 +33,17 @@ pub fn prepare_analysis(
 
 pub fn prepare_latency_details(
     trace_index: &TraceIndex,
-    latency: LatencyFindings,
+    finding: &perfeye::CallGroup<'_>,
     scheduling: Option<&SchedulingIndex<'_>>,
 ) -> PreparedReport {
-    let selected = (0..latency.patterns.len().min(1)).collect();
     prepare_report(
         trace_index,
-        latency,
-        selected,
-        true,
+        LatencyFindings {
+            patterns: vec![finding.details()],
+            incomplete_paths: 0,
+        },
+        vec![0],
+        Some(finding.route().to_vec()),
         scheduling,
         CpuReport::default(),
     )
@@ -58,7 +60,7 @@ pub fn prepare_automatic_cpu_analysis(
         latency: LatencyFindings::default(),
         selected_patterns: Vec::new(),
         evidence: Vec::new(),
-        latency_only: false,
+        p95_route: None,
         cpu_process: Some(pid),
     }
 }
@@ -67,7 +69,7 @@ fn prepare_report(
     trace_index: &TraceIndex,
     latency: LatencyFindings,
     selected_patterns: Vec<usize>,
-    latency_only: bool,
+    p95_route: Option<Vec<(i32, u64)>>,
     scheduling: Option<&SchedulingIndex<'_>>,
     cpu: CpuReport,
 ) -> PreparedReport {
@@ -95,7 +97,7 @@ fn prepare_report(
         selected_patterns,
         evidence,
         cpu,
-        latency_only,
+        p95_route,
         cpu_process: None,
     }
 }
@@ -107,7 +109,7 @@ pub(super) fn append_diagnosis_stack_requests(
 ) {
     for (&index, pattern) in prepared.selected_patterns.iter().zip(&prepared.evidence) {
         let group = &prepared.latency.patterns[index];
-        if let Some(route) = representative_route(group)
+        if let Some(route) = prepared.route(group)
             && let Some(BoundaryEvidence::Wake { site, .. }) = route.boundaries.first()
         {
             let caller = &graph.wake_sites[*site];

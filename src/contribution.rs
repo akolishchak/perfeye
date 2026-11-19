@@ -152,6 +152,16 @@ pub struct ContributionSite {
     pub contribution_worst_ns: u64,
 }
 
+/// Measurements across all selected application waits. No stack collection is required.
+pub struct InterceptorTotals {
+    /// All selected waits, including those with zero interceptor time.
+    pub totals: ContributionTotals,
+    /// Duration covered by interceptor intervals, counting overlapping time once.
+    pub overlap_adjusted_ns: u64,
+    /// Waits missing the boundary stacks required for grouping.
+    pub ungrouped: ContributionTotals,
+}
+
 /// Overall component measurements and groups ranked by summed component time.
 pub struct ContributionSummary<'query, 'trace> {
     query: &'query InterceptorContributions<'trace>,
@@ -194,6 +204,26 @@ pub struct InterceptorSelection<'a> {
     /// Additional dedicated threads, using internal lifetime identities.
     pub threads: &'a [u64],
 }
+impl InterceptorSelection<'_> {
+    pub(crate) fn validate(&self, index: &TraceIndex) -> Result<(), String> {
+        if self.applications.is_empty() || (self.interceptors.is_empty() && self.threads.is_empty())
+        {
+            return Err("select application processes and component processes or threads".into());
+        }
+        for pid in self.applications.iter().chain(self.interceptors) {
+            if !index.threads.values().any(|info| info.process_id == *pid) {
+                return Err(format!("pid {pid} is absent from the trace"));
+            }
+        }
+        for tid in self.threads {
+            if !index.threads.contains_key(tid) {
+                return Err(format!("internal thread {tid} is absent from the trace"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A reusable query borrowing a trace's records and cached worker information.
 /// Construct with [`crate::Trace::interceptor_contributions`]. No symbols are resolved.
 pub struct InterceptorContributions<'a> {
@@ -232,28 +262,15 @@ impl<'a> InterceptorContributions<'a> {
         applications: &[i32],
         components: &[i32],
         component_threads: &[u64],
-    ) -> Result<Self, String> {
-        if applications.is_empty() || (components.is_empty() && component_threads.is_empty()) {
-            return Err("select application processes and component processes or threads".into());
-        }
-        for pid in applications.iter().chain(components) {
-            if !index.threads.values().any(|info| info.process_id == *pid) {
-                return Err(format!("pid {pid} is absent from the trace"));
-            }
-        }
-        for tid in component_threads {
-            if !index.threads.contains_key(tid) {
-                return Err(format!("internal thread {tid} is absent from the trace"));
-            }
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             index,
             threads,
             workers,
             applications: applications.iter().copied().collect(),
             components: components.iter().copied().collect(),
             component_threads: component_threads.iter().copied().collect(),
-        })
+        }
     }
 
     /// Whether this internal thread belongs to the selected component.
@@ -483,32 +500,46 @@ impl<'a> InterceptorContributions<'a> {
     /// Group and rank waits by summed component time. Overall totals and overlap-adjusted time
     /// cover every selected wait, including ungrouped results and groups beyond `limit`.
     pub fn summary(&self, limit: usize) -> ContributionSummary<'_, 'a> {
-        self.summarize(limit, true)
+        let mut locations = Locations::default();
+        let (all, groups) = self.summarize(limit, Some(&mut locations));
+        ContributionSummary {
+            query: self,
+            totals: all.totals,
+            overlap_adjusted_ns: all.overlap_adjusted_ns,
+            ungrouped: all.ungrouped,
+            groups,
+            locations: locations.finish(),
+        }
     }
 
     /// Measure totals and overlap-adjusted time without accumulating stack statistics.
-    pub fn totals(&self) -> ContributionSummary<'_, 'a> {
-        self.summarize(0, false)
+    pub fn totals(&self) -> InterceptorTotals {
+        self.summarize(0, None).0
     }
 
-    fn summarize(&self, limit: usize, stacks: bool) -> ContributionSummary<'_, 'a> {
+    fn summarize(
+        &self,
+        limit: usize,
+        mut locations: Option<&mut Locations<'a>>,
+    ) -> (InterceptorTotals, Vec<ContributionGroup<'_, 'a>>) {
         // Borrow full stack slices for collision-safe grouping without stack copies.
         let mut groups = HashMap::<WaitKey<'_>, ContributionGroup>::new();
         let mut totals = ContributionTotals::default();
         let mut ungrouped = ContributionTotals::default();
         let mut wall = IntervalUnion::default();
-        let mut locations = Locations::default();
         for wi in 0..self.index.wakes.len() {
             let Some(wait) = self.wait(wi) else {
                 continue;
             };
             let wait = self.measure(wait, |part| {
                 wall.insert(part.start_ns, part.end_ns);
-                if stacks {
+                if let Some(locations) = &mut locations {
                     locations.add(self.index, part);
                 }
             });
-            locations.end_wait();
+            if let Some(locations) = &mut locations {
+                locations.end_wait();
+            }
             totals.add(&wait);
             let Some(key) = self.key(&wait) else {
                 ungrouped.add(&wait);
@@ -541,14 +572,14 @@ impl<'a> InterceptorContributions<'a> {
             )
         });
         groups.truncate(limit);
-        ContributionSummary {
-            query: self,
-            totals,
-            overlap_adjusted_ns: wall.total,
-            ungrouped,
+        (
+            InterceptorTotals {
+                totals,
+                overlap_adjusted_ns: wall.total,
+                ungrouped,
+            },
             groups,
-            locations: locations.finish(),
-        }
+        )
     }
 
     /// Accumulate component stacks for selected groups, in the supplied group order.

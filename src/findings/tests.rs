@@ -511,7 +511,7 @@ fn cpu_window_excludes_crossing_runs_and_their_stack_samples() {
     }
     let threads = crate::thread_index::ThreadIndex::new(&index);
     for end in [10, 20] {
-        let rows = thread_cpu_usage_with_index(&index, &threads, &[1], 1, end);
+        let rows = thread_cpu_usage_with_index(&index, &threads, &[1], 1, Some(end));
         assert_eq!(rows[0].cpu, 10);
         assert_eq!(rows[0].preemptions, 1);
         assert_eq!(rows[0].site_samples, 1);
@@ -522,6 +522,22 @@ fn cpu_window_excludes_crossing_runs_and_their_stack_samples() {
     assert_eq!(full[0].cpu, 40);
     assert_eq!(full[0].site_samples, 2);
     assert_eq!(full[0].sample_slice, Some(1));
+    index.retain_from(5);
+    let threads = crate::thread_index::ThreadIndex::new(&index);
+    assert_eq!(thread_cpu_usage(&index, &[1], 1)[0].cpu, 35);
+    for (end, expected, samples) in [(30, 20, 1), (40, 30, 2)] {
+        let row = &thread_cpu_usage_with_index(&index, &threads, &[1], 1, Some(end))[0];
+        assert_eq!(
+            (row.cpu, row.preemptions, row.sample_slice),
+            (expected, samples, Some(1))
+        );
+    }
+    index.retain_from(10); // This switch-in occurred exactly at the new start.
+    let threads = crate::thread_index::ThreadIndex::new(&index);
+    assert_eq!(
+        thread_cpu_usage_with_index(&index, &threads, &[1], 1, Some(40))[0].cpu,
+        30
+    );
 }
 
 #[test]

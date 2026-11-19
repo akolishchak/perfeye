@@ -43,7 +43,7 @@ pub fn thread_cpu_usage(
         &crate::thread_index::ThreadIndex::new(trace_index),
         pids,
         max_threads,
-        u64::MAX,
+        None,
     )
 }
 
@@ -52,77 +52,72 @@ pub(crate) fn thread_cpu_usage_with_index(
     thread_index: &crate::thread_index::ThreadIndex,
     pids: &[i32],
     max_threads: usize,
-    end_ns: u64,
+    graph_end: Option<u64>,
 ) -> Vec<ThreadCpuUsage> {
-    let by_thread: HashMap<_, _> = thread_index
-        .0
-        .iter()
-        .map(|(&tid, events)| {
-            // Keep complete switch-out intervals in the analysis window. A run
-            // crossing its end has no captured end within that window.
-            let end = events
-                .runs
-                .partition_point(|&i| trace_index.run_slices[i].end_ns <= end_ns);
-            (tid, &events.runs[..end])
+    // Graph replay measures a RUN only when both switches occur inside its window.
+    // The full-trace query also counts the measured tail of a clipped RUN.
+    let included = |s: &RunSlice| {
+        graph_end.is_none_or(|end| {
+            s.end_ns <= end
+                && (Some(s.start_ns) != trace_index.first_timestamp_ns
+                    || !trace_index
+                        .clipped_runs
+                        .contains(&(s.cpu_id, s.thread_id, s.end_ns)))
         })
-        .filter(|(_, runs)| !runs.is_empty())
-        .collect();
+    };
+    let runs = |tid: u64| {
+        thread_index.0[&tid]
+            .runs
+            .iter()
+            .copied()
+            .filter(|&i| included(&trace_index.run_slices[i]))
+    };
     let by_cpu_start: HashMap<_, _> = trace_index
         .run_slices
         .iter()
-        .enumerate()
-        .filter(|(_, s)| s.end_ns <= end_ns)
-        .map(|(i, s)| ((s.cpu_id, s.start_ns), i))
+        .filter(|s| included(s))
+        .map(|s| ((s.cpu_id, s.start_ns), s))
         .collect();
-    let mut next_start = vec![None; trace_index.run_slices.len()];
+    let mut displaced: HashMap<u64, u64> = HashMap::new();
     for events in thread_index.0.values() {
         for pair in events.runs.windows(2) {
-            next_start[pair[0]] = Some(trace_index.run_slices[pair[1]].start_ns);
-        }
-    }
-    let mut displaced: HashMap<u64, u64> = HashMap::new();
-    // Credit only the immediate successor on the same CPU, until the victim
-    // runs again. This measures observed displacement, not all later competition.
-    for (index, victim) in trace_index.run_slices.iter().enumerate() {
-        let Some(resume) = next_start[index].filter(|_| victim.preempted) else {
-            continue;
-        };
-        let Some(&successor) = by_cpu_start.get(&(victim.cpu_id, victim.end_ns)) else {
-            continue;
-        };
-        let successor = &trace_index.run_slices[successor];
-        if successor.thread_id != victim.thread_id {
-            *displaced.entry(successor.thread_id).or_default() +=
-                successor.end_ns.min(resume).saturating_sub(victim.end_ns);
+            let victim = &trace_index.run_slices[pair[0]];
+            if victim.preempted
+                && included(victim)
+                && let Some(successor) = by_cpu_start.get(&(victim.cpu_id, victim.end_ns))
+                && successor.thread_id != victim.thread_id
+            {
+                // The next switch-in ends displacement even if that run ends outside the window.
+                let resume = trace_index.run_slices[pair[1]].start_ns;
+                *displaced.entry(successor.thread_id).or_default() +=
+                    successor.end_ns.min(resume).saturating_sub(victim.end_ns);
+            }
         }
     }
     let mut rows = Vec::new();
     for &pid in pids {
-        let mut threads: Vec<_> = by_thread
-            .iter()
-            .filter(|(tid, _)| {
+        let mut threads: Vec<_> = thread_index
+            .0
+            .keys()
+            .copied()
+            .filter(|tid| {
                 trace_index
                     .threads
                     .get(tid)
                     .is_some_and(|thread| thread.process_id == pid)
             })
-            .map(|(&tid, slices)| {
-                (
-                    tid,
-                    slices
-                        .iter()
-                        .map(|&index| {
-                            trace_index.run_slices[index]
-                                .end_ns
-                                .saturating_sub(trace_index.run_slices[index].start_ns)
-                        })
-                        .sum::<u64>(),
-                )
+            .filter_map(|tid| {
+                let cpu = runs(tid)
+                    .map(|i| {
+                        let s = &trace_index.run_slices[i];
+                        s.end_ns.saturating_sub(s.start_ns)
+                    })
+                    .reduce(u64::saturating_add)?;
+                Some((tid, cpu))
             })
             .collect();
         threads.sort_by_key(|&(tid, cpu)| (std::cmp::Reverse(cpu), tid));
         for (tid, cpu) in threads.into_iter().take(max_threads) {
-            let slices = by_thread[&tid];
             let mut bursts = Vec::new();
             let mut burst_cpu: u64 = 0;
             let mut burst_start = None;
@@ -134,7 +129,7 @@ pub(crate) fn thread_cpu_usage_with_index(
             let mut preemptions = 0;
             // Preemption ends a slice, not a burst. Sum execution until a block;
             // time waiting for another CPU turn contributes no CPU to the burst.
-            for &index in slices {
+            for index in runs(tid) {
                 let slice = &trace_index.run_slices[index];
                 burst_start.get_or_insert(slice.start_ns);
                 burst_cpu = burst_cpu.saturating_add(slice.end_ns.saturating_sub(slice.start_ns));

@@ -6,10 +6,6 @@ struct RenderContext<'a> {
     resolved: &'a HashMap<SymbolRequest, &'a Option<Symbol>>,
 }
 
-pub(super) fn representative_route(pattern: &LatencyGroup) -> Option<&ThreadRoute> {
-    pattern.representative_route()
-}
-
 pub(super) fn path_thread_label(
     trace_index: &TraceIndex,
     graph: &GraphBuilder,
@@ -95,7 +91,7 @@ pub(super) fn print_latency_diagnoses(
     println!(
         "{}",
         color(
-            if prepared.latency_only {
+            if prepared.p95_route.is_some() {
                 "COMPLETED LATENCY PATHS"
             } else {
                 "TOP LATENCY CANDIDATES"
@@ -108,7 +104,7 @@ pub(super) fn print_latency_diagnoses(
             println!();
         }
         let pattern = &prepared.latency.patterns[index];
-        let Some(route) = representative_route(pattern) else {
+        let Some(route) = prepared.route(pattern) else {
             continue;
         };
         let fallback = if route.boundaries.iter().any(|boundary| {

@@ -33,7 +33,7 @@ pub struct LatencyFinding {
 impl LatencyFinding {
     pub(crate) fn route(&self, graph: &GraphBuilder, links: &GraphLinks) -> &[(i32, u64)] {
         self.route.get_or_init(|| {
-            let (_, _, boundaries) = finding_path(graph, links, self).unwrap();
+            let (_, _, boundaries) = finding_path(graph, links, self);
             boundary_thread_path(graph, &boundaries)
         })
     }
@@ -285,8 +285,7 @@ mod tests {
         assert_eq!(findings[0].times.run_ns, 16);
         assert_eq!(findings[0].times.ready_ns, 4);
         assert_eq!(findings[0].times.total_ns(), findings[0].total);
-        let details = latency_finding_details(&graph, &findings[0]);
-        let group = &details.patterns[0];
+        let group = latency_finding_details(&graph, &findings[0]);
         assert_eq!(
             (group.count, group.total_span_ns, group.median_ns()),
             (2, 20, 10)
@@ -318,31 +317,43 @@ mod tests {
         assert!(!route.is_empty());
         assert!(std::ptr::eq(route.as_ptr(), first.route().as_ptr()));
         assert!(calls.findings[1].route.get().is_none());
-        assert_eq!(first.details().patterns[0].count, first.statistics().count);
+        assert_eq!(first.details().count, first.statistics().count);
     }
 
     #[test]
     fn state_totals_cover_all_occurrences_and_route_uses_p95() {
         let mut graph = graph();
-        append_call(&mut graph, 0, 20, 0x101, 0);
-        append_call(&mut graph, 100, 21, 0x101, 20);
-        let finding = completed_latency_findings(&graph, 1).remove(0);
+        for (base, caller, extra) in [
+            (0, 20, 0),
+            (100, 21, 20),
+            (200, 20, 0),
+            (300, 21, 0),
+            (400, 20, 0),
+        ] {
+            append_call(&mut graph, base, caller, 0x101, extra);
+        }
+        let calls = CompletedCalls::new(&graph, 1);
+        let group = calls.iter().next().unwrap();
         assert_eq!(
-            (finding.count, finding.total, finding.median, finding.p95),
-            (2, 40, 20, 30)
+            (group.count, group.total, group.median, group.p95),
+            (5, 70, 10, 30)
         );
-        assert_eq!(finding.caller, 21);
-        assert!(
-            finding
-                .route(&graph, &graph_links(&graph))
-                .contains(&(2, 21))
+        assert_eq!(
+            (
+                group.times.run_ns,
+                group.times.ready_ns,
+                group.times.wait_ns
+            ),
+            (60, 10, 0)
         );
-        assert_eq!(finding.times.run_ns, 36);
-        assert_eq!(finding.times.ready_ns, 4);
-        assert_eq!(finding.times.wait_ns, 0);
-        assert_eq!(finding.times.total_ns(), finding.total);
-        let details = latency_finding_details(&graph, &finding);
-        assert_eq!(details.patterns[0].total_span_ns, finding.total);
+        let details = group.details();
+        assert_eq!((details.count, details.total_span_ns), (5, 70));
+        assert_eq!(details.representative_route().unwrap().count, 3);
+        let p95 = &details.routes[group.route()];
+        let (_, path, boundaries) = group.recorded_path();
+        assert_eq!(p95.count, 2);
+        assert_eq!(p95.boundaries, boundaries);
+        assert_eq!(p95.visits, path_visit_nodes(&graph, &path));
     }
 
     fn append_events(graph: &mut GraphBuilder, base: u64, events: Vec<(u64, u64, EventKind)>) {
@@ -403,12 +414,9 @@ mod tests {
         assert_eq!(findings[0].start, 210);
         let details = latency_finding_details(&graph, &findings[0]);
         let explicit = latency_findings(&graph);
-        for result in [details, explicit] {
-            assert_eq!(result.patterns.len(), 1);
-            assert_eq!(
-                (result.patterns[0].count, result.patterns[0].total_span_ns),
-                (1, 100)
-            );
+        assert_eq!(explicit.patterns.len(), 1);
+        for group in [&details, &explicit.patterns[0]] {
+            assert_eq!((group.count, group.total_span_ns), (1, 100));
         }
     }
 

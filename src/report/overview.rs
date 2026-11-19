@@ -306,7 +306,10 @@ fn latency_rows(
         let site = largest.and_then(|segment| {
             let node = &graph.nodes[segment.node];
             match node.kind {
-                StateKind::Run if node.run_end == Some(RunEnd::Preempted) => {
+                StateKind::Run
+                    if node.run_end == Some(RunEnd::Preempted)
+                        && node.end_ns == Some(segment.end_ns) =>
+                {
                     Some(site_from_node(node))
                 }
                 StateKind::Wait => blocking_run(graph, boundary_links, node.id)
@@ -659,5 +662,40 @@ mod tests {
         assert!(parts[4].contains("92 intermediate visits"));
         assert_eq!(parts.first().unwrap(), "<unknown>(1/0)");
         assert_eq!(parts.last().unwrap(), "<unknown>(1/99)");
+    }
+
+    #[test]
+    #[ignore = "requires trace.etl"]
+    fn recorded_overview_only_uses_cpu_stacks_captured_at_the_segment_end() {
+        let trace = Trace::open(std::path::Path::new("trace.etl"), 2_000_000_000).unwrap();
+        let pids: Vec<_> = trace
+            .processes()
+            .iter()
+            .filter(|p| p.process_name == "msedge.exe")
+            .map(|p| p.process_id)
+            .collect();
+        let analysis = trace.analyze_targets(&pids).unwrap();
+        let mut checked = [false; 2];
+        for group in analysis.completed_calls(usize::MAX) {
+            let (_, path, _) = group.recorded_path();
+            let segment = path.iter().max_by_key(|s| s.duration_ns()).unwrap();
+            let node = &analysis.graph().nodes[segment.node];
+            if node.run_end != Some(RunEnd::Preempted) || node.user_stack.is_empty() {
+                continue;
+            }
+            let complete = node.end_ns == Some(segment.end_ns);
+            let row = latency_rows(trace.index(), &analysis, &[group])
+                .pop()
+                .unwrap();
+            assert_eq!(
+                row.site.as_ref().map(|s| s.user.as_slice()),
+                complete.then_some(node.user_stack.as_slice())
+            );
+            checked[usize::from(complete)] = true;
+            if checked == [true, true] {
+                break;
+            }
+        }
+        assert_eq!(checked, [true, true]);
     }
 }
