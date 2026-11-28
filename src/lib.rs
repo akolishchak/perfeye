@@ -1,40 +1,50 @@
-//! Scheduler trace reading and performance analysis.
+//! Measure CPU usage and trace latency across threads and processes using scheduler events.
 //!
-//! [`Trace::open`] reads thread metadata, CPU intervals, and wakes.
-//! [`Trace::index`] provides these measurements through [`trace_index::TraceIndex`].
-//! [`Trace::analyze_target`] reconstructs linked activity for a chosen process.
-//! [`Trace::analyze_targets`] treats several selected processes as one target,
-//! building their states and calls in a single graph.
-//! [`findings`] groups completed paths and measures CPU usage. READY is time
-//! a thread could run but had to wait for a CPU; its competition evidence is optional.
-//! The library returns data and errors without printing. Stacks remain raw
-//! addresses until the caller explicitly requests symbol lookup through [`reader`].
+//! A trace shows when a thread runs on a CPU, waits for a CPU (READY), or
+//! blocks (WAIT). A wake makes a blocked thread ready to run. Perfeye follows
+//! these wakes across threads and processes, from the start of a call to the
+//! reply that wakes the caller. The library returns measurements and errors.
 //!
-//! # Measure CPU and calls
+//! # Find a process and inspect its calls
 //!
-//! CPU measurements use the trace index directly. Call analysis builds one graph
-//! for the selected processes and returns read-only groups with their evidence.
+//! [`Trace::processes`] lists processes in descending order of measured CPU time.
+//! This example picks the busiest process with a positive PID and prints its three
+//! busiest threads. Perfeye distinguishes threads whose OS IDs were reused.
+//! [`native_thread_id`](trace_index::TraceIndex::native_thread_id) gives the ID
+//! you would see in an OS tool.
+//!
+//! [`Analysis::completed_calls`] groups matching calls and ranks the groups by
+//! total duration. [`CallGroup::statistics`] covers every call in a group.
+//! [`CallGroup::path`] shows the steps of **one recorded call** at the 95th
+//! percentile (p95). Its step durations add up to the group's p95 duration.
 //!
 //! ```no_run
-//! use perfeye::{Trace, Error};
+//! use perfeye::{Error, Trace};
 //! use std::path::Path;
 //!
 //! # fn main() -> Result<(), Error> {
 //! let trace = Trace::open(Path::new("trace.etl"), 0)?;
-//! let cpu = trace.cpu_usage(&[1234], 3);
-//! println!("Selected processes used {} ns CPU", cpu.total_ns());
+//! let Some(process) = trace.processes().iter().find(|p| p.process_id > 0) else {
+//!     return Ok(());
+//! };
+//! let pid = process.process_id;
+//! let cpu = trace.cpu_usage(&[pid], 3);
+//! println!("{} (PID {pid}) used {} ns CPU", process.process_name, cpu.total_ns());
 //! for thread in cpu.threads() {
-//!     println!("thread {}: {} ns", thread.thread_id, thread.cpu);
-//!     let captured_stack = thread.stack();
+//!     let tid = trace.index().native_thread_id(thread.thread_id);
+//!     println!("  TID {tid} used {} ns CPU", thread.cpu);
 //! }
-//! let analysis = trace.analyze_target(1234)?;
+//!
+//! let analysis = trace.analyze_target(pid)?;
 //! for group in analysis.completed_calls(3) {
 //!     let stats = group.statistics();
-//!     println!("{} calls: total {}, median {}, p95 {} ns",
+//!     println!("Calls: {}, total {} ns, median {} ns, p95 {} ns",
 //!         stats.count, stats.total_ns, stats.median_ns, stats.p95_ns);
+//!     println!("  Steps of the p95 call:");
 //!     for step in group.path() {
-//!         println!("pid {}: {:?} for {} ns", step.process_id, step.kind,
-//!             step.end_ns - step.start_ns);
+//!         let tid = trace.index().native_thread_id(step.thread_id);
+//!         println!("    PID {} TID {tid} {:?} for {} ns",
+//!             step.process_id, step.kind, step.end_ns - step.start_ns);
 //!     }
 //! }
 //! # Ok(())
@@ -43,26 +53,32 @@
 //!
 //! # Measure an interceptor
 //!
+//! Choose the application PID and interceptor PID from [`Trace::processes`].
+//! Perfeye starts at the wake that ends an application wait, follows the chain
+//! of wakes backward, and measures the interceptor's time along that path.
+//!
+//! Suppose two application threads both wait on the same 5 ms of interceptor
+//! work. The **sum across waits** is 10 ms. **Counting overlaps once** gives
+//! 5 ms of elapsed time. Predicting how much faster the application would run
+//! without the interceptor requires a separate comparison.
+//!
 //! ```no_run
-//! use perfeye::{Trace, Error, contribution::InterceptorSelection};
-//! # fn main() -> Result<(), Error> {
-//! let trace = Trace::open(std::path::Path::new("trace.etl"), 0)?;
-//! let query = trace.interceptor_contributions(InterceptorSelection {
-//!     applications: &[1234], interceptors: &[5678], threads: &[],
-//! })?;
-//! let summary = query.summary(3);
-//! println!("{} ns summed, {} ns with overlaps counted once",
-//!     summary.totals.times.total_ns(), summary.overlap_adjusted_ns);
-//! if let Some(wait) = query.waits().next() {
-//!     let intervals = wait.path();
+//! use perfeye::{Error, Trace, contribution::InterceptorSelection};
+//!
+//! fn measure_interceptor(trace: &Trace, app_pid: i32, interceptor_pid: i32) -> Result<(), Error> {
+//!     let query = trace.interceptor_contributions(InterceptorSelection {
+//!         applications: &[app_pid], interceptors: &[interceptor_pid], threads: &[],
+//!     })?;
+//!     let totals = query.totals();
+//!     println!("{} ns summed across waits, {} ns with overlaps counted once",
+//!         totals.totals.times.total_ns(), totals.overlap_adjusted_ns);
+//!     Ok(())
 //! }
-//! # Ok(())
-//! # }
 //! ```
 //!
-//! [`reader::PreparedTrace::resolve`] resolves selected addresses to structured
-//! [`symbol::Symbol`] values. Low-level event readers and [`findings`] remain
-//! available for custom inspection; the library itself never prints.
+//! To analyze cooperating processes together, use [`Trace::analyze_targets`].
+//! For individual CPU intervals and wakes, use [`Trace::index`]. The [`reader`]
+//! example shows how to resolve captured stack addresses to function names.
 pub mod analyze;
 pub mod error;
 pub use error::Error;
