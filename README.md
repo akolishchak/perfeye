@@ -12,6 +12,47 @@ run again, though it may still wait for a CPU. Captured call stacks show the cod
 at selected switches and wakes. Perfeye reconstructs scheduler-level calls,
 whose boundaries can differ from those of application operations.
 
+## Example output
+
+### Why is a client waiting on a socket?
+
+The Linux client blocks in `recv` waiting for a reply. The service it called is
+in `fsync`, waiting for ext4 to flush a file. Perfeye traces **256 ms across
+180 client waits** to that flush, with a median of **1.36 ms** per affected wait.
+Here `--pid` selects the client and `--component-pid` selects the service.
+
+```sh
+perfeye contribution rt-file.data --pid 82446 --component-pid 82441 --top 1
+```
+
+![Client stack from recv to unix_stream_data_wait, and service stack from fsync to submit_bio_wait. The service waited 255.853 ms at this stack.](docs/linux-socket-flush.png)
+
+### Which thread held up the reply?
+
+A Linux client calls a service. Its entry thread hands the request to a pool
+thread, which sleeps until a timer wakes it. The entry thread then replies
+to the client. Across **144 calls** averaging **7.438 ms**, the pool thread
+spent **7.086 ms per call** asleep.
+
+```sh
+perfeye analyze rt-wait.data --pid 81761 --top 1
+```
+
+![Client to entry thread to pool thread and back to the client via the entry thread. The pool thread blocks in do_nanosleep and wakes in hrtimer_wakeup.](docs/linux-worker-timer.png)
+
+### What stands out before choosing a process?
+
+In this Windows lab, automatic analysis finds 27 calls from System to
+Microsoft Defender (`MsMpEng.exe`). Of their **247 ms total**, Defender
+spent **246 ms ready to run**. The detail shows all observed CPUs were busy
+for nearly that entire delay. A competing lab process was running `burn_cpu`.
+
+```sh
+perfeye analyze mix.etl --top 1
+```
+
+![Automatic latency ranking for System calling Defender, followed by the CPU saturation measurement and a competing thread’s stack in burn_cpu.](docs/windows-ready-latency.png)
+
 ## Capture and analyze
 
 From the repository root, run the capture command for your platform. Reproduce
@@ -57,6 +98,7 @@ cargo run --release --bin perfeye -- contribution trace.etl --process applicatio
 Replace both example names with process names from your trace.
 `--process` or `--pid` selects the application; `--component` or `--component-pid`
 selects the interceptor. Repeat selectors to include cooperating processes.
+
 The report shows summed interceptor CPU/READY/WAIT and overlap-adjusted time,
 counting overlapping intervals once. It shows how many application waits contain
 interceptor time. These measurements do not predict application time saved.
