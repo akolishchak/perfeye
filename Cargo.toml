@@ -2,7 +2,10 @@
 name = "perfeye"
 version = "0.1.0"
 edition = "2024"
-description = "Scheduler-trace analysis for CPU usage and causal latency paths"
+rust-version = "1.88"
+description = "Analyze CPU usage and trace latency across threads and processes using scheduler events"
+repository = "https://github.com/akolishchak/perfeye"
+documentation = "https://docs.rs/perfeye"
 readme = "README.md"
 license = "MIT"
 keywords = ["profiling", "tracing", "latency", "scheduler"]
@@ -21,10 +24,14 @@ include = [
     "scripts/capture.ps1",
     "scripts/platform/windows.wprp",
     "src/**/*.rs",
-    "src/bin/lab/mach_ipc.c",
+    "!src/bin/**",
     "src/platform/macos/ktrace.c",
     "src/platform/macos/events.codes",
 ]
+
+[package.metadata.docs.rs]
+# The macOS build needs Apple's SDK to link ktrace.
+targets = []
 
 [lib]
 name = "perfeye"

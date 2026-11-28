@@ -1,12 +1,15 @@
 pub fn build() {
-    println!("cargo:rerun-if-changed=src/platform/macos/ktrace.c");
-    println!("cargo:rerun-if-changed=src/bin/lab/mach_ipc.c");
-
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is set by Cargo");
+    let lab_source = "src/bin/lab/mach_ipc.c";
     for (source, library) in [
         ("src/platform/macos/ktrace.c", "macos_ktrace"),
-        ("src/bin/lab/mach_ipc.c", "macos_mach_ipc"),
+        (lab_source, "macos_mach_ipc"),
     ] {
+        // Cargo's release package omits the lab sources.
+        if source == lab_source && !std::path::Path::new(source).is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={source}");
         let object = format!("{out_dir}/{library}.o");
         let archive = format!("{out_dir}/lib{library}.a");
         let status = std::process::Command::new("xcrun")

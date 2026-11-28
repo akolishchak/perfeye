@@ -1,5 +1,7 @@
 # perfeye
 
+[![crates.io](https://img.shields.io/crates/v/perfeye.svg)](https://crates.io/crates/perfeye)
+
 Perfeye is a scheduler-trace analysis crate with an included `perfeye`
 command-line executable. It measures CPU usage and shows what contributes
 to latency. It follows recorded wakes between threads, finds calls that return
@@ -53,6 +55,16 @@ perfeye analyze mix.etl --top 1
 
 ![Automatic latency ranking for System calling Defender, followed by the CPU saturation measurement and a competing thread’s stack in burn_cpu.](docs/windows-ready-latency.png)
 
+## Install
+
+```sh
+cargo install perfeye --locked
+```
+
+Perfeye requires Rust 1.88 or newer. Building on macOS also requires Apple's
+developer tools and the `ktrace` framework. The capture scripts are available
+in the [Perfeye repository](https://github.com/akolishchak/perfeye).
+
 ## Capture and analyze
 
 From the repository root, run the capture command for your platform. Reproduce
@@ -83,7 +95,7 @@ names, and stack memory.
 Analyze the saved trace in a regular terminal, using its filename:
 
 ```sh
-cargo run --release --bin perfeye -- analyze trace.data
+perfeye analyze trace.data
 ```
 
 Perfeye selects processes automatically and prints latency and CPU summaries
@@ -92,7 +104,7 @@ with numbered details.
 To measure an interceptor's contribution while an application waits:
 
 ```sh
-cargo run --release --bin perfeye -- contribution trace.etl --process application.exe --component interceptor.exe
+perfeye contribution trace.etl --process application.exe --component interceptor.exe
 ```
 
 Replace both example names with process names from your trace.
@@ -451,6 +463,9 @@ output. Saved lab reports are always plain.
 
 ## Code quick start
 
+Run `cargo add perfeye` in your project to use the library. See the
+[API reference](https://docs.rs/perfeye) for examples.
+
 Open a trace, analyze a PID from it, and obtain latency and CPU findings:
 
 ```rust,no_run
@@ -507,7 +522,7 @@ READY analysis and symbol lookup.
 
 ### Build and test
 
-Build the executable, run tests, or capture a lab workload:
+From a Git checkout, build the executable, run tests, or capture a lab workload:
 
 ```sh
 cargo build --release --bin perfeye
