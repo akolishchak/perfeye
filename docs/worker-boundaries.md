@@ -54,10 +54,10 @@ be saved separately without closing the original recipient's continuing work.
 Missing receive stacks or recorded handoffs can prevent job reconstruction;
 this is not a universal application-request identifier.
 
-## Captured example
+## Delegated reply example
 
-Suppose a caller starts a request, a dispatcher delegates it, and the caller
-blocks again after the acknowledgement.
+Suppose a caller starts a request, a dispatcher passes it to a worker, and the
+caller blocks again after receiving an acknowledgement.
 
 ```text
 Caller → Dispatcher         Request
@@ -66,10 +66,25 @@ Dispatcher → Caller         Acknowledgement
 Worker → Caller             Result
 ```
 
-The worker's result completes the request. The work after acknowledgement
-belongs to that same request.
+The worker's result ends the call. Both the dispatcher and worker contribute
+to the reconstructed sequence. The dispatcher can return to its receive loop
+after the acknowledgement while perfeye continues following the worker.
 
-## Check with recorded data
+In a chain `A → B → C → A`, the last wake can be an indirect reply to A. If the
+backward search reaches A's outgoing wake and its full stack matches A's
+blocking stack, perfeye treats the wake as a reply. That keeps A's later
+timer-triggered work from being attached to this request.
 
-Run `cargo test` for worker and reply checks. The platform guides explain how
-to capture lab workloads and run the report checks on a supplied trace.
+## Verify on saved traces
+
+Run `cargo test` for tests covering receive loops, delegation, overlapping jobs,
+replies, and wait boundaries. Use a trace you recorded to check that the
+reported route matches its timed steps.
+
+```sh
+PERFEYE_REPORT_TRACE=path/to/trace.etl cargo test --release --bin perfeye \
+  recorded_report_routes_match_their_timed_steps -- --ignored
+```
+
+The [Linux](linux.md#labs-and-checks) and [Windows](windows.md#capture-labs)
+guides show how to capture test workloads.

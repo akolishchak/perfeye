@@ -176,7 +176,7 @@ also run without capture privileges:
 
 ```sh
 PERFEYE_REPORT_TRACE=lab-output/rt-chain.data cargo test --release --bin perfeye \
-  recorded_ -- --ignored --nocapture
+  recorded_report_routes_match_their_timed_steps -- --ignored
 ```
 
 These check report consistency, not capture overhead or every workflow. Live

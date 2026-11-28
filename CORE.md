@@ -253,7 +253,8 @@ sequenceDiagram
     W->>C: Signals completion
 ```
 
-Following the worker includes the work pending after the initial reply. [Delegated reply example](docs/worker-boundaries.md#captured-example)
+Following the worker includes the work still pending after the initial reply.
+[Delegated reply example](docs/worker-boundaries.md#delegated-reply-example)
 
 When no later worker reply is known, a reply from the first woken thread
 closes the call. A reply from another thread may arrive while the first woken

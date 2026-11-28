@@ -182,16 +182,14 @@ recorded work, not nominal budgets, especially for captures made by older builds
 
 ## Repeat checks on saved data
 
-`cargo test` runs synthetic decoder and graph tests. Recorded tests are ignored
-by default because captures are not packaged. Report checks need only a supplied
-trace:
+`cargo test` runs synthetic decoder and graph tests covering migration, delayed
+user stacks, interrupt wakes, and corrupt input. To check reported routes against
+their timed steps, supply your own trace.
 
 ```sh
-PERFEYE_REPORT_TRACE=path/to/trace.etl cargo test --release --bin perfeye recorded_ -- --ignored --nocapture
+PERFEYE_REPORT_TRACE=path/to/trace.etl cargo test --release --bin perfeye \
+  recorded_report_routes_match_their_timed_steps -- --ignored
 ```
-
-These check contribution sums, wake order, and matching summary/detail groups,
-not whether every application request was identified.
 
 The optional development checker uses an independent `etl-parser==1.0.1`
 package, not a perfeye runtime dependency. On Linux/macOS, create reference data:
@@ -204,11 +202,11 @@ PERFEYE_WINDOWS_TRACE=path/to/trace.etl cargo test --release --lib windows_recor
 ```
 
 The decoder comparison requires that `.reference.tsv` file and checks scheduler
-event counts and CPU accounting. For the 21-capture lab fixture, set
-`PERFEYE_WINDOWS_LABS` to the directory containing its run folders and run the
-`windows_lab_recordings_match_independent_oracle` ignored library test. It
-requires each `.reference.tsv` and compares event counts and every process's CPU.
-The `windows_lab_analysis_boundaries` ignored test uses known lab roles and
-**writes** each capture's `.analysis-from.txt`; it is a fixture helper, not
-production request detection. [Worker checks](worker-boundaries.md#verify-on-saved-traces)
-cover recorded acknowledged delegation separately.
+event counts and CPU accounting. For a full lab suite, generate a
+`.reference.tsv` for each capture, set `PERFEYE_WINDOWS_LABS` to the directory
+containing the run folders, and run the
+`windows_lab_recordings_match_independent_oracle` ignored library test.
+
+The `windows_lab_analysis_boundaries` ignored test uses the lab's recorded
+thread roles and writes an `.analysis-from.txt` file for each capture. Use
+that offset when you want analysis to start at the first lab request.

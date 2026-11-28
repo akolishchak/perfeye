@@ -54,6 +54,7 @@ To measure an interceptor's contribution while an application waits:
 cargo run --release --bin perfeye -- contribution trace.etl --process application.exe --component interceptor.exe
 ```
 
+Replace both example names with process names from your trace.
 `--process` or `--pid` selects the application; `--component` or `--component-pid`
 selects the interceptor. Repeat selectors to include cooperating processes.
 The report shows summed interceptor CPU/READY/WAIT and overlap-adjusted time,
@@ -347,7 +348,7 @@ List the captured processes, or select them by PID or name:
 ```sh
 cargo run --release --bin perfeye -- processes trace.data --top 10
 cargo run --release --bin perfeye -- analyze trace.data --pid 1234
-cargo run --release --bin perfeye -- analyze trace.data --process firefox --pid 1234
+cargo run --release --bin perfeye -- analyze trace.data --process application --pid 1234
 cargo run --release --bin perfeye -- analyze trace.data --pid 1234 --from 0.5
 ```
 
