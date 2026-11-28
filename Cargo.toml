@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "Scheduler-trace analysis for CPU usage and causal latency paths"
 readme = "README.md"
+license = "MIT"
 keywords = ["profiling", "tracing", "latency", "scheduler"]
 categories = ["development-tools::profiling"]
 include = [
     "Cargo.toml",
+    "LICENSE",
     "README.md",
     "CORE.md",
     "build.rs",
